@@ -645,6 +645,9 @@ HOUSE_ECON_TPL = bytes.fromhex(
     'e17af43f00000040e17a943f000000e0'
     '51b89e3f050000000a000000')
 HOUSE_ECON_GAP = 304
+# v3 兜底判据②的"模板尾 8 字节"。抽成常量是为了能拿它做 find 跳字（2026-11-20）：
+# 只有这 8 字节出现的位置才可能命中，逐字节走 40 万次里 99.998% 是必假分支。
+HOUSE_ECON_TAIL = b'\x05\x00\x00\x00\x0a\x00\x00\x00'
 HOUSE_ORDER = HOUSE_CHAIN + ['Neutral', 'Special']    # 12 个（含中立/特殊）
 # ---- 「行为的参数类型」有**两套编号**，别混用（2026-10-20 交叉验证）----
 #   · ENGINE_PTYPE_TEXT = 引擎口径，出现在地图 `[Actions]` 每块的第 2 个字段；
@@ -759,6 +762,70 @@ class Rec(object):
 
 def _is_hex4(m):
     return all(0x30 <= c <= 0x39 or 0x41 <= c <= 0x46 for c in m)
+
+
+# ---- GENID 快速扫描（2026-11-20）----
+# 判据唯一权威仍是 SaveDoc.GENID_RE = rb'(?<![0-9A-Za-z])[0-9A-F]{8}(?=\x00)'，
+# 但**不能**直接拿它 finditer 扫全档：负向后视让 CPython 的 re 无法做字面量跳字，
+# 必须在每一个字节位置尝试一次。实测官方任务档（明文 37.5MB）：
+#     IDRE（有字面量前缀 '01'）      0.010s
+#     GENID_RE（负向后视）           0.650s   ← 占整个读档 1.41s 的 46%
+# 同一门语言、同一份 buffer，差 65 倍 ⇒ 是写法问题，不是性能上限。
+# 等价快解：位图 + bytes.find
+#   ① pl.translate 把 hex 翻成 0x01、NUL 翻成 0x02、其余翻成 0x00（纯 C 速度）
+#   ② bytes.find 搜 b'\x01'*8 + b'\x02'。因为 needle 以 \x02 收尾，命中位置 s 必然
+#      满足 s+8 == 那个 NUL 处 ⇒ 全档内不可能出现重叠候选，也就不需要回溯。
+#   ③ 回看原始 buffer 的 s-1：ASCII 字母数字 ⇒ 丢弃（等价于负向后视）。
+_GENID_TBL = bytes(
+    [1 if c in b'0123456789ABCDEF' else (2 if c == 0 else 0) for c in range(256)])
+_GENID_NEEDLE = b'\x01' * 8 + b'\x02'
+_ALNUM_BYTES = frozenset(b'0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz')
+
+
+def _genid_offsets(pl):
+    """GENID_RE.finditer 的等价实现，返回升序偏移列表；任何异常返回 None（调用方回退正则）。
+
+    等价性要点（改这里之前先看这三条）：
+      · needle 是"8 个 hex + 1 个 NUL"，所以在 mask 里唯一可能的起点是 NUL 前 8 字节；
+        原始数据里若有 9 个以上连续 hex，命中会落在 run 的尾部，此时回看必然取到
+        hex 字符（属于 [0-9A-Za-z]）⇒ 被丢弃，与正则行为一致。
+      · 位置 0 没有前一字节 ⇒ 视为通过（正则的负向后视在串首也是通过）。
+      · 映射表把原数据里真实的 0x01/0x02 都翻成 0x00，不会伪造候选。
+    """
+    try:
+        mask = pl.translate(_GENID_TBL)
+        alnum = _ALNUM_BYTES
+        out = []
+        i = mask.find(_GENID_NEEDLE)
+        while i >= 0:
+            if i == 0 or pl[i - 1] not in alnum:
+                out.append(i)
+            i = mask.find(_GENID_NEEDLE, i + 1)
+        return out
+    except Exception:
+        return None
+
+
+# ---- CUSTOM_HOUSE_SIG 的快速等价实现（2026-11-20）----
+# 判据来源：`SaveDoc.CUSTOM_HOUSE_SIG = rb'[\x3d\x3e\x3f]'`（money-16 那个 f32 的高字节），
+# 仍然是唯一权威。但单字节字符类的 `finditer` 会为每个命中建一个 Match 对象：
+# 37.5MB 官方档命中 40,543 次 ⇒ 124ms；换成"位图 + bytes.find"只要 24ms（实测 5.1x，
+# 40,543 个偏移逐个比对全等）。同 GENID 那套，都是"别让 Python 层逐字节陪跑"。
+_CUSTOM_SIG_TBL = bytes([1 if c in (0x3d, 0x3e, 0x3f) else 0 for c in range(256)])
+
+
+def _custom_sig_offsets(pl):
+    """CUSTOM_HOUSE_SIG.finditer 的等价实现：返回升序偏移列表；异常返回 None（调用方回退）。"""
+    try:
+        mask = pl.translate(_CUSTOM_SIG_TBL)
+        out = []
+        i = mask.find(b'\x01')
+        while i >= 0:
+            out.append(i)
+            i = mask.find(b'\x01', i + 1)
+        return out
+    except Exception:
+        return None
 
 
 def _decode_txt(b):
@@ -1695,8 +1762,25 @@ class SaveDoc(object):
             used = {nm for nm, lst in out.items() if lst}
             rest = [nm for nm in HOUSE_ORDER[1:] if nm not in used]
             limit = min(len(pl) - 312, last + 400000)
+            # ★★ 2026-11-20：把"逐字节走 40 万次"改成"find 直接跳到候选"。
+            #   原因：判据②要求 q-12..q-4 等于 HOUSE_ECON_TAIL 这 8 个常量字节，
+            #   ⇒ **只有这 8 字节出现的位置才可能命中**，其余位置走一百遍也必然 false。
+            #   实测（37.5MB 官方任务档）窗口跨度 400,000 字节里只有 **10 处**候选，
+            #   选择度 1/40,000 —— 逐字节循环等于把 99.998% 的时间花在必假的分支上。
+            #   语义完全不变：仍按 q 升序评估，命中后照旧跳过 HOUSE_ECON_GAP，
+            #   被跳过的候选照旧不评估（用 `q` 这个游标复刻原来的 while 语义）。
             q = last
-            while q < limit and rest:
+            cands = []
+            t = pl.find(HOUSE_ECON_TAIL, max(0, last - 12), limit)
+            while t >= 0:
+                cands.append(t + 12)
+                t = pl.find(HOUSE_ECON_TAIL, t + 1, limit)
+            for cand in cands:
+                if not rest or cand >= limit:
+                    break
+                if cand < q:                 # 被上一次命中的 +HOUSE_ECON_GAP 跳过
+                    continue
+                q = cand
                 v = int.from_bytes(pl[q:q + 3], 'little')
                 v304 = int.from_bytes(pl[q + 304:q + 307], 'little')
                 mask = struct.unpack_from('<I', pl, q - 4)[0] if q >= 4 else 0
@@ -1707,8 +1791,6 @@ class SaveDoc(object):
                 idx0 = HOUSE_ORDER.index(rest[0])
                 exp_bit = 1 << idx0
                 if (v <= 0xFFFFFF and pl[q + 3] == 0
-                        and pl[q - 12:q - 8] == b'\x05\x00\x00\x00'
-                        and pl[q - 8:q - 4] == b'\x0a\x00\x00\x00'
                         and 0.05 <= f <= 4.0
                         and mask <= 0xFFF and (mask & exp_bit)
                         and v304 <= 0xFFFFFF and pl[q + 307] == 0
@@ -1718,8 +1800,6 @@ class SaveDoc(object):
                     lst.append(q)
                     lst.append(q + HOUSE_ECON_GAP)
                     q += HOUSE_ECON_GAP
-                else:
-                    q += 1
         if len([v for v in out.values() if v]) < 6:
             # ★兜底（大任务档）：v1/v2/v3 都定位不到时，用 House 对象 + 800。
             #   有验证依据（见 HOUSE_MONEY_REL 注释），且只在"老判据几乎全灭"时才用，
@@ -1766,10 +1846,24 @@ class SaveDoc(object):
         self._custom_houses = []
         pl = self.plain
         blks = []
-        for m in self.CUSTOM_HOUSE_SIG.finditer(pl):
-            p = m.start()                      # = money-16 的高字节 → money = p+13
+        # ★2026-11-20：走 _custom_sig_offsets（位图+find，等价快解）。拿不到就回退正则。
+        #   偏移升序、逐个比对全等；循环体一行没改（全是 continue，没有 break），
+        #   只是把"推进"挪到循环顶部 —— 这样 continue 不会跳过推进。
+        _sig = _custom_sig_offsets(pl)
+        _sig_iter = iter(_sig) if _sig is not None else (
+            m.start() for m in self.CUSTOM_HOUSE_SIG.finditer(pl))
+        for p in _sig_iter:
             q = p + 13
             if q + 312 > len(pl):
+                continue
+            # ★2026-11-20 性能：先做**最省也最狠**的那条判据。
+            #   37.5MB 官方任务档里 finditer 命中 40,543 次，而「盟友掩码 ∈ (0,0xFF]」
+            #   只放行 252 次（0.62%）；原来它排在第 3 位，前面白算了 4 万次浮点 unpack。
+            #   此处用字节索引做**逐位等价**的预筛（mask = LE u32@money-4）：
+            #     mask ≤ 0xFF ⇒ 高 3 字节全 0；mask > 0 ⇒ 最低字节非 0。
+            #   （已对全档 40,543 处 + 20 万组随机字节比对：与 unpack 版 0 不一致。）
+            #   后面保留原来的 mask 判据不动 —— 只对通过预筛的两百来处执行，代价可忽略。
+            if pl[p + 10] or pl[p + 11] or pl[p + 12] or not pl[p + 9]:
                 continue
             f1 = struct.unpack_from('<f', pl, p - 3)[0]      # money-16
             if not (0.05 <= f1 <= 4.0):
@@ -4598,8 +4692,12 @@ class SaveDoc(object):
         # 校验：名字在恒定标记 34778800 之后（偏移可变，标签/触发都适用）
         # + 分类（+120..123 全为 0/1：难度位+启用位 / 标签零段）+ 类 GUID + 成簇。
         gen = {}
-        for m in self.GENID_RE.finditer(pl):
-            off = m.start()
+        # ★2026-11-20：走 _genid_offsets（位图+find，等价快解）。拿不到就回退正则，
+        #   判据仍以 GENID_RE 为准，两者输出必须逐条一致（有黄金回归对照）。
+        _goffs = _genid_offsets(pl)
+        if _goffs is None:
+            _goffs = [m.start() for m in self.GENID_RE.finditer(pl)]
+        for off in _goffs:
             if off in out or off + 400 > len(pl):
                 continue
             mk = pl.find(self.NAME_MARK, off + 8, off + 120)
@@ -7537,17 +7635,25 @@ class SaveDoc(object):
 
     def cell_offsets(self):
         self._invalidate_if_shifted()
-        """{(x, y): CellClass 对象起点}（12 720 个；`_cell_by_key()` 的反查）。"""
+        """{(x, y): CellClass 对象起点}（`_cell_by_key()` 的反查）。
+
+        ★2026-11-20 性能：原来本函数自己又把 `CELL_GUID` 全档 `find` 一遍
+        （官方任务档命中 **79,801 次**），而 `_cell_by_key()` 做的是**同一趟扫描**、
+        并已留下 `_cell_offs`（{对象起点: (x, y)}，插入序 == 起点升序）。
+        ⇒ 改成从它派生：整页少 79,801 次 find + 79,801 次 unpack（实测省 ~90ms）。
+
+        等价性：原实现靠 `out.setdefault((x, y), j)` 保留**最小的 j**；
+        这里按 `_cell_offs` 的升序插入序遍历、同样 setdefault ⇒ 保留的也是最小 j。
+        `_cell_offs` 与 `_ckey` 在同一次 `_cell_by_key()` 里一起赋值，而且
+        `_invalidate_if_shifted()` 会把 `_ckey` 置 None ⇒ 本次调用必然重算，
+        拿到的 `_cell_offs` 一定是最新的（不是上一次插入前的旧偏移）。
+        """
         if getattr(self, '_coffs', None) is not None:
             return self._coffs
-        pl, out, i = self.plain, {}, 0
-        while True:
-            j = pl.find(self.CELL_GUID, i)
-            if j < 0:
-                break
-            x, y = struct.unpack_from('<HH', pl, j + 56)      # ★同上：+0x38 是 (x, y)
-            out.setdefault((x, y), j)
-            i = j + 1
+        self._cell_by_key()                  # 复用同一趟扫描（结果本身是缓存的）
+        out = {}
+        for j, xy in self._cell_offs.items():
+            out.setdefault(xy, j)
         self._coffs = out
         return out
 

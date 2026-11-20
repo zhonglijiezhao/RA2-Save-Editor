@@ -1,0 +1,626 @@
+{
+ "ALL01UMD.sav": {
+  "n_cells": 79800,
+  "n_econ": 28,
+  "n_genid": 304,
+  "n_recs": 304,
+  "plain_len": 39369886,
+  "sha256": "34fc582a2110c7ff25ac89176b271179"
+ },
+ "ALL01UMD_2触发.sav": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 4,
+  "n_recs": 4,
+  "plain_len": 10165601,
+  "sha256": "89f2b05d0dd2572bc1d3d0cbe3bf42e0"
+ },
+ "M0_基准_SAVE18BE.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 6,
+  "n_recs": 6,
+  "plain_len": 10173765,
+  "sha256": "7b37e2eb6ff5244c37f9a48df8b10dce"
+ },
+ "M0b_SAVE4823.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 6,
+  "n_recs": 6,
+  "plain_len": 10171401,
+  "sha256": "2eaf0d17841e075f70ca22a60237a68a"
+ },
+ "N_工具放电厂_68_65.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 7,
+  "n_recs": 7,
+  "plain_len": 10170651,
+  "sha256": "0aa4d151b9ad4e941228e2228f75912d"
+ },
+ "OURDEL_GAAIRC_原存档.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 9,
+  "n_recs": 9,
+  "plain_len": 10169343,
+  "sha256": "075c51f695508e56b2d6c3fa99c4caa4"
+ },
+ "OURDEL_GAREFN_删伴随.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 7,
+  "n_recs": 7,
+  "plain_len": 10170255,
+  "sha256": "dcc9b73e2bcf1fada8f804fcbabc7743"
+ },
+ "OURDEL_GAREFN_留孤儿.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 7,
+  "n_recs": 7,
+  "plain_len": 10172191,
+  "sha256": "d4ef2d316fd693ec5f44e1282f781307"
+ },
+ "P_工具放ATESLA_77_55.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 7,
+  "n_recs": 7,
+  "plain_len": 10174063,
+  "sha256": "2172b73e2e249a565a923e6c4659826e"
+ },
+ "S_未落位样本_SAVE4AE1.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 6,
+  "n_recs": 6,
+  "plain_len": 10181955,
+  "sha256": "78a797b07369b2c9d5e4e448bad62941"
+ },
+ "T12b_光棱塔就绪_无槽.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 7,
+  "n_recs": 7,
+  "plain_len": 10170779,
+  "sha256": "840e5bb3a760f49a98262070198c472f"
+ },
+ "T12c_光棱塔就绪_覆写空槽.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 7,
+  "n_recs": 7,
+  "plain_len": 10170779,
+  "sha256": "840e5bb3a760f49a98262070198c472f"
+ },
+ "U1_失败样本.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 6,
+  "n_recs": 6,
+  "plain_len": 10183819,
+  "sha256": "f715d4d7a5e7b33695ed37e325d9a7d9"
+ },
+ "U2_成功样本.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 6,
+  "n_recs": 6,
+  "plain_len": 10183827,
+  "sha256": "ad0a6006b94ae525570667c289abe488"
+ },
+ "_cli_place_test.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 9,
+  "n_recs": 9,
+  "plain_len": 10174551,
+  "sha256": "957ff9810bca447f4782bda6bc28191d"
+ },
+ "_exe_owner2.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 9,
+  "n_recs": 9,
+  "plain_len": 10172679,
+  "sha256": "2cf26520ada323c22c161e235730dc3a"
+ },
+ "_exe_p_own.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 9,
+  "n_recs": 9,
+  "plain_len": 10174551,
+  "sha256": "957ff9810bca447f4782bda6bc28191d"
+ },
+ "_exe_p_sov.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 9,
+  "n_recs": 9,
+  "plain_len": 10174551,
+  "sha256": "957ff9810bca447f4782bda6bc28191d"
+ },
+ "_exe_place.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 9,
+  "n_recs": 9,
+  "plain_len": 10174551,
+  "sha256": "957ff9810bca447f4782bda6bc28191d"
+ },
+ "_exe_place_sov.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 9,
+  "n_recs": 9,
+  "plain_len": 10385415,
+  "sha256": "768ecc88ccda480595b40a073b26661a"
+ },
+ "_regr_T3.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 7,
+  "n_recs": 7,
+  "plain_len": 10170779,
+  "sha256": "53d485e95be31723a3a84e80240feebe"
+ },
+ "_tmp_ev252.SAV.bak-20261106-222737": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28060172,
+  "sha256": "a8a6128950e34f1f1a3c800dc538ef79"
+ },
+ "_tmp_ev252.SAV.bak-20261107-002717": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28060172,
+  "sha256": "a8a6128950e34f1f1a3c800dc538ef79"
+ },
+ "_tmp_ev252.SAV.bak-20261109-143401": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28060172,
+  "sha256": "a8a6128950e34f1f1a3c800dc538ef79"
+ },
+ "_tmp_ev252.SAV.bak-20261112-190430": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28060172,
+  "sha256": "a8a6128950e34f1f1a3c800dc538ef79"
+ },
+ "_tmp_ev252.SAV.bak-20261113-162932": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28060172,
+  "sha256": "a8a6128950e34f1f1a3c800dc538ef79"
+ },
+ "_tmp_ev252.SAV.bak-20261120-174833": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28060172,
+  "sha256": "a8a6128950e34f1f1a3c800dc538ef79"
+ },
+ "_tmp_ev252.SAV.bak-20261120-180005": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28060172,
+  "sha256": "a8a6128950e34f1f1a3c800dc538ef79"
+ },
+ "_tmp_ev253.SAV.bak-20261106-222746": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 501,
+  "n_recs": 501,
+  "plain_len": 28052796,
+  "sha256": "8a4e03fa5ac6db462e963af5e293bae7"
+ },
+ "_tmp_ev253.SAV.bak-20261107-002726": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 501,
+  "n_recs": 501,
+  "plain_len": 28052796,
+  "sha256": "8a4e03fa5ac6db462e963af5e293bae7"
+ },
+ "_tmp_ev253.SAV.bak-20261109-143409": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 501,
+  "n_recs": 501,
+  "plain_len": 28052796,
+  "sha256": "8a4e03fa5ac6db462e963af5e293bae7"
+ },
+ "_tmp_ev253.SAV.bak-20261112-190439": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 501,
+  "n_recs": 501,
+  "plain_len": 28052796,
+  "sha256": "8a4e03fa5ac6db462e963af5e293bae7"
+ },
+ "_tmp_ev253.SAV.bak-20261113-162940": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 501,
+  "n_recs": 501,
+  "plain_len": 28052796,
+  "sha256": "8a4e03fa5ac6db462e963af5e293bae7"
+ },
+ "_tmp_ev253.SAV.bak-20261120-174839": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 501,
+  "n_recs": 501,
+  "plain_len": 28052796,
+  "sha256": "8a4e03fa5ac6db462e963af5e293bae7"
+ },
+ "_tmp_ev253.SAV.bak-20261120-180012": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 501,
+  "n_recs": 501,
+  "plain_len": 28052796,
+  "sha256": "8a4e03fa5ac6db462e963af5e293bae7"
+ },
+ "_tmp_ev255.SAV.bak-20261106-222800": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052044,
+  "sha256": "6667e5932f4932fd367f0607cb53754f"
+ },
+ "_tmp_ev255.SAV.bak-20261107-002739": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052044,
+  "sha256": "6667e5932f4932fd367f0607cb53754f"
+ },
+ "_tmp_ev255.SAV.bak-20261109-143422": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052044,
+  "sha256": "6667e5932f4932fd367f0607cb53754f"
+ },
+ "_tmp_ev255.SAV.bak-20261112-190454": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052044,
+  "sha256": "6667e5932f4932fd367f0607cb53754f"
+ },
+ "_tmp_ev255.SAV.bak-20261113-162955": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052044,
+  "sha256": "6667e5932f4932fd367f0607cb53754f"
+ },
+ "_tmp_ev255.SAV.bak-20261120-174849": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052044,
+  "sha256": "6667e5932f4932fd367f0607cb53754f"
+ },
+ "_tmp_ev255.SAV.bak-20261120-180022": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052044,
+  "sha256": "6667e5932f4932fd367f0607cb53754f"
+ },
+ "_tmp_ev257.SAV.bak-20261106-223434": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052208,
+  "sha256": "4ea09a0e112f0b357247e98b3cb821db"
+ },
+ "_tmp_ev257.SAV.bak-20261107-003146": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052208,
+  "sha256": "4ea09a0e112f0b357247e98b3cb821db"
+ },
+ "_tmp_ev257.SAV.bak-20261109-144034": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052208,
+  "sha256": "4ea09a0e112f0b357247e98b3cb821db"
+ },
+ "_tmp_ev257.SAV.bak-20261112-191240": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052208,
+  "sha256": "4ea09a0e112f0b357247e98b3cb821db"
+ },
+ "_tmp_ev257.SAV.bak-20261113-163748": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052208,
+  "sha256": "4ea09a0e112f0b357247e98b3cb821db"
+ },
+ "_tmp_ev257.SAV.bak-20261120-175408": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052208,
+  "sha256": "4ea09a0e112f0b357247e98b3cb821db"
+ },
+ "_tmp_ev257.SAV.bak-20261120-181344": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 500,
+  "n_recs": 500,
+  "plain_len": 28052208,
+  "sha256": "4ea09a0e112f0b357247e98b3cb821db"
+ },
+ "_tmp_ev258.SAV.bak-20261106-223440": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28050212,
+  "sha256": "19c2010d46da4ba6e0f6b16b2f2472bb"
+ },
+ "_tmp_ev258.SAV.bak-20261107-003152": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28050212,
+  "sha256": "19c2010d46da4ba6e0f6b16b2f2472bb"
+ },
+ "_tmp_ev258.SAV.bak-20261109-144040": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28050212,
+  "sha256": "19c2010d46da4ba6e0f6b16b2f2472bb"
+ },
+ "_tmp_ev258.SAV.bak-20261112-191246": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28050212,
+  "sha256": "19c2010d46da4ba6e0f6b16b2f2472bb"
+ },
+ "_tmp_ev258.SAV.bak-20261113-163754": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28050212,
+  "sha256": "19c2010d46da4ba6e0f6b16b2f2472bb"
+ },
+ "_tmp_ev258.SAV.bak-20261120-175413": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28050212,
+  "sha256": "19c2010d46da4ba6e0f6b16b2f2472bb"
+ },
+ "_tmp_ev258.SAV.bak-20261120-181351": {
+  "n_cells": 43080,
+  "n_econ": 30,
+  "n_genid": 494,
+  "n_recs": 494,
+  "plain_len": 28050212,
+  "sha256": "19c2010d46da4ba6e0f6b16b2f2472bb"
+ },
+ "_tmp_ev268_move.SAV.bak-20261107-003403": {
+  "n_cells": 12720,
+  "n_econ": 42,
+  "n_genid": 6,
+  "n_recs": 6,
+  "plain_len": 10167630,
+  "sha256": "161cc1e1bf1ef86347d9d8dc40cddd5f"
+ },
+ "_tmp_ev268_move.SAV.bak-20261109-144113": {
+  "n_cells": 12720,
+  "n_econ": 42,
+  "n_genid": 6,
+  "n_recs": 6,
+  "plain_len": 10167630,
+  "sha256": "161cc1e1bf1ef86347d9d8dc40cddd5f"
+ },
+ "_tmp_repeat_rt.sav": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 8,
+  "n_recs": 7,
+  "plain_len": 11729519,
+  "sha256": "ed180d1916706ac64d4c42197cd27369"
+ },
+ "_tmp_ui264.SAV.bak-20261109-144054": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 11,
+  "n_recs": 11,
+  "plain_len": 10189227,
+  "sha256": "5de1213bbfe5b446824ef173f43b7979"
+ },
+ "_tmp_ui264.SAV.bak-20261112-191300": {
+  "n_cells": 87600,
+  "n_econ": 24,
+  "n_genid": 929,
+  "n_recs": 927,
+  "plain_len": 44613481,
+  "sha256": "8b6bb5d657a6cdd134388b4c3f19ae0b"
+ },
+ "_tmp_ui264.SAV.bak-20261113-163808": {
+  "n_cells": 87600,
+  "n_econ": 24,
+  "n_genid": 929,
+  "n_recs": 927,
+  "plain_len": 44613481,
+  "sha256": "8b6bb5d657a6cdd134388b4c3f19ae0b"
+ },
+ "_tmp_ui265.SAV.bak-20261109-144103": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 11,
+  "n_recs": 11,
+  "plain_len": 10189227,
+  "sha256": "0f0640473cab9f32992556f9ca5a6c3b"
+ },
+ "_tmp_ui265.SAV.bak-20261112-191309": {
+  "n_cells": 87600,
+  "n_econ": 24,
+  "n_genid": 929,
+  "n_recs": 927,
+  "plain_len": 44613481,
+  "sha256": "e3d79ca4f4839a97d0cb5d15c288b35a"
+ },
+ "_tmp_ui265.SAV.bak-20261113-163817": {
+  "n_cells": 87600,
+  "n_econ": 24,
+  "n_genid": 929,
+  "n_recs": 927,
+  "plain_len": 44613481,
+  "sha256": "e3d79ca4f4839a97d0cb5d15c288b35a"
+ },
+ "country_gui.SAV": {
+  "n_cells": 87600,
+  "n_econ": 24,
+  "n_genid": 937,
+  "n_recs": 935,
+  "plain_len": 45067077,
+  "sha256": "7269c02709c355fb36c1e159a918a7cc"
+ },
+ "localvar_gui.SAV": {
+  "n_cells": 79800,
+  "n_econ": 22,
+  "n_genid": 525,
+  "n_recs": 525,
+  "plain_len": 43379840,
+  "sha256": "4069ee60a38fdabe361c409add25f6c2"
+ },
+ "sample_AB_已执行与等待.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 8,
+  "n_recs": 7,
+  "plain_len": 11729519,
+  "sha256": "ed180d1916706ac64d4c42197cd27369"
+ },
+ "sample_trig2.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 8,
+  "n_recs": 7,
+  "plain_len": 11739817,
+  "sha256": "4238b0679aa6ff3ad69a06c991c30e50"
+ },
+ "sample_单位_大兵+灰熊.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 2,
+  "n_recs": 2,
+  "plain_len": 10152849,
+  "sha256": "4de6b3f2a0063ce7968a02fb67de139e"
+ },
+ "sample_单位_无单位对照.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 2,
+  "n_recs": 2,
+  "plain_len": 10148319,
+  "sha256": "54e12d742b44bd75c89266b798da1aa0"
+ },
+ "sample_完整集群_T1.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 7,
+  "n_recs": 7,
+  "plain_len": 10377993,
+  "sha256": "3e7796493850e84b71935968e5940694"
+ },
+ "sample_尤里方天启.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 2,
+  "n_recs": 2,
+  "plain_len": 10151673,
+  "sha256": "b15556c0124ed941db5b5469beb5c487"
+ },
+ "sample_新开局_SAVE0029.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 3,
+  "n_recs": 3,
+  "plain_len": 10380819,
+  "sha256": "0e5eb2615c98e0e34569a4afc18c1a22"
+ },
+ "sample_新开局_触发给韩国一个光棱塔.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 5,
+  "n_recs": 5,
+  "plain_len": 10379819,
+  "sha256": "fd9b9b845dd8b6531a8d094e912028af"
+ },
+ "sample_路径点_六件套_T4b.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 5,
+  "n_recs": 5,
+  "plain_len": 10377161,
+  "sha256": "0c15ff5754b2d9d8dbeee609f023acbe"
+ },
+ "selftest_lv.SAV": {
+  "n_cells": 79800,
+  "n_econ": 28,
+  "n_genid": 304,
+  "n_recs": 304,
+  "plain_len": 39370054,
+  "sha256": "10fb91c3b1c045dbcfee748119f37df4"
+ },
+ "母本_原存档.SAV": {
+  "n_cells": 12720,
+  "n_econ": 22,
+  "n_genid": 9,
+  "n_recs": 9,
+  "plain_len": 10172679,
+  "sha256": "2cf26520ada323c22c161e235730dc3a"
+ }
+}
