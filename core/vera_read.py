@@ -1,0 +1,173 @@
+"""VERA20K 存档的只读浏览：对象（单位/步兵/建筑/飞机）与地图触发。
+
+★★ 数据从哪来（都在类型表里，能顺着字段名走）
+    · 对象：`sim.substrate.entities` = `map<u64, GameEntity>`。每个实体有
+      `stable_id / owner / type_ref / category / position(rx,ry) / health.current`。
+      名字来自 `sim.interner`（`InternedId` 就是它的下标）——**类型名和阵营名都在存档里**，
+      不需要读 rules。VERA 运行时没有"指针"，全是值语义，所以这里能老老实实列出来。
+    · 触发：`sim.trigger_runtime`。`definitions.trigger_types` 是定义表，
+      `triggers` 是与之对齐的 `seq<opt<LiveTrigger>>`（存档期的启用/计时/完成数）。
+      `TriggerType.events[].condition.kind` 与 `actions[].entry.kind` 就是原版
+      TriggerEventType / ActionType 的编号，所以能直接借 `fa2_tables` 的中文名。
+
+★★ 只读
+    这里一个字节都不写。要改值请走 `vera_edit`（目前只有阵营金钱）——
+    对象/触发的结构里带 `seq`/`map`，改它们会改变长度，得重新编码整条值流，不在这一版里。
+"""
+
+import struct
+
+import vera_walk
+from vera_layout import Type
+
+
+def _u64(buf, off):
+    return struct.unpack_from('<Q', buf, off)[0]
+
+
+def interner(sess):
+    """`sim.interner` 那份字符串表（`InternedId` 的下标就是它）。"""
+    w = sess.walker
+    off, _end, t = w.resolve(['sim', 'interner'])
+    cnt = _u64(sess.buf, off)
+    off += 8
+    elem = t.a
+    out = []
+    for _ in range(cnt):
+        s, off = w.read_at(elem, off)
+        out.append(s)
+    return out
+
+
+def _name(names, i):
+    if isinstance(i, int) and 0 <= i < len(names):
+        return names[i]
+    return '#%r' % (i,)
+
+
+def objects(sess):
+    """→ ({'objects': [...], 'by_category': {...}}, )；每个对象带位置与血量。"""
+    w = sess.walker
+    names = interner(sess)
+    off, _end, t = w.resolve(['sim', 'substrate', 'entities'])
+    if t.kind != 'map':
+        raise vera_walk.Desync(off, 'sim.substrate.entities 不是 map')
+    cnt = _u64(sess.buf, off)
+    off += 8
+    key_t, val_t = t.a, t.b
+    label = val_t.a if val_t.kind == 'name' else None
+    cats = ('Unit', 'Infantry', 'Structure', 'Aircraft')
+    out = []
+    by_cat = {}
+    for _ in range(cnt):
+        oid, off = w.read_at(key_t, off)
+        fields, off = w.struct_fields(label, off)
+        fmap = {f: (a, b, ft) for f, a, b, ft in fields}
+        owner_id, _ = w.read_at(fmap['owner'][2], fmap['owner'][0])
+        type_id, _ = w.read_at(fmap['type_ref'][2], fmap['type_ref'][0])
+        cat_off = fmap['category'][0]
+        cat_idx = struct.unpack_from('<I', sess.buf, cat_off)[0]
+        cat = cats[cat_idx] if cat_idx < len(cats) else '?%d' % cat_idx
+        pf, _pe = w.struct_fields('Position', fmap['position'][0])
+        pmap = {f: (a, b, ft) for f, a, b, ft in pf}
+        rx, _ = w.read_at(pmap['rx'][2], pmap['rx'][0])
+        ry, _ = w.read_at(pmap['ry'][2], pmap['ry'][0])
+        hf, _he = w.struct_fields('Health', fmap['health'][0])
+        hmap = {f: (a, b, ft) for f, a, b, ft in hf}
+        hp, _ = w.read_at(hmap['current'][2], hmap['current'][0])
+        item = {'id': oid, 'cat': cat, 'type': _name(names, type_id),
+                'owner': _name(names, owner_id), 'rx': rx, 'ry': ry,
+                'health': hp, 'off': fmap['stable_id'][0]}
+        out.append(item)
+        by_cat[cat] = by_cat.get(cat, 0) + 1
+    return out, by_cat
+
+
+def triggers(sess):
+    """→ [{'id','owner','enabled','events':[(kind,text)],'actions':[(kind,text)],
+           'timer':(start,duration),'completed','live','index'}]"""
+    w = sess.walker
+    try:
+        from fa2_tables import event_name, action_name
+    except Exception:
+        event_name = action_name = lambda k: str(k)
+    off, _end, _t = w.resolve(['sim', 'trigger_runtime'])
+    tf, _o = w.struct_fields('TriggerRuntime', off)
+    fmap = {f: (a, b, ft) for f, a, b, ft in tf}
+
+    df, _o2 = w.struct_fields('RuntimeDefinitions', fmap['definitions'][0])
+    dmap = {f: (a, b, ft) for f, a, b, ft in df}
+
+    # 定义表
+    tt_off = dmap['trigger_types'][0]
+    n_def = _u64(sess.buf, tt_off)
+    o = tt_off + 8
+    defs = []
+    for _ in range(n_def):
+        f, o = w.struct_fields('TriggerType', o)
+        m = {n: (a, b, ft) for n, a, b, ft in f}
+        tid, _ = w.read_at(m['id'][2], m['id'][0])
+        owner = None
+        if m['owner'][2].kind == 'opt':
+            tag = sess.buf[m['owner'][0]]
+            if tag:
+                v, _ = w.read_at(m['owner'][2].a, m['owner'][0] + 1)
+                owner = v
+        enabled, _ = w.read_at(Type('leaf', 'bool'), m['enabled'][0])
+        ev_off = m['events'][0]
+        n_ev = _u64(sess.buf, ev_off)
+        e = ev_off + 8
+        evs = []
+        for _i in range(n_ev):
+            ef, e = w.struct_fields('RuntimeEvent', e)
+            em = {n: (a, b, ft) for n, a, b, ft in ef}
+            cond_fields, _ce = w.struct_fields('EventCondition', em['condition'][0])
+            cm = {n: (a, b, ft) for n, a, b, ft in cond_fields}
+            kind = struct.unpack_from('<i', sess.buf, cm['kind'][0])[0]
+            val = struct.unpack_from('<i', sess.buf, cm['value'][0])[0]
+            evs.append((kind, event_name(kind), val))
+        ac_off = m['actions'][0]
+        n_ac = _u64(sess.buf, ac_off)
+        a = ac_off + 8
+        acs = []
+        for _i in range(n_ac):
+            af, a = w.struct_fields('RuntimeAction', a)
+            am = {n: (x, y, z) for n, x, y, z in af}
+            ent, _ae = w.struct_fields('ActionEntry', am['entry'][0])
+            em = {n: (x, y, z) for n, x, y, z in ent}
+            kind = struct.unpack_from('<i', sess.buf, em['kind'][0])[0]
+            acs.append((kind, action_name(kind)))
+        defs.append({'id': tid, 'owner': owner, 'enabled': enabled,
+                     'events': evs, 'actions': acs})
+
+    # 存档期状态（与定义表对齐）
+    live = []
+    tr_off = fmap['triggers'][0]
+    n_live = _u64(sess.buf, tr_off)
+    o = tr_off + 8
+    for _ in range(n_live):
+        tag = sess.buf[o]
+        o += 1
+        if not tag:
+            live.append(None)
+            continue
+        lf, o = w.struct_fields('LiveTrigger', o)
+        lm = {n: (x, y, z) for n, x, y, z in lf}
+        tf_, _te = w.struct_fields('CdTimer', lm['timer'][0])
+        tmm = {n: (x, y, z) for n, x, y, z in tf_}
+        start, _ = w.read_at(tmm['start_frame'][2], tmm['start_frame'][0])
+        dur, _ = w.read_at(tmm['duration'][2], tmm['duration'][0])
+        comp, _ = w.read_at(Type('leaf', 'u32'), lm['completed'][0])
+        en, _ = w.read_at(Type('leaf', 'bool'), lm['enabled'][0])
+        live.append({'timer': (start, dur), 'completed': comp, 'enabled': en})
+
+    out = []
+    for i, d in enumerate(defs):
+        st = live[i] if i < len(live) else None
+        out.append({'index': i, 'id': d['id'], 'owner': d['owner'],
+                    'enabled': d['enabled'] and (st['enabled'] if st else True),
+                    'events': d['events'], 'actions': d['actions'],
+                    'timer': st['timer'] if st else None,
+                    'completed': st['completed'] if st else 0,
+                    'live': st is not None})
+    return out

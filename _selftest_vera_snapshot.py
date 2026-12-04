@@ -448,6 +448,46 @@ def t_edit_houses():
     assert vera_edit.find_house(items2, 'Americans')['credits'] == old + 1000
 
 
+def t_read_objects():
+    """对象表：类型名/阵营名都来自存档里的 interner，位置与血量读得出来。"""
+    import vera_edit
+    import vera_read
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, cats = vera_read.objects(sess)
+    assert len(objs) > 10, len(objs)
+    assert set(cats) <= {'Unit', 'Infantry', 'Structure', 'Aircraft'}, cats
+    assert sum(cats.values()) == len(objs)
+    for o in objs[:20]:
+        assert o['type'] and not o['type'].startswith('#'), o
+        assert o['owner'] and not o['owner'].startswith('#'), o
+        assert 0 <= o['rx'] < 512 and 0 <= o['ry'] < 512, o
+        assert o['health'] > 0, o
+
+
+def t_read_triggers():
+    """触发表：有定义就必须有 id；事件/动作的编号能翻成名字。"""
+    import vera_edit
+    import vera_read
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    trs = vera_read.triggers(sess)
+    for t in trs:
+        assert t['id'], t
+        assert isinstance(t['events'], list) and isinstance(t['actions'], list)
+        assert isinstance(t['enabled'], bool)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -472,6 +512,8 @@ def run():
         ('改值往返（可选）', t_patch_roundtrip),
         ('金钱三字段互洽（可选）', t_money_triple),
         ('vera_edit 读改链路（可选）', t_edit_houses),
+        ('对象只读浏览（可选）', t_read_objects),
+        ('触发只读浏览（可选）', t_read_triggers),
     ]
     for name, fn in tests:
         check(name, fn)

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""VERA20K 存档窗口 —— 目前能改「阵营金钱」，其余只读。
+"""VERA20K 存档窗口 —— 阵营金钱可改；对象 / 触发只读。
 
 ★★ 为什么单独一个窗口，而不是接进「所属方金钱」那一页
     那一页整套是围着西木 `.SAV` 写的：`doc.plain` 明文 + 固定偏移 + CFB 重建落盘。
@@ -7,12 +7,17 @@
     "保存"那条链路同时管两种容器，风险远大于收益。所以这里独立一个窗口：
     读 → 按类型表走查 → 只改那几个字节 → 校验 → 原子落盘，一条直线。
 
+★★ 三个页签
+    · 阵营金钱：**可改**。钱包 / 基准 / 已花三处一起写（只改钱包会让两者对不上）。
+    · 对象：只读。`sim.substrate.entities` 里每个实体的类别/类型/阵营/位置/血量。
+    · 触发：只读。`sim.trigger_runtime` 的定义 + 存档期的启用/计时/完成数。
+
 ★★ 几个刻意的选择
-    · 解析放在后台线程：85MB 的档走一趟要 ~11 秒，主线程冻住会让人以为程序死了；
-    · 改值**不走查**：偏移在读阵营表时就记下了，改 4 字节而已（长度不变）；
-    · 保存前**必走一遍**（`vera_edit.verify`）：走到最后一个字节才允许写盘，
-      否则宁可报错也不落盘 —— bincode 走错一处，游戏只会给一句"載入遊戲發生錯誤"。
-    · 覆盖原档前先写 `.bak`；另存为不覆盖时不留。
+    · 解析放后台线程：85MB 的档走一趟 ~11 秒，主线程冻住会让人以为程序死了；
+    · 改值不走查：偏移在读阵营表时就记下了，改 4 字节而已（长度不变）；
+    · 保存前必走一遍（`vera_edit.verify`）：走到最后一个字节才许写盘，
+      否则宁可报错也不落盘 —— bincode 走错一处，游戏只会给一句"載入遊戲發生錯誤"；
+    · 覆盖原档前先写 `.bak`。
 """
 import os
 import queue
@@ -20,12 +25,15 @@ import threading
 import tkinter as tk
 
 import vera_edit
+import vera_read
 import vera_snapshot
 from tkinter import filedialog
 from tkinter import messagebox
 from tkinter import ttk
 
 FONT_UI = 'Microsoft YaHei UI'
+
+CAT_TEXT = {'Unit': '载具', 'Infantry': '步兵', 'Structure': '建筑', 'Aircraft': '飞机'}
 
 
 class VeraSaveWindow(tk.Toplevel):
@@ -36,6 +44,8 @@ class VeraSaveWindow(tk.Toplevel):
         self.icon_path = icon_path
         self.sess = None
         self.items = []
+        self.objects = []
+        self.triggers = []
         self.dirty = False
         self._q = queue.Queue()
         self._busy = False
@@ -43,7 +53,7 @@ class VeraSaveWindow(tk.Toplevel):
         self.title('VERA20K 存档 · %s' % os.path.basename(path))
         self.configure(bg='#ffffff')
         self.transient(master)
-        self.minsize(760, 560)
+        self.minsize(820, 620)
         self._build()
         if icon_path:
             try:
@@ -56,7 +66,6 @@ class VeraSaveWindow(tk.Toplevel):
 
     # ---------------- 界面 ----------------
     def _meta_text(self):
-        """窗口顶部的紧凑元信息（比 CLI 那份报告短，够用且不会被裁）。"""
         e = self.env or {}
         if not e:
             return '（信封未解析）'
@@ -76,31 +85,48 @@ class VeraSaveWindow(tk.Toplevel):
                  font=(FONT_UI, 12, 'bold')).pack(side='left', padx=14, pady=9)
         tk.Label(hdr, text=os.path.basename(self.path), bg='#f4f6f9', fg='#6b7280',
                  font=(FONT_UI, 9)).pack(side='left', padx=4)
-        self.lbl_layout = tk.Label(hdr, text='', bg='#f4f6f9', fg='#6b7280',
-                                   font=(FONT_UI, 9))
-        self.lbl_layout.pack(side='right', padx=14)
 
-        # 元信息（★只放窗口里够用的几行：`vera_snapshot.report()` 那套是给
-        #   CLI / 文本对话框的，19 行塞进来会被裁掉，还得加滚动条）
         box = tk.Frame(self, bg='#ffffff')
-        box.pack(fill='x', padx=14, pady=(10, 0))
-        self.txt = tk.Text(box, height=5, wrap='word', bd=0, bg='#ffffff',
+        box.pack(fill='x', padx=14, pady=(8, 0))
+        self.txt = tk.Text(box, height=4, wrap='word', bd=0, bg='#ffffff',
                            fg='#374151', font=('Consolas', 9), padx=0, pady=0)
         self.txt.pack(fill='x')
         self.txt.insert('1.0', self._meta_text())
         self.txt.config(state='disabled')
 
-        # 阵营表
-        mid = tk.Frame(self, bg='#ffffff')
-        mid.pack(fill='both', expand=True, padx=14, pady=(10, 0))
-        tk.Label(mid, text='阵营金钱（可改）', bg='#ffffff', fg='#111827',
-                 font=(FONT_UI, 10, 'bold')).pack(anchor='w')
-        tk.Label(mid, text='改的时候「钱包 / 基准 / 已花」三处一起写：基准是下一关继承的起点，'
-                           '只改钱包会让两者对不上。结算分不读钱，不动。',
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill='both', expand=True, padx=12, pady=(8, 0))
+        self.tab_money = tk.Frame(self.nb, bg='#ffffff')
+        self.tab_obj = tk.Frame(self.nb, bg='#ffffff')
+        self.tab_trig = tk.Frame(self.nb, bg='#ffffff')
+        self.nb.add(self.tab_money, text='阵营金钱')
+        self.nb.add(self.tab_obj, text='对象')
+        self.nb.add(self.tab_trig, text='触发')
+        self._build_money(self.tab_money)
+        self._build_objects(self.tab_obj)
+        self._build_triggers(self.tab_trig)
+
+        foot = tk.Frame(self, bg='#ffffff')
+        foot.pack(fill='x', padx=14, pady=(6, 12))
+        self.lbl_status = tk.Label(foot, text='正在读取…', bg='#ffffff', fg='#6b7280',
+                                   font=(FONT_UI, 9), anchor='w')
+        self.lbl_status.pack(side='left', fill='x', expand=True)
+        tk.Button(foot, text='关闭', width=8, command=self._on_close).pack(side='right')
+        self.btn_save = tk.Button(foot, text='保存', width=10, command=self._save,
+                                  state='disabled')
+        self.btn_save.pack(side='right', padx=6)
+        self.btn_saveas = tk.Button(foot, text='另存为…', width=10,
+                                    command=self._save_as, state='disabled')
+        self.btn_saveas.pack(side='right')
+
+    # ---- 页签 1：阵营金钱 ----
+    def _build_money(self, parent):
+        tk.Label(parent, text='改的时候「钱包 / 基准 / 已花」三处一起写：基准是下一关继承的起点，'
+                              '只改钱包会让两者对不上。结算分不读钱，不动。',
                  bg='#ffffff', fg='#6b7280', font=(FONT_UI, 8), justify='left',
-                 wraplength=700).pack(anchor='w', pady=(2, 6))
-        wrap = tk.Frame(mid, bg='#e5e7eb')
-        wrap.pack(fill='both', expand=True)
+                 wraplength=760).pack(anchor='w', padx=2, pady=(8, 6))
+        wrap = tk.Frame(parent, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True, padx=2)
         cols = ('house', 'credits', 'scenario', 'spent', 'score', 'off')
         self.tree = ttk.Treeview(wrap, columns=cols, show='headings', height=12)
         for c, text, width, anchor in (
@@ -113,9 +139,8 @@ class VeraSaveWindow(tk.Toplevel):
         self.tree.bind('<<TreeviewSelect>>', self._on_pick)
         self.tree.bind('<Double-1>', lambda e: self.ent_amt.focus_set())
 
-        # 操作条
-        bar = tk.Frame(self, bg='#ffffff')
-        bar.pack(fill='x', padx=14, pady=(10, 4))
+        bar = tk.Frame(parent, bg='#ffffff')
+        bar.pack(fill='x', pady=(8, 6))
         tk.Label(bar, text='金额', bg='#ffffff', fg='#374151',
                  font=(FONT_UI, 9)).pack(side='left')
         self.var_amt = tk.StringVar()
@@ -126,36 +151,67 @@ class VeraSaveWindow(tk.Toplevel):
         self.btn_apply = tk.Button(bar, text='改选中阵营', width=12,
                                    command=self._apply, state='disabled')
         self.btn_apply.pack(side='left')
-        self.btn_reload = tk.Button(bar, text='重新解析', width=10, command=self._reload)
-        self.btn_reload.pack(side='left', padx=8)
+        tk.Button(bar, text='重新解析', width=10,
+                  command=self._reload).pack(side='left', padx=8)
 
-        # 底部：状态 + 保存
-        foot = tk.Frame(self, bg='#ffffff')
-        foot.pack(fill='x', padx=14, pady=(0, 12))
-        self.lbl_status = tk.Label(foot, text='正在读取…', bg='#ffffff', fg='#6b7280',
-                                   font=(FONT_UI, 9), anchor='w')
-        self.lbl_status.pack(side='left', fill='x', expand=True)
-        tk.Button(foot, text='关闭', width=8, command=self._on_close).pack(side='right')
-        self.btn_save = tk.Button(foot, text='保存', width=10, command=self._save,
-                                  state='disabled')
-        self.btn_save.pack(side='right', padx=6)
-        self.btn_saveas = tk.Button(foot, text='另存为…', width=10,
-                                    command=self._save_as, state='disabled')
-        self.btn_saveas.pack(side='right')
+    # ---- 页签 2：对象 ----
+    def _build_objects(self, parent):
+        self.lbl_obj = tk.Label(parent, text='正在解析…', bg='#ffffff', fg='#6b7280',
+                                font=(FONT_UI, 9), anchor='w')
+        self.lbl_obj.pack(fill='x', padx=2, pady=(8, 6))
+        wrap = tk.Frame(parent, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True, padx=2, pady=(0, 6))
+        cols = ('cat', 'type', 'owner', 'pos', 'hp', 'id')
+        self.tree_obj = ttk.Treeview(wrap, columns=cols, show='headings', height=12)
+        for c, text, width, anchor in (
+                ('cat', '类别', 70, 'w'), ('type', '类型', 170, 'w'),
+                ('owner', '阵营', 170, 'w'), ('pos', '位置', 100, 'w'),
+                ('hp', '血量', 80, 'e'), ('id', '实体 ID', 90, 'e')):
+            self.tree_obj.heading(c, text=text)
+            self.tree_obj.column(c, width=width, anchor=anchor,
+                                 stretch=(c in ('type', 'owner')))
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=self.tree_obj.yview)
+        self.tree_obj.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.tree_obj.pack(fill='both', expand=True, padx=1, pady=1, side='left')
+
+    # ---- 页签 3：触发 ----
+    def _build_triggers(self, parent):
+        self.lbl_trig = tk.Label(parent, text='正在解析…', bg='#ffffff', fg='#6b7280',
+                                 font=(FONT_UI, 9), anchor='w')
+        self.lbl_trig.pack(fill='x', padx=2, pady=(8, 6))
+        wrap = tk.Frame(parent, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True, padx=2, pady=(0, 6))
+        cols = ('id', 'owner', 'state', 'events', 'actions', 'timer', 'done')
+        self.tree_trig = ttk.Treeview(wrap, columns=cols, show='headings', height=12)
+        for c, text, width, anchor in (
+                ('id', '触发 ID', 150, 'w'), ('owner', '所属方', 120, 'w'),
+                ('state', '状态', 60, 'w'), ('events', '事件', 210, 'w'),
+                ('actions', '动作', 300, 'w'), ('timer', '计时', 90, 'e'),
+                ('done', '完成', 60, 'e')):
+            self.tree_trig.heading(c, text=text)
+            self.tree_trig.column(c, width=width, anchor=anchor,
+                                  stretch=(c in ('events', 'actions')))
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=self.tree_trig.yview)
+        self.tree_trig.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.tree_trig.pack(fill='both', expand=True, padx=1, pady=1, side='left')
 
     # ---------------- 解析（后台） ----------------
     def _start_parse(self):
         if self._busy:
             return
         self._busy = True
-        self.lbl_status.config(text='正在解析正文（85MB 的档约 11 秒）…')
+        self.lbl_status.config(text='正在解析正文（85MB 的档约 11 秒）…', fg='#6b7280')
         path = self.path
 
         def work():
             try:
                 sess = vera_edit.load(path)
                 items = vera_edit.houses(sess)
-                self._q.put(('ok', sess, items))
+                objs, cats = vera_read.objects(sess)
+                trs = vera_read.triggers(sess)
+                self._q.put(('ok', sess, items, objs, cats, trs))
             except Exception as e:                       # noqa: BLE001 —— 线程里必须兜住
                 self._q.put(('err', e))
         threading.Thread(target=work, daemon=True).start()
@@ -165,38 +221,34 @@ class VeraSaveWindow(tk.Toplevel):
             while True:
                 msg = self._q.get_nowait()
                 if msg[0] == 'ok':
-                    self._on_parsed(msg[1], msg[2])
+                    self._on_parsed(msg[1], msg[2], msg[3], msg[4], msg[5])
                 elif msg[0] == 'err':
                     self._busy = False
                     self.lbl_status.config(text='解析失败：%s' % msg[1], fg='#b91c1c')
-                elif msg[0] == 'saved':
-                    self._busy = False
-                    self.lbl_status.config(text=msg[1], fg='#047857')
-                    self.btn_save.config(state='normal')
-                    self.btn_saveas.config(state='normal')
-                    self.btn_apply.config(state='normal')
-                elif msg[0] == 'saverr':
-                    self._busy = False
-                    self.lbl_status.config(text='保存失败：%s' % msg[1], fg='#b91c1c')
-                    self.btn_save.config(state='normal')
-                    self.btn_saveas.config(state='normal')
         except queue.Empty:
             pass
         except Exception as e:                           # 单条坏消息不能让轮询停摆
             self.lbl_status.config(text='消息处理异常：%s' % e, fg='#b91c1c')
         self.after(120, self._poll)
 
-    def _on_parsed(self, sess, items):
+    def _on_parsed(self, sess, items, objs, cats, trs):
         self._busy = False
         self.sess = sess
         self.items = items
+        self.objects = objs
+        self.triggers = trs
         self._fill_tree()
+        self._fill_objects(cats)
+        self._fill_triggers()
         self.btn_apply.config(state='normal')
         self.btn_save.config(state='normal')
         self.btn_saveas.config(state='normal')
+        self.nb.tab(1, text='对象 (%d)' % len(objs))
+        self.nb.tab(2, text='触发 (%d)' % len(trs))
         self.lbl_status.config(
-            text='已解析：%d 个阵营（类型表 %s）'
-                 % (len(items), os.path.basename(sess.schema_path)), fg='#047857')
+            text='已解析：%d 个阵营 / %d 个对象 / %d 条触发（类型表 %s）'
+                 % (len(items), len(objs), len(trs), os.path.basename(sess.schema_path)),
+            fg='#047857')
         if items:
             self.tree.selection_set(self.tree.get_children()[0])
 
@@ -205,9 +257,33 @@ class VeraSaveWindow(tk.Toplevel):
         for it in self.items:
             self.tree.insert('', 'end', iid=str(it['idx']), values=(
                 it['name'], it['credits'], it['scenario_credits'],
-                it['spent_credits'], it['score'],
-                '0x%X' % it['credits_off']))
+                it['spent_credits'], it['score'], '0x%X' % it['credits_off']))
 
+    def _fill_objects(self, cats):
+        self.tree_obj.delete(*self.tree_obj.get_children())
+        for o in self.objects:
+            self.tree_obj.insert('', 'end', values=(
+                CAT_TEXT.get(o['cat'], o['cat']), o['type'], o['owner'],
+                '(%d,%d)' % (o['rx'], o['ry']), o['health'], o['id']))
+        parts = ['%s %d' % (CAT_TEXT.get(k, k), v) for k, v in
+                 sorted(cats.items(), key=lambda kv: -kv[1])]
+        self.lbl_obj.config(text='共 %d 个对象：%s（只读）'
+                            % (len(self.objects), '、'.join(parts) or '无'))
+
+    def _fill_triggers(self):
+        self.tree_trig.delete(*self.tree_trig.get_children())
+        for t in self.triggers:
+            ev = '；'.join('%s=%s' % (e[1], e[2]) for e in t['events']) or '（无）'
+            ac = '；'.join(a[1] for a in t['actions']) or '（无）'
+            tm = '%d+%d' % t['timer'] if t['timer'] else ''
+            self.tree_trig.insert('', 'end', values=(
+                t['id'], t['owner'] or '（地图）',
+                '启用' if t['enabled'] else '禁用', ev, ac, tm, t['completed']))
+        self.lbl_trig.config(
+            text='共 %d 条触发定义（只读；事件/动作名按地编编号对应，'
+                 '计时 = 起始帧+时长）' % len(self.triggers))
+
+    # ---------------- 改值 ----------------
     def _on_pick(self, _ev=None):
         sel = self.tree.selection()
         if not sel:
@@ -218,7 +294,6 @@ class VeraSaveWindow(tk.Toplevel):
                 self.var_amt.set(str(it['credits']))
                 break
 
-    # ---------------- 改值 ----------------
     def _apply(self):
         if not self.sess:
             return
@@ -257,8 +332,12 @@ class VeraSaveWindow(tk.Toplevel):
             return
         self.sess = None
         self.items = []
+        self.objects = []
+        self.triggers = []
         self.dirty = False
         self.tree.delete(*self.tree.get_children())
+        self.tree_obj.delete(*self.tree_obj.get_children())
+        self.tree_trig.delete(*self.tree_trig.get_children())
         self._start_parse()
 
     # ---------------- 保存 ----------------
@@ -282,8 +361,8 @@ class VeraSaveWindow(tk.Toplevel):
         self.dirty = False
         self.path = target
         self.title('VERA20K 存档 · %s' % os.path.basename(target))
-        self.lbl_status.config(
-            text='已写入 %s（%d 字节走了校验）' % (target, end), fg='#047857')
+        self.lbl_status.config(text='已写入 %s（%d 字节走了校验）' % (target, end),
+                               fg='#047857')
 
     def _save(self):
         if not self.sess or self._busy:
@@ -292,10 +371,9 @@ class VeraSaveWindow(tk.Toplevel):
             self.lbl_status.config(text='没有改动', fg='#6b7280')
             return
         if not messagebox.askyesno(
-                '覆盖保存',
-                '覆盖原文件？\n%s\n\n会先写一份 .bak 备份。' % self.path, parent=self):
+                '覆盖保存', '覆盖原文件？\n%s\n\n会先写一份 .bak 备份。' % self.path,
+                parent=self):
             return
-        self._busy = True
         self._verify_then_write(self.path, backup=True)
 
     def _save_as(self):
@@ -309,7 +387,6 @@ class VeraSaveWindow(tk.Toplevel):
             filetypes=[('VERA20K 存档', '*.sav *.bin'), ('所有文件', '*.*')])
         if not target:
             return
-        self._busy = True
         self._verify_then_write(target, backup=False)
 
     # ---------------- 关闭 ----------------
