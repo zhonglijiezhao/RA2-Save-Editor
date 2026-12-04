@@ -432,15 +432,32 @@ class SearchPage(object):
         threading.Thread(target=work, daemon=True).start()
         # 结果统一由常驻的 _poll() 处理（不要在这里另开"临时等待链"）
 
-    # ---------------- 打开：VERA20K 存档（只读信息窗，2026-12-04） ----------------
+    # ---------------- 打开：VERA20K 存档（独立窗口，2026-12-04） ----------------
     def _show_vera_readonly(self, doc):
-        """VERA20K 档打开后只弹信息窗 —— **不替换 `self.doc`**，当前档不受影响。
+        """VERA20K 档 → 独立窗口（阵营金钱可改，其余只读）。**不替换 `self.doc`**。
 
         为什么不接进正常流程：6 步刷新（挂地图 / 扫触发 / 所属方 / AI / 地图页）
         全建立在西木明文和 SWIZZLE 指针表上，对 bincode 值流没有对应物。
-        与其给一堆空页签让人以为"读到了但内容是空的"，不如把**能确定的东西**摊开：
-        存档名、地图、时间、帧号、layout 指纹、两个哈希，外加一句为什么现在只能读。
+        窗口打不开（极少见：tk 版本/字体问题）就退回纯文本对话框，至少让信息看得见。
         """
+        self.status.set('已识别 VERA20K 存档：%s' % os.path.basename(doc.path))
+        try:
+            from ui.vera_editor import VeraSaveWindow
+            win = VeraSaveWindow(self, doc.path, getattr(doc, 'vera', None),
+                                 getattr(self, '_icon_path', None))
+            try:
+                px, py = self.winfo_rootx(), self.winfo_rooty()
+                win.geometry('+%d+%d' % (px + 60, py + 40))
+            except Exception:
+                _swallow()
+            return win
+        except Exception as e:
+            _swallow()
+            self.status.set('VERA20K 窗口打不开（%s），改用文本对话框' % e)
+        self._show_vera_text(doc)
+
+    def _show_vera_text(self, doc):
+        """兜底：纯文本只读信息（原来那个窗口）。"""
         import tkinter as tk
         env = getattr(doc, 'vera', None)
         if not env:

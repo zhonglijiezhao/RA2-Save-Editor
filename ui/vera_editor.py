@@ -1,0 +1,323 @@
+# -*- coding: utf-8 -*-
+"""VERA20K 存档窗口 —— 目前能改「阵营金钱」，其余只读。
+
+★★ 为什么单独一个窗口，而不是接进「所属方金钱」那一页
+    那一页整套是围着西木 `.SAV` 写的：`doc.plain` 明文 + 固定偏移 + CFB 重建落盘。
+    VERA20K 的档是 `VERA20K\\0` + bincode 值流，没有一块能复用；硬塞进去会让
+    "保存"那条链路同时管两种容器，风险远大于收益。所以这里独立一个窗口：
+    读 → 按类型表走查 → 只改那几个字节 → 校验 → 原子落盘，一条直线。
+
+★★ 几个刻意的选择
+    · 解析放在后台线程：85MB 的档走一趟要 ~11 秒，主线程冻住会让人以为程序死了；
+    · 改值**不走查**：偏移在读阵营表时就记下了，改 4 字节而已（长度不变）；
+    · 保存前**必走一遍**（`vera_edit.verify`）：走到最后一个字节才允许写盘，
+      否则宁可报错也不落盘 —— bincode 走错一处，游戏只会给一句"載入遊戲發生錯誤"。
+    · 覆盖原档前先写 `.bak`；另存为不覆盖时不留。
+"""
+import os
+import queue
+import threading
+import tkinter as tk
+
+import vera_edit
+import vera_snapshot
+from tkinter import filedialog
+from tkinter import messagebox
+from tkinter import ttk
+
+FONT_UI = 'Microsoft YaHei UI'
+
+
+class VeraSaveWindow(tk.Toplevel):
+    def __init__(self, master, path, env=None, icon_path=None):
+        tk.Toplevel.__init__(self, master)
+        self.path = path
+        self.env = env or {}
+        self.icon_path = icon_path
+        self.sess = None
+        self.items = []
+        self.dirty = False
+        self._q = queue.Queue()
+        self._busy = False
+
+        self.title('VERA20K 存档 · %s' % os.path.basename(path))
+        self.configure(bg='#ffffff')
+        self.transient(master)
+        self.minsize(760, 560)
+        self._build()
+        if icon_path:
+            try:
+                self.iconbitmap(icon_path)
+            except Exception:
+                pass
+        self._start_parse()
+        self.after(120, self._poll)
+        self.protocol('WM_DELETE_WINDOW', self._on_close)
+
+    # ---------------- 界面 ----------------
+    def _meta_text(self):
+        """窗口顶部的紧凑元信息（比 CLI 那份报告短，够用且不会被裁）。"""
+        e = self.env or {}
+        if not e:
+            return '（信封未解析）'
+        sch = vera_snapshot._schema_status(e['layout'])
+        return '\n'.join([
+            '存档名   %s' % e['description'],
+            '地图     %s      大小 %s' % (e['map_name'], vera_snapshot.fmt_size(e['size'])),
+            '时间     %s      帧号 %d'
+            % (vera_snapshot.timestamp_text(e['save_timestamp']), e['tick']),
+            'layout   0x%08X   %s' % (e['layout'], sch),
+        ])
+
+    def _build(self):
+        hdr = tk.Frame(self, bg='#f4f6f9')
+        hdr.pack(fill='x')
+        tk.Label(hdr, text='VERA20K 存档', bg='#f4f6f9', fg='#111827',
+                 font=(FONT_UI, 12, 'bold')).pack(side='left', padx=14, pady=9)
+        tk.Label(hdr, text=os.path.basename(self.path), bg='#f4f6f9', fg='#6b7280',
+                 font=(FONT_UI, 9)).pack(side='left', padx=4)
+        self.lbl_layout = tk.Label(hdr, text='', bg='#f4f6f9', fg='#6b7280',
+                                   font=(FONT_UI, 9))
+        self.lbl_layout.pack(side='right', padx=14)
+
+        # 元信息（★只放窗口里够用的几行：`vera_snapshot.report()` 那套是给
+        #   CLI / 文本对话框的，19 行塞进来会被裁掉，还得加滚动条）
+        box = tk.Frame(self, bg='#ffffff')
+        box.pack(fill='x', padx=14, pady=(10, 0))
+        self.txt = tk.Text(box, height=5, wrap='word', bd=0, bg='#ffffff',
+                           fg='#374151', font=('Consolas', 9), padx=0, pady=0)
+        self.txt.pack(fill='x')
+        self.txt.insert('1.0', self._meta_text())
+        self.txt.config(state='disabled')
+
+        # 阵营表
+        mid = tk.Frame(self, bg='#ffffff')
+        mid.pack(fill='both', expand=True, padx=14, pady=(10, 0))
+        tk.Label(mid, text='阵营金钱（可改）', bg='#ffffff', fg='#111827',
+                 font=(FONT_UI, 10, 'bold')).pack(anchor='w')
+        tk.Label(mid, text='改的时候「钱包 / 基准 / 已花」三处一起写：基准是下一关继承的起点，'
+                           '只改钱包会让两者对不上。结算分不读钱，不动。',
+                 bg='#ffffff', fg='#6b7280', font=(FONT_UI, 8), justify='left',
+                 wraplength=700).pack(anchor='w', pady=(2, 6))
+        wrap = tk.Frame(mid, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True)
+        cols = ('house', 'credits', 'scenario', 'spent', 'score', 'off')
+        self.tree = ttk.Treeview(wrap, columns=cols, show='headings', height=12)
+        for c, text, width, anchor in (
+                ('house', '阵营', 200, 'w'), ('credits', '钱包', 110, 'e'),
+                ('scenario', '基准', 110, 'e'), ('spent', '已花', 90, 'e'),
+                ('score', '结算分', 80, 'e'), ('off', '偏移', 100, 'e')):
+            self.tree.heading(c, text=text)
+            self.tree.column(c, width=width, anchor=anchor, stretch=(c == 'house'))
+        self.tree.pack(fill='both', expand=True, padx=1, pady=1)
+        self.tree.bind('<<TreeviewSelect>>', self._on_pick)
+        self.tree.bind('<Double-1>', lambda e: self.ent_amt.focus_set())
+
+        # 操作条
+        bar = tk.Frame(self, bg='#ffffff')
+        bar.pack(fill='x', padx=14, pady=(10, 4))
+        tk.Label(bar, text='金额', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_amt = tk.StringVar()
+        self.ent_amt = tk.Entry(bar, textvariable=self.var_amt, width=14,
+                                font=('Consolas', 10))
+        self.ent_amt.pack(side='left', padx=(6, 6))
+        self.ent_amt.bind('<Return>', lambda e: self._apply())
+        self.btn_apply = tk.Button(bar, text='改选中阵营', width=12,
+                                   command=self._apply, state='disabled')
+        self.btn_apply.pack(side='left')
+        self.btn_reload = tk.Button(bar, text='重新解析', width=10, command=self._reload)
+        self.btn_reload.pack(side='left', padx=8)
+
+        # 底部：状态 + 保存
+        foot = tk.Frame(self, bg='#ffffff')
+        foot.pack(fill='x', padx=14, pady=(0, 12))
+        self.lbl_status = tk.Label(foot, text='正在读取…', bg='#ffffff', fg='#6b7280',
+                                   font=(FONT_UI, 9), anchor='w')
+        self.lbl_status.pack(side='left', fill='x', expand=True)
+        tk.Button(foot, text='关闭', width=8, command=self._on_close).pack(side='right')
+        self.btn_save = tk.Button(foot, text='保存', width=10, command=self._save,
+                                  state='disabled')
+        self.btn_save.pack(side='right', padx=6)
+        self.btn_saveas = tk.Button(foot, text='另存为…', width=10,
+                                    command=self._save_as, state='disabled')
+        self.btn_saveas.pack(side='right')
+
+    # ---------------- 解析（后台） ----------------
+    def _start_parse(self):
+        if self._busy:
+            return
+        self._busy = True
+        self.lbl_status.config(text='正在解析正文（85MB 的档约 11 秒）…')
+        path = self.path
+
+        def work():
+            try:
+                sess = vera_edit.load(path)
+                items = vera_edit.houses(sess)
+                self._q.put(('ok', sess, items))
+            except Exception as e:                       # noqa: BLE001 —— 线程里必须兜住
+                self._q.put(('err', e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll(self):
+        try:
+            while True:
+                msg = self._q.get_nowait()
+                if msg[0] == 'ok':
+                    self._on_parsed(msg[1], msg[2])
+                elif msg[0] == 'err':
+                    self._busy = False
+                    self.lbl_status.config(text='解析失败：%s' % msg[1], fg='#b91c1c')
+                elif msg[0] == 'saved':
+                    self._busy = False
+                    self.lbl_status.config(text=msg[1], fg='#047857')
+                    self.btn_save.config(state='normal')
+                    self.btn_saveas.config(state='normal')
+                    self.btn_apply.config(state='normal')
+                elif msg[0] == 'saverr':
+                    self._busy = False
+                    self.lbl_status.config(text='保存失败：%s' % msg[1], fg='#b91c1c')
+                    self.btn_save.config(state='normal')
+                    self.btn_saveas.config(state='normal')
+        except queue.Empty:
+            pass
+        except Exception as e:                           # 单条坏消息不能让轮询停摆
+            self.lbl_status.config(text='消息处理异常：%s' % e, fg='#b91c1c')
+        self.after(120, self._poll)
+
+    def _on_parsed(self, sess, items):
+        self._busy = False
+        self.sess = sess
+        self.items = items
+        self._fill_tree()
+        self.btn_apply.config(state='normal')
+        self.btn_save.config(state='normal')
+        self.btn_saveas.config(state='normal')
+        self.lbl_status.config(
+            text='已解析：%d 个阵营（类型表 %s）'
+                 % (len(items), os.path.basename(sess.schema_path)), fg='#047857')
+        if items:
+            self.tree.selection_set(self.tree.get_children()[0])
+
+    def _fill_tree(self):
+        self.tree.delete(*self.tree.get_children())
+        for it in self.items:
+            self.tree.insert('', 'end', iid=str(it['idx']), values=(
+                it['name'], it['credits'], it['scenario_credits'],
+                it['spent_credits'], it['score'],
+                '0x%X' % it['credits_off']))
+
+    def _on_pick(self, _ev=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        for it in self.items:
+            if it['idx'] == idx:
+                self.var_amt.set(str(it['credits']))
+                break
+
+    # ---------------- 改值 ----------------
+    def _apply(self):
+        if not self.sess:
+            return
+        sel = self.tree.selection()
+        if not sel:
+            self.lbl_status.config(text='先在上面选一个阵营', fg='#b45309')
+            return
+        idx = int(sel[0])
+        item = next((it for it in self.items if it['idx'] == idx), None)
+        if item is None:
+            return
+        try:
+            amount = int(self.var_amt.get().strip().replace(',', ''), 0)
+        except ValueError:
+            self.lbl_status.config(text='金额要写整数（也认 0x 开头的十六进制）', fg='#b45309')
+            return
+        try:
+            _buf, changes = vera_edit.patch_money(self.sess, item, amount)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self.tree.item(str(idx), values=(item['name'], item['credits'],
+                                         item['scenario_credits'],
+                                         item['spent_credits'], item['score'],
+                                         '0x%X' % item['credits_off']))
+        self.lbl_status.config(
+            text='%s：钱包 %s → %s（基准同步、已花 0）；还没写盘'
+                 % (item['name'], changes[0][1], changes[0][2]), fg='#1d4ed8')
+
+    def _reload(self):
+        if self._busy:
+            return
+        if self.dirty and not messagebox.askyesno(
+                '重新解析', '还没保存的改动会丢掉，继续？', parent=self):
+            return
+        self.sess = None
+        self.items = []
+        self.dirty = False
+        self.tree.delete(*self.tree.get_children())
+        self._start_parse()
+
+    # ---------------- 保存 ----------------
+    def _verify_then_write(self, target, backup):
+        """先整份走一遍，走到尾才写。走不通就一个字都不写。"""
+        try:
+            end = vera_edit.verify(self.sess.schema, self.sess.buf)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='校验没通过，未写盘：%s' % e, fg='#b91c1c')
+            return
+        if end != len(self.sess.buf):
+            self.lbl_status.config(
+                text='校验没通过（%d / %d 字节），未写盘' % (end, len(self.sess.buf)),
+                fg='#b91c1c')
+            return
+        try:
+            vera_edit.save_atomic(target, self.sess.buf, backup=backup)
+        except OSError as e:
+            self.lbl_status.config(text='写盘失败：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = False
+        self.path = target
+        self.title('VERA20K 存档 · %s' % os.path.basename(target))
+        self.lbl_status.config(
+            text='已写入 %s（%d 字节走了校验）' % (target, end), fg='#047857')
+
+    def _save(self):
+        if not self.sess or self._busy:
+            return
+        if not self.dirty:
+            self.lbl_status.config(text='没有改动', fg='#6b7280')
+            return
+        if not messagebox.askyesno(
+                '覆盖保存',
+                '覆盖原文件？\n%s\n\n会先写一份 .bak 备份。' % self.path, parent=self):
+            return
+        self._busy = True
+        self._verify_then_write(self.path, backup=True)
+
+    def _save_as(self):
+        if not self.sess or self._busy:
+            return
+        base = os.path.splitext(os.path.basename(self.path))[0]
+        target = filedialog.asksaveasfilename(
+            parent=self, title='另存为', defaultextension='.sav',
+            initialdir=os.path.dirname(self.path),
+            initialfile=base + '_改钱.sav',
+            filetypes=[('VERA20K 存档', '*.sav *.bin'), ('所有文件', '*.*')])
+        if not target:
+            return
+        self._busy = True
+        self._verify_then_write(target, backup=False)
+
+    # ---------------- 关闭 ----------------
+    def _on_close(self):
+        if self.dirty and not messagebox.askyesno(
+                '关闭', '还有改动没写盘，确定关闭？', parent=self):
+            return
+        try:
+            self.destroy()
+        except Exception:
+            pass

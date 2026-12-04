@@ -250,13 +250,28 @@ def report(env, path=''):
         layout_note(env['layout']),
         '类型表      %s' % _schema_status(env['layout']),
         '',
-        '本工具对这个档目前只能「只读」：能看元信息，不能改。',
-        '原因：正文是引擎按自己的类型表写的一整条值流，没有字段名、没有长度前缀，',
-        '而且改帧号/地图名/两个哈希、或让 layout 对不上，引擎都直接拒载。',
-        '要支持编辑，需要先从引擎导出类型表（snapshot-layout --describe），',
-        '再按表逐字节走一遍 —— 那是下一步的事。',
     ]
+    if _schema_found(env['layout']):
+        lines += [
+            '能改        阵营金钱（钱包 / 基准 / 已花，三处一起；见下面那张表）',
+            '只读        其余字段 —— 改结构要重新编码整条值流，暂不做。',
+            '别碰        帧号 / 地图名 / 两个哈希：引擎载入时逐项比对，改了就进不去。',
+        ]
+    else:
+        lines += [
+            '只能看      这份档的类型表还没收录，正文无法定位。',
+            '怎么做      用写入方那个构建跑 `snapshot-layout --describe`，',
+            '            把输出存成 .txt 放进 %LOCALAPPDATA%\\RA2SED_cache\\vera_schema\\。',
+        ]
     return '\n'.join(lines)
+
+
+def _schema_found(layout):
+    try:
+        import vera_schema
+        return vera_schema.find(layout) is not None
+    except Exception:
+        return False
 
 
 def report_path(path):

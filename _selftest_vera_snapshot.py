@@ -118,8 +118,10 @@ def t_info_and_report():
     assert info['layout'] == '0xB3B99F82', info['layout']
     assert '0xB3B99F82' in vs.layout_note(env['layout'])
     txt = vs.report(env, 'x.sav')
-    for k in ('存档名', '地图', '模拟帧号', '地图哈希', '规则哈希', '只读'):
+    for k in ('存档名', '地图', '模拟帧号', '地图哈希', '规则哈希'):
         assert k in txt, k
+    # 收录了类型表就说"能改什么"，没收录就说"只能看" —— 两种措辞都算过
+    assert ('能改' in txt) or ('只能看' in txt), txt[-200:]
 
 
 def t_compat_names():
@@ -421,6 +423,31 @@ def t_money_triple():
         assert any(a <= i < b for a, b in touched), '改到了范围外的字节 0x%X' % i
 
 
+def t_edit_houses():
+    """vera_edit 的读改链路：12 个阵营 → 改一个 → 只动那几处 → 走查到位。"""
+    import vera_edit
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    items = vera_edit.houses(sess)
+    assert len(items) >= 8, len(items)
+    assert all('credits_off' in it for it in items)
+    target = vera_edit.find_house(items, 'Americans')
+    assert target is not None, '没找到 Americans'
+    old = target['credits']
+    buf, changes = vera_edit.patch_money(sess, target, old + 1000)
+    assert target['credits'] == old + 1000, '缓存值没跟着更新'
+    assert all(c[0] != 'score' for c in changes)
+    end = vera_edit.verify(sess.schema, buf)
+    assert end == len(buf), (end, len(buf))
+    items2 = vera_edit.houses(sess)
+    assert vera_edit.find_house(items2, 'Americans')['credits'] == old + 1000
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -444,6 +471,7 @@ def run():
         ('读信封 tick / 地图名（可选）', t_read_header_tick),
         ('改值往返（可选）', t_patch_roundtrip),
         ('金钱三字段互洽（可选）', t_money_triple),
+        ('vera_edit 读改链路（可选）', t_edit_houses),
     ]
     for name, fn in tests:
         check(name, fn)
