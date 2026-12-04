@@ -249,6 +249,27 @@ def t_schema_official_v044():
     assert vsc.fingerprint(text.encode('utf-8')) == 0xD7451610, p
 
 
+def t_schema_pack():
+    """那个「空气墙修复」本地包（0xB3B99F82）的类型表：收录了就必须能读它的档。
+
+    这条是端到端：源码 `_vera_pr/YuriPlanet-vera20k-1efc8ff` 编 `snapshot-layout
+    --describe` ⇒ 文本的 sha256 前 4 字节 = 保存文件里的 layout ⇒ 才能解析正文。
+    """
+    import vera_schema as vsc
+    hit = vsc.find(0xB3B99F82)
+    if not hit:
+        raise SkipTest('本机没收录这个包的类型表（可选样本）')
+    p, text = hit
+    assert vsc.fingerprint(text.encode('utf-8')) == 0xB3B99F82, p
+    here = [q for q in REAL if os.path.exists(q)]
+    if not here:
+        raise SkipTest('样本存档不在')
+    from editor_core import SaveDoc
+    d = SaveDoc(here[0])
+    assert d.vera['layout'] == 0xB3B99F82, hex(d.vera['layout'])
+    assert '已找到' in vs._schema_status(0xB3B99F82), vs._schema_status(0xB3B99F82)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -265,6 +286,7 @@ def run():
         ('类型表指纹公式', t_schema_fingerprint),
         ('类型表收录/列表', t_schema_registry),
         ('官方 v0.4.4 类型表（可选）', t_schema_official_v044),
+        ('本地包类型表 + 真实档（可选）', t_schema_pack),
     ]
     for name, fn in tests:
         check(name, fn)
