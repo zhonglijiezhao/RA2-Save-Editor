@@ -129,7 +129,8 @@ def triggers(sess):
             cm = {n: (a, b, ft) for n, a, b, ft in cond_fields}
             kind = struct.unpack_from('<i', sess.buf, cm['kind'][0])[0]
             val = struct.unpack_from('<i', sess.buf, cm['value'][0])[0]
-            evs.append((kind, event_name(kind), val))
+            evs.append({'kind': kind, 'name': event_name(kind), 'value': val,
+                        'kind_off': cm['kind'][0], 'value_off': cm['value'][0]})
         ac_off = m['actions'][0]
         n_ac = _u64(sess.buf, ac_off)
         a = ac_off + 8
@@ -140,7 +141,17 @@ def triggers(sess):
             ent, _ae = w.struct_fields('ActionEntry', am['entry'][0])
             em = {n: (x, y, z) for n, x, y, z in ent}
             kind = struct.unpack_from('<i', sess.buf, em['kind'][0])[0]
-            acs.append((kind, action_name(kind)))
+            p_off = em['params'][0]
+            p_cnt = _u64(sess.buf, p_off)
+            po = p_off + 8
+            params = []
+            for _j in range(p_cnt):
+                sv, po = w.read_at(Type('leaf', 'str'), po)
+                params.append(sv)
+            acs.append({'kind': kind, 'name': action_name(kind), 'params': params,
+                        'kind_off': em['kind'][0], 'params_off': p_off,
+                        'waypoint_off': em['waypoint_index'][0],
+                        'waypoint': (sess.buf[em['waypoint_index'][0]] or None)})
         defs.append({'id': tid, 'owner': owner, 'enabled': enabled,
                      'events': evs, 'actions': acs,
                      'enabled_off': m['enabled'][0]})

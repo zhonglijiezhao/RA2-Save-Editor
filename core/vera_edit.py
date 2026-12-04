@@ -233,7 +233,7 @@ def _bump_counts(buf, counts, delta):
         buf[off:off + 8] = int(new).to_bytes(8, 'little')
 
 
-def _splice(sess, at, remove_len, insert_bytes, counts, what):
+def _splice(sess, at, remove_len, insert_bytes, counts, what, check=True):
     """在 `at` 处删 `remove_len` 字节、插入 `insert_bytes`，再把 `counts` 各 ±1。
 
     ★为什么不担心偏移失效：seq/map 的计数一定在它的**元素之前**，祖先的计数又在
@@ -243,9 +243,10 @@ def _splice(sess, at, remove_len, insert_bytes, counts, what):
     new = bytes(buf[:at]) + insert_bytes + bytes(buf[at + remove_len:])
     patched = bytearray(new)
     _bump_counts(patched, counts, 1 if insert_bytes else -1)
-    end = verify(sess.schema, bytes(patched))
-    if end != len(patched):
-        raise vera_walk.Desync(end, '%s 后长度对不上（%d / %d）' % (what, end, len(patched)))
+    if check:                       # 批量拼接时关掉，最后统一验一次（否则每个元素走一遍 84MB）
+        end = verify(sess.schema, bytes(patched))
+        if end != len(patched):
+            raise vera_walk.Desync(end, '%s 后长度对不上（%d / %d）' % (what, end, len(patched)))
     sess.buf = bytes(patched)
     sess.walker = vera_walk.Walker(sess.schema, sess.buf)
     return sess.buf
@@ -281,22 +282,24 @@ def element_bytes(sess, path, index):
     return sess.buf[a:b]
 
 
-def insert_element(sess, path, index, raw):
+def insert_element(sess, path, index, raw, check=True):
     """把一个元素（原始字节）插进 seq/map 的第 index 位，并把所有祖先计数 +1。"""
     info = sess.walker.locate(path)
     a, _b = _elem_range(sess.walker, info, index)
-    counts = [(info['count_off'], info['count'])] + list(info['ancestors'])
-    return _splice(sess, a, 0, raw, counts, '插入元素')
+    # ★只改**这个容器自己**的计数：往外层插的是"元素内部变长"，外层元素个数没变。
+    #   早期版本把祖先计数也 +1，结果把 trigger_types 的条数改成了 0（整个触发消失）。
+    counts = [(info['count_off'], info['count'])]
+    return _splice(sess, a, 0, raw, counts, '插入元素', check)
 
 
-def remove_element(sess, path, index):
+def remove_element(sess, path, index, check=True):
     """删掉第 index 个元素，并把所有祖先计数 -1。"""
     info = sess.walker.locate(path)
     a, b = _elem_range(sess.walker, info, index)
     if b <= a:
         raise ValueError('第 %d 个元素是空的，删不了' % index)
-    counts = [(info['count_off'], info['count'])] + list(info['ancestors'])
-    return _splice(sess, a, b - a, b'', counts, '删除元素')
+    counts = [(info['count_off'], info['count'])]
+    return _splice(sess, a, b - a, b'', counts, '删除元素', check)
 
 
 def set_string(sess, path, text):
@@ -376,3 +379,62 @@ def _apply_raw(sess, patches):
         out.append((off, old, int(val)))
     sess.buf = bytes(buf)
     return sess.buf, out
+
+
+# ---------------- 触发器：事件与动作 ----------------
+def _str_blob(text):
+    raw = text.encode('utf-8') if isinstance(text, str) else bytes(text)
+    return int(len(raw)).to_bytes(8, 'little') + raw
+
+
+def _trigger_def_path(trig_index, rest):
+    return (['sim', 'trigger_runtime', 'definitions', 'trigger_types', trig_index] + list(rest))
+
+
+def set_event(sess, trig, ev_index, kind=None, value=None):
+    """改触发第 ev_index 个事件的 类型(kind) / 参数(value)。
+
+    两个都是 i32（`EventCondition`），原位 4 字节，不改长度。
+    事件类型编号就是原版 TriggerEventType（`fa2_tables.event_name` 能翻）。
+    """
+    if trig.get('index') is None:
+        raise ValueError('触发缺少 index')
+    ev = trig['events'][ev_index]
+    patches = []
+    if kind is not None:
+        patches.append((ev['kind_off'], 4, int(kind), True))
+    if value is not None:
+        patches.append((ev['value_off'], 4, int(value), True))
+    if not patches:
+        return []
+    _apply(sess, patches)
+    if kind is not None:
+        ev['kind'] = int(kind)
+    if value is not None:
+        ev['value'] = int(value)
+    return patches
+
+
+def set_action(sess, trig, action_index, kind=None, params=None):
+    """改触发第 action_index 个动作的 类型(kind) / 参数表(params)。
+
+    `kind` 是 i32（原位）；`params` 是 `seq<str>` —— **变长**，逐个删/插后统一验一次。
+    参数含义随动作类型而定（VERA 存的是已解析好的字符串，不是地编里的数字），
+    所以这里只提供"照单写入"的能力，语义由调用方负责。
+    """
+    act = trig['actions'][action_index]
+    if kind is not None:
+        _apply(sess, [(act['kind_off'], 4, int(kind), True)])
+        act['kind'] = int(kind)
+    if params is not None:
+        path = _trigger_def_path(trig['index'], ['actions', action_index, 'entry', 'params'])
+        info = sess.walker.locate(path)
+        for i in range(info['count'] - 1, -1, -1):        # 从后往前删，下标不移位
+            remove_element(sess, path, i, check=False)
+        for i, text in enumerate(params):
+            insert_element(sess, path, i, _str_blob(text), check=False)
+        end = verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '改参数后长度对不上（%d / %d）' % (end, len(sess.buf)))
+        act['params'] = list(params)
+    return act

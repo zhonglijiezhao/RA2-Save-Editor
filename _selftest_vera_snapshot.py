@@ -614,6 +614,47 @@ def t_batch():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_edit_trigger_parts():
+    """改事件参数与动作参数（动作参数是变长 seq<str>）。
+
+    ★回归点：以前把"祖先计数"也一起 ±1，导致在 params 里插入/删除后
+      `trigger_types` 的条数被改成 0 —— 整条触发凭空消失。这里专门断言触发条数不变。
+    """
+    import vera_edit
+    import vera_read
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    trs = vera_read.triggers(sess)
+    if not trs or not trs[0]['actions']:
+        raise SkipTest('这份档没有带动作的触发')
+    n_trig = len(trs)
+    t = trs[0]
+    ev0 = t['events'][0] if t['events'] else None
+    if ev0 is not None:
+        # ★先把期望值取出来：set_event 会就地更新同一个 dict，事后 ev0['value'] 已经变了
+        want = ev0['value'] + 1
+        vera_edit.set_event(sess, t, 0, value=want)
+        ev = vera_read.triggers(sess)[0]['events'][0]
+        assert ev['value'] == want, ev
+    old_params = list(t['actions'][0]['params'])
+    vera_edit.set_action(sess, t, 0, params=['1', '2', '3'])
+    after = vera_read.triggers(sess)
+    assert len(after) == n_trig, '触发条数变了：%d → %d（祖先计数被误改）' % (n_trig, len(after))
+    assert after[0]['actions'][0]['params'] == ['1', '2', '3'], after[0]['actions'][0]['params']
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+    # 参数改回原样，字节数应当复原
+    n_now = len(sess.buf)
+    vera_edit.set_action(sess, after[0], 0, params=old_params)
+    assert after[0]['actions'][0]['params'] == old_params
+    assert len(sess.buf) != n_now, '改回原参数应该改变字节数'
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -645,6 +686,7 @@ def run():
         ('变长：改字符串（可选）', t_splice_string),
         ('变长：seq 增删（可选）', t_splice_seq),
         ('批量改所属/血量（可选）', t_batch),
+        ('触发事件/动作改造（可选）', t_edit_trigger_parts),
     ]
     for name, fn in tests:
         check(name, fn)

@@ -38,6 +38,8 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
         # 走到最后一个字节 = 类型表与这份档是同一棵树；顺带列出带偏移的纲目。
     RA2存档编辑器.exe --vera-get <存档> <路径>            # 读字段（例 sim.houses.states[0].economy.credits）
     RA2存档编辑器.exe --vera-set <存档> <输出> <路径> <值>  # 改定长整数（原地长度不变，写完重走校验）
+    RA2存档编辑器.exe --vera-trigger <存档> <输出> <触发ID> [--event N --ekind K --evalue V]
+                                            [--action N --akind K --params a,b]   # ★改触发的事件/动作
     RA2存档编辑器.exe --vera-setstr <存档> <输出> <路径> <文本>   # ★改字符串（长度可变）
         # 例：--vera-setstr in.sav out.sav description "[盟軍 01 - 改过名]"
         # 变长编辑 = 重写自身长度 + 拼接字节；祖先 seq/map 计数不动，写完整份重走校验。
@@ -459,6 +461,90 @@ def vera_setstr_cmd(args):
                   '长度        %d → %d 字节（差 %+d）\n校验        重走恰好到尾 ✅'
                   % (out, path_s, old, text, len(open(src, "rb").read()), len(sess.buf),
                      len(sess.buf) - len(open(src, "rb").read())))
+    return 0
+
+
+def vera_trigger_cmd(args):
+    """`--vera-trigger`：改一条触发的事件/动作（VERA 版，对应西木那边的 --retarget）。
+
+    用法：
+        --vera-trigger <存档> <输出> <触发ID> [--event N] [--ekind K] [--evalue V]
+                                             [--action N] [--akind K] [--params "a,b"]
+    事件/动作的 kind 都用原版 TriggerEventType / ActionType 编号（fa2_tables 那套）。
+    动作参数是 `seq<str>`（变长）—— 含义随动作类型而定，本工具只照单写入。
+    """
+    import vera_edit
+    import vera_read
+    if len(args) < 3:
+        _write_report('用法: --vera-trigger <存档> <输出> <触发ID> '
+                      '[--event N --ekind K --evalue V] [--action N --akind K --params a,b]')
+        return 2
+    src, out, tid = args[0], args[1], args[2]
+    opt = {'event': None, 'ekind': None, 'evalue': None,
+           'action': None, 'akind': None, 'params': None}
+    i = 3
+    while i < len(args) - 1:
+        k = args[i].lstrip('-')
+        if k in opt:
+            opt[k] = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    try:
+        sess = vera_edit.load(src)
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    trs = vera_read.triggers(sess)
+    trig = next((t for t in trs if str(t['id']).lower() == tid.lower()), None)
+    if trig is None:
+        _write_report('× 没有这条触发：%r\n现有：%s'
+                      % (tid, '、'.join(str(t['id']) for t in trs[:20]) or '（无）'))
+        return 2
+    lines = ['触发        %s（第 %d 条）' % (trig['id'], trig['index'])]
+    try:
+        if opt['event'] is not None:
+            ev = int(opt['event'])
+            if ev >= len(trig['events']):
+                _write_report('× 这条触发只有 %d 个事件' % len(trig['events']))
+                return 2
+            old = dict(trig['events'][ev])
+            vera_edit.set_event(sess, trig, ev,
+                                kind=int(opt['ekind']) if opt['ekind'] is not None else None,
+                                value=int(opt['evalue']) if opt['evalue'] is not None else None)
+            new = vera_read.triggers(sess)[trig['index']]['events'][ev]
+            lines.append('  事件 #%d  %s(%d)=%s → %s(%d)=%s'
+                         % (ev, old['name'], old['kind'], old['value'],
+                            new['name'], new['kind'], new['value']))
+        if opt['action'] is not None:
+            ai = int(opt['action'])
+            if ai >= len(trig['actions']):
+                _write_report('× 这条触发只有 %d 个动作' % len(trig['actions']))
+                return 2
+            old = dict(trig['actions'][ai])
+            params = (opt['params'].split(',') if opt['params'] is not None else None)
+            vera_edit.set_action(sess, trig, ai,
+                                 kind=int(opt['akind']) if opt['akind'] is not None else None,
+                                 params=params)
+            new = vera_read.triggers(sess)[trig['index']]['actions'][ai]
+            lines.append('  动作 #%d  %s(%d) %r → %s(%d) %r'
+                         % (ai, old['name'], old['kind'], old['params'],
+                            new['name'], new['kind'], new['params']))
+        if len(lines) == 1:
+            _write_report('× 没给要改什么（--event / --action）')
+            return 2
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            _write_report('× 改完长度对不上（%d / %d），已放弃' % (end, len(sess.buf)))
+            return 1
+        vera_edit.save_atomic(out, sess.buf,
+                              backup=(os.path.abspath(out) == os.path.abspath(src)))
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 1
+    lines += ['', '已写入      %s' % out,
+              '校验        重走 %d 字节，恰好到尾 ✅' % len(sess.buf)]
+    _write_report('\n'.join(lines))
     return 0
 
 
@@ -2838,6 +2924,9 @@ def main():
     if '--vera-set' in sys.argv:
         i = sys.argv.index('--vera-set')
         return vera_set_cmd(sys.argv[i + 1:])
+    if '--vera-trigger' in sys.argv:
+        i = sys.argv.index('--vera-trigger')
+        return vera_trigger_cmd(sys.argv[i + 1:])
     if '--vera-setstr' in sys.argv:
         i = sys.argv.index('--vera-setstr')
         return vera_setstr_cmd(sys.argv[i + 1:])

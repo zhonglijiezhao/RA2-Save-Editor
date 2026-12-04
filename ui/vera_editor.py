@@ -332,8 +332,8 @@ class VeraSaveWindow(tk.Toplevel):
     def _fill_triggers(self):
         self.tree_trig.delete(*self.tree_trig.get_children())
         for i, t in enumerate(self.triggers):
-            ev = '；'.join('%s=%s' % (e[1], e[2]) for e in t['events']) or '（无）'
-            ac = '；'.join(a[1] for a in t['actions']) or '（无）'
+            ev = '；'.join('%s=%s' % (e['name'], e['value']) for e in t['events']) or '（无）'
+            ac = '；'.join(a['name'] for a in t['actions']) or '（无）'
             tm = '%d+%d' % t['timer'] if t['timer'] else ''
             self.tree_trig.insert('', 'end', iid=str(i), values=(
                 t['id'], t['owner'] or '（地图）',
@@ -488,8 +488,8 @@ class VeraSaveWindow(tk.Toplevel):
             self.lbl_status.config(text='改不了：%s' % e, fg='#b91c1c')
             return
         self.dirty = True
-        ev = '；'.join('%s=%s' % (e[1], e[2]) for e in t['events']) or '（无）'
-        ac = '；'.join(a[1] for a in t['actions']) or '（无）'
+        ev = '；'.join('%s=%s' % (e['name'], e['value']) for e in t['events']) or '（无）'
+        ac = '；'.join(a['name'] for a in t['actions']) or '（无）'
         tm = '%d+%d' % t['timer'] if t['timer'] else ''
         self.tree_trig.item(str(t['index']), values=(
             t['id'], t['owner'] or '（地图）', '启用' if on else '禁用',
