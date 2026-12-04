@@ -31,6 +31,9 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
         # 和西木 .SAV 完全不通用。这里只解**信封**：存档名/地图/时间/帧号/layout 指纹/
         # 地图哈希/规则哈希。正文是引擎按自己类型表写的一整条值流，要编辑得先导出类型表
         # （引擎自带 `snapshot-layout --describe`），本工具暂不解析。
+    RA2存档编辑器.exe --vera-schema [类型表.txt [存档]]    # ★VERA20K 类型表：收录/核对
+        # 不带参数 = 列出已收录的；带类型表 = 打印它的指纹；再带一个存档 = 核对能否读它。
+        # 类型表放 %LOCALAPPDATA%\RA2SED_cache\vera_schema\（或环境变量 VERA20K_SCHEMA_DIR）。
     RA2存档编辑器.exe --putunit <in> <out> <类型> <cx> <cy> [--house 阵营] [--vet 0|1|2]
                               # ★克隆放置单位（同类型克隆，U2 游戏内已验收）
                               #   带 --house ⇒ **给对面刷兵**（改记录 +352/+560 的所属方）
@@ -203,6 +206,52 @@ def vera_info(paths):
             continue
         blocks.append(vera_snapshot.report(env, p))
     _write_report('\n\n'.join(blocks))
+    return 0
+
+
+def vera_schema_cmd(args):
+    """`--vera-schema`：管理/核对 VERA20K 类型表（layout description）。
+
+    用法：
+        --vera-schema                          列出已收录的类型表与指纹
+        --vera-schema <schema.txt>             打印它的指纹、类型数
+        --vera-schema <schema.txt> <存档>      核对这份类型表能不能读那份存档
+    """
+    import vera_schema
+    if not args:
+        _write_report(vera_schema.list_text())
+        return 0
+    p = args[0]
+    if not os.path.exists(p):
+        _write_report('× 文件不存在：%s' % p)
+        return 2
+    try:
+        fp, text = vera_schema.load(p)
+    except OSError as e:
+        _write_report('× 读不了 %s：%s' % (p, e))
+        return 2
+    lines = ['类型表      %s' % p,
+             '指纹        0x%08X (%d)' % (fp, fp),
+             '类型数      %d' % vera_schema.type_count(text)]
+    if len(args) > 1:
+        import vera_snapshot
+        save = args[1]
+        try:
+            env = vera_snapshot.probe(save)
+        except vera_snapshot.VeraFormatError as e:
+            _write_report('× 存档信封读不出来：%s' % e)
+            return 2
+        if env is None:
+            _write_report('× 不是 VERA20K 存档：%s' % save)
+            return 2
+        ok = env['layout'] == fp
+        lines += ['存档        %s' % save,
+                  '存档指纹    0x%08X' % env['layout'],
+                  '结论        %s' % ('一致 ✅ 这份类型表能读它' if ok else
+                                      '不一致 ❌ 不是同一个构建写的，不能用')]
+        _write_report('\n'.join(lines))
+        return 0 if ok else 1
+    _write_report('\n'.join(lines))
     return 0
 
 
@@ -2495,6 +2544,11 @@ def main():
                           '用法: %s --selftest <存档.SAV>' % (sav, sys.argv[0]))
             return 2
         return selftest(sav)
+    if '--vera-schema' in sys.argv:
+        # ★2026-12-04：VERA20K 类型表（layout description）的收录与核对。
+        #   类型表是"跟着构建走的数据"：指纹对不上就一个字节都用不了。
+        i = sys.argv.index('--vera-schema')
+        return vera_schema_cmd([a for a in sys.argv[i + 1:] if not a.startswith('-')])
     if '--vera-info' in sys.argv:
         # ★2026-12-04：VERA20K（Rust 引擎）存档的只读信封。它和西木 .SAV 是两套容器，
         #   别和上面的 --tables / --selftest 混着用。

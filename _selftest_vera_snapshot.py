@@ -208,6 +208,47 @@ def t_westwood_regression():
     assert d.records, '西木档解析不出记录（回归失败）'
 
 
+def t_schema_fingerprint():
+    """类型表指纹公式：sha256(文本)[0:4] LE | 0x80000000。"""
+    import vera_schema as vsc
+    # 固定输入 → 固定指纹（公式本身回归，不依赖任何外部文件）
+    text = b'GameSnapshot\nFoo struct{a:u32}\n'
+    fp = vsc.fingerprint(text)
+    import hashlib
+    import struct as _s
+    want = _s.unpack('<I', hashlib.sha256(text).digest()[:4])[0] | 0x80000000
+    assert fp == want, (hex(fp), hex(want))
+    assert fp & 0x80000000, '最高位必须置 1'
+    # 差一个字节就必须变（否则"验真"没意义）
+    assert vsc.fingerprint(text + b' ') != fp
+
+
+def t_schema_registry():
+    """已收录的类型表：能列出来，且每个文件的指纹与 load() 算的一致。"""
+    import vera_schema as vsc
+    txt = vsc.list_text()
+    assert '类型表' in txt
+    files = vsc.schema_files()
+    for p in files[:3]:
+        fp, text = vsc.load(p)
+        assert vsc.fingerprint(text.encode('utf-8')) == fp, p
+        assert text.strip(), p
+
+
+def t_schema_official_v044():
+    """官方 v0.4.4 的类型表（若已收录）指纹必须是 0xD7451610。
+
+    这是"编译出来的类型表 + 公式"的端到端回归：0xD7451610 是 2026-12-04
+    用 v0.4.4 源码编 `snapshot-layout --describe` 得到、并与二进制自报值核对过的。
+    """
+    import vera_schema as vsc
+    hit = vsc.find(0xD7451610)
+    if not hit:
+        raise SkipTest('本机没收录官方 v0.4.4 类型表（可选样本）')
+    p, text = hit
+    assert vsc.fingerprint(text.encode('utf-8')) == 0xD7451610, p
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -221,6 +262,9 @@ def run():
         ('真实 VERA20K 样本（可选）', t_real_files),
         ('SaveDoc 集成（可选）', t_savedoc_integration),
         ('西木存档回归（可选）', t_westwood_regression),
+        ('类型表指纹公式', t_schema_fingerprint),
+        ('类型表收录/列表', t_schema_registry),
+        ('官方 v0.4.4 类型表（可选）', t_schema_official_v044),
     ]
     for name, fn in tests:
         check(name, fn)

@@ -222,6 +222,15 @@ def fmt_size(n):
         n /= 1024.0
 
 
+def _schema_status(layout):
+    """类型表有没有收录 —— 报告里那一行（失败不能拖垮整个报告）。"""
+    try:
+        import vera_schema
+        return vera_schema.status_text(layout)
+    except Exception:
+        return '未知（类型表模块不可用）'
+
+
 def report(env, path=''):
     """给人看的整段报告（只读窗口 / CLI `--vera-info` 共用）。"""
     lines = [
@@ -239,6 +248,7 @@ def report(env, path=''):
         '规则哈希    0x%016X' % env['rules_hash'],
         '',
         layout_note(env['layout']),
+        '类型表      %s' % _schema_status(env['layout']),
         '',
         '本工具对这个档目前只能「只读」：能看元信息，不能改。',
         '原因：正文是引擎按自己的类型表写的一整条值流，没有字段名、没有长度前缀，',
