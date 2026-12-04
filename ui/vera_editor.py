@@ -209,7 +209,11 @@ class VeraSaveWindow(tk.Toplevel):
         self.cmb_owner.pack(side='left', padx=(4, 4))
         tk.Button(bar, text='改所属', width=8,
                   command=self._apply_obj_owner).pack(side='left')
-        tk.Label(bar, text='  （位置不支持：挪格要同时改占用格，暂不做）',
+        tk.Button(bar, text='批量(同类型)', width=13,
+                  command=lambda: self._batch('type')).pack(side='left', padx=(10, 4))
+        tk.Button(bar, text='批量(同类别)', width=13,
+                  command=lambda: self._batch('cat')).pack(side='left')
+        tk.Label(bar, text='  位置不支持：挪格/增删要同时维护占用格',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left')
 
     # ---- 页签 3：触发 ----
@@ -425,6 +429,45 @@ class VeraSaveWindow(tk.Toplevel):
         self.dirty = True
         self._refresh_obj_row(self.objects.index(o))
         self.lbl_status.config(text='%s 所属方 → %s；还没写盘' % (o['type'], house['name']),
+                               fg='#1d4ed8')
+
+    def _batch(self, mode):
+        """把「同类型 / 同类别」的对象一起改成上面输入的血量与所属方。
+
+        ★只动定长字段（每对象 8 字节），不碰结构、不碰占用格 —— 和原版编辑器
+          的"整类改所属"是同一类操作，风险最低。
+        """
+        if not self.sess:
+            return
+        o = self._obj_at()
+        if o is None:
+            return
+        house = next((it for it in self.items if it['name'] == self.var_owner.get().strip()), None)
+        try:
+            hp = int(self.var_hp.get().strip().replace(',', ''), 0)
+        except ValueError:
+            self.lbl_status.config(text='血量要写整数', fg='#b45309')
+            return
+        group = (vera_edit.same_type(self.objects, o) if mode == 'type'
+                 else vera_edit.same_cat(self.objects, o))
+        label = ('同类型 %s' % o['type']) if mode == 'type' else ('同类别 %s' % CAT_TEXT.get(o['cat'], o['cat']))
+        msg = '把 %s 的 %d 个对象全部改成：血量 %d' % (label, len(group), hp)
+        if house is not None:
+            msg += '、所属方 %s' % house['name']
+        msg += '？'
+        if not messagebox.askyesno('批量修改', msg, parent=self):
+            return
+        try:
+            vera_edit.batch_health(self.sess, group, hp)
+            if house is not None:
+                vera_edit.batch_owner(self.sess, group, house['name_id'], house['name'])
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='批量改失败：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        for i, x in enumerate(self.objects):
+            self._refresh_obj_row(i)
+        self.lbl_status.config(text='%s 的 %d 个对象已改（还没写盘）' % (label, len(group)),
                                fg='#1d4ed8')
 
     # ---------------- 触发改值 ----------------

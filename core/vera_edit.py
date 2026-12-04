@@ -326,3 +326,53 @@ def set_description(sess, text):
     信封里唯一能安全改的；改完在游戏的「载入游戏」列表里就是新名字。
     """
     return set_string(sess, ['description'], text)
+
+
+# ---------------- 批量（只动定长字段，不碰结构） ----------------
+def batch_owner(sess, objs, owner_id, owner_name=None, only=None):
+    """把一批对象的所属方改成同一个阵营。`only` = 'type' / 'cat' 只对同类型/同类别生效。
+
+    每个对象只有 4 个字节要改，但**改完必须一次性重走校验**（几十次小改各自走查太慢）。
+    """
+    picked = _filter(objs, only)
+    for o in picked:
+        sess.buf, _ = _apply_raw(sess, [(o['owner_off'], 4, owner_id, False)])
+        o['owner_id'] = int(owner_id)
+        if owner_name is not None:
+            o['owner'] = owner_name
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)   # 批量改完重建一次
+    return picked
+
+
+def batch_health(sess, objs, hp, only=None):
+    """把一批对象的血量改成同一个值。"""
+    picked = _filter(objs, only)
+    for o in picked:
+        sess.buf, _ = _apply_raw(sess, [(o['health_off'], 4, hp, True)])
+        o['health'] = int(hp)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+    return picked
+
+
+def _filter(objs, only):
+    return list(objs)
+
+
+def same_type(objs, ref):
+    return [o for o in objs if o['type'] == ref['type']]
+
+
+def same_cat(objs, ref):
+    return [o for o in objs if o['cat'] == ref['cat']]
+
+
+def _apply_raw(sess, patches):
+    """跟 `_apply` 一样，但**不重建 walker**（批量时省掉几十次对象创建）。"""
+    buf = bytearray(sess.buf)
+    out = []
+    for off, size, val, signed in patches:
+        old = int.from_bytes(buf[off:off + size], 'little', signed=signed)
+        buf[off:off + size] = int(val).to_bytes(size, 'little', signed=signed)
+        out.append((off, old, int(val)))
+    sess.buf = bytes(buf)
+    return sess.buf, out

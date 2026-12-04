@@ -586,6 +586,34 @@ def t_splice_seq():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_batch():
+    """批量改所属/血量：整批改完只重走一次校验，读回来数量对得上。"""
+    import vera_edit
+    import vera_read
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    houses = vera_edit.houses(sess)
+    if len(houses) < 2:
+        raise SkipTest('阵营太少')
+    ref = objs[0]
+    group = vera_edit.same_type(objs, ref)
+    target = next(h for h in houses if h['name'] != ref['owner'])
+    vera_edit.batch_owner(sess, group, target['name_id'], target['name'])
+    vera_edit.batch_health(sess, group, 4321)
+    got, _c2 = vera_read.objects(sess)
+    same = [o for o in got if o['type'] == ref['type']]
+    assert len(same) == len(group), (len(same), len(group))
+    assert all(o['owner'] == target['name'] and o['health'] == 4321 for o in same)
+    assert len(sess.buf) == os.path.getsize(p), '批量改不该改变长度'
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -616,6 +644,7 @@ def run():
         ('对象血量/所属改值（可选）', t_edit_object),
         ('变长：改字符串（可选）', t_splice_string),
         ('变长：seq 增删（可选）', t_splice_seq),
+        ('批量改所属/血量（可选）', t_batch),
     ]
     for name, fn in tests:
         check(name, fn)
