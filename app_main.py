@@ -38,6 +38,9 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
         # 走到最后一个字节 = 类型表与这份档是同一棵树；顺带列出带偏移的纲目。
     RA2存档编辑器.exe --vera-get <存档> <路径>            # 读字段（例 sim.houses.states[0].economy.credits）
     RA2存档编辑器.exe --vera-set <存档> <输出> <路径> <值>  # 改定长整数（原地长度不变，写完重走校验）
+    RA2存档编辑器.exe --vera-setstr <存档> <输出> <路径> <文本>   # ★改字符串（长度可变）
+        # 例：--vera-setstr in.sav out.sav description "[盟軍 01 - 改过名]"
+        # 变长编辑 = 重写自身长度 + 拼接字节；祖先 seq/map 计数不动，写完整份重走校验。
     RA2存档编辑器.exe --vera-money <存档> <输出> <阵营> <金额> [--spent N] [--scenario N]
         # ★改 VERA 战役金钱：credits / scenario_credits / spent_credits **三个一起改**
         #   （钱包=新值、基准=新值、已花=0）。结算分 score 不读钱，不动它。
@@ -417,6 +420,45 @@ def vera_money_cmd(args):
               '说明        score（结算分）不读钱，未改动；'
               'scenario_credits 是下一关结转的基准，所以跟钱包同步。']
     _write_report('\n'.join(lines))
+    return 0
+
+
+def vera_setstr_cmd(args):
+    """`--vera-setstr <存档> <输出> <路径> <文本>`：改一个字符串（长度可以变）。
+
+    变长编辑走 `vera_edit.set_string`：重写它自己的 u64 长度前缀 + 拼接字节，
+    祖先的 seq/map 计数不受影响；写完整份重走一遍。常用路径：
+        description                       存档名（引擎不校验，改了列表里就是新名字）
+        sim.session.map_name              不要动 —— 载入时会跟正文比对
+    """
+    import vera_edit
+    import vera_walk
+    if len(args) < 4:
+        _write_report('用法: --vera-setstr <存档> <输出> <路径> <文本>')
+        return 2
+    src, out, path_s, text = args[0], args[1], args[2], ' '.join(args[3:])
+    try:
+        sess = vera_edit.load(src)
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    path = vera_walk.parse_path(path_s)
+    try:
+        old = sess.walker.read_str(path)
+        vera_edit.set_string(sess, path, text)
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 1
+    try:
+        vera_edit.save_atomic(out, sess.buf,
+                              backup=(os.path.abspath(out) == os.path.abspath(src)))
+    except OSError as e:
+        _write_report('× 写盘失败：%s' % e)
+        return 1
+    _write_report('已写入      %s\n路径        %s\n原值        %r\n新值        %r\n'
+                  '长度        %d → %d 字节（差 %+d）\n校验        重走恰好到尾 ✅'
+                  % (out, path_s, old, text, len(open(src, "rb").read()), len(sess.buf),
+                     len(sess.buf) - len(open(src, "rb").read())))
     return 0
 
 
@@ -2796,6 +2838,9 @@ def main():
     if '--vera-set' in sys.argv:
         i = sys.argv.index('--vera-set')
         return vera_set_cmd(sys.argv[i + 1:])
+    if '--vera-setstr' in sys.argv:
+        i = sys.argv.index('--vera-setstr')
+        return vera_setstr_cmd(sys.argv[i + 1:])
     if '--vera-schema' in sys.argv:
         # ★2026-12-04：VERA20K 类型表（layout description）的收录与核对。
         #   类型表是"跟着构建走的数据"：指纹对不上就一个字节都用不了。

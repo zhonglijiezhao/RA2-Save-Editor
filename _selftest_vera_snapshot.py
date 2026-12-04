@@ -540,6 +540,52 @@ def t_edit_object():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_splice_string():
+    """改字符串（变长）：长度跟着变、走查仍到最后、回读一致。"""
+    import vera_edit
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    old = sess.walker.read_str(['description'])
+    n0 = len(sess.buf)
+    vera_edit.set_description(sess, '[测试-更长一点的存档名]')
+    assert len(sess.buf) != n0, '长度该变'
+    assert sess.walker.read_str(['description']) == '[测试-更长一点的存档名]'
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+    vera_edit.set_description(sess, old)
+    assert len(sess.buf) == n0, '改回原长度时字节数应复原'
+    assert sess.walker.read_str(['description']) == old
+
+
+def t_splice_seq():
+    """seq 末尾插一条再删掉：计数复原、旧元素不变、整份仍到尾。"""
+    import vera_edit
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    n0 = len(sess.buf)
+    cnt0 = sess.walker.locate(['sim', 'interner'])['count']
+    first = sess.walker.read_str(['sim', 'interner', 0])
+    raw = b'\x03' + b'\x00' * 7 + b'abc'          # u64 长度 3 + "abc"
+    vera_edit.insert_element(sess, ['sim', 'interner'], cnt0, raw)
+    assert sess.walker.locate(['sim', 'interner'])['count'] == cnt0 + 1
+    assert sess.walker.read_str(['sim', 'interner', cnt0]) == 'abc'
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+    vera_edit.remove_element(sess, ['sim', 'interner'], cnt0)
+    assert sess.walker.locate(['sim', 'interner'])['count'] == cnt0
+    assert len(sess.buf) == n0, '删回去应复原字节数'
+    assert sess.walker.read_str(['sim', 'interner', 0]) == first, '旧 id 不该移位'
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -568,6 +614,8 @@ def run():
         ('触发只读浏览（可选）', t_read_triggers),
         ('触发启用位改值（可选）', t_edit_trigger_toggle),
         ('对象血量/所属改值（可选）', t_edit_object),
+        ('变长：改字符串（可选）', t_splice_string),
+        ('变长：seq 增删（可选）', t_splice_seq),
     ]
     for name, fn in tests:
         check(name, fn)

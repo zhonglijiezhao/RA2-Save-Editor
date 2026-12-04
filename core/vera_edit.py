@@ -221,3 +221,108 @@ def set_object_owner(sess, obj, owner_id):
 def house_choices(items):
     """→ [(名字, InternedId)]，给"改所属方"下拉用。"""
     return [(it['name'], it['name_id']) for it in items]
+
+
+# ---------------- 变长编辑（拼接字节 + 修正计数） ----------------
+def _bump_counts(buf, counts, delta):
+    """把若干个 u64 计数各加 delta。`counts` = [(偏移, 原值)]，全部都在拼接点之前。"""
+    for off, old in counts:
+        new = old + delta
+        if new < 0:
+            raise ValueError('计数 0x%X 会变成负数（原 %d）' % (off, old))
+        buf[off:off + 8] = int(new).to_bytes(8, 'little')
+
+
+def _splice(sess, at, remove_len, insert_bytes, counts, what):
+    """在 `at` 处删 `remove_len` 字节、插入 `insert_bytes`，再把 `counts` 各 ±1。
+
+    ★为什么不担心偏移失效：seq/map 的计数一定在它的**元素之前**，祖先的计数又在
+      容器之前，所以拼接点之后不存在需要修的计数 —— 改完直接用原偏移回写即可。
+    """
+    buf = bytearray(sess.buf)
+    new = bytes(buf[:at]) + insert_bytes + bytes(buf[at + remove_len:])
+    patched = bytearray(new)
+    _bump_counts(patched, counts, 1 if insert_bytes else -1)
+    end = verify(sess.schema, bytes(patched))
+    if end != len(patched):
+        raise vera_walk.Desync(end, '%s 后长度对不上（%d / %d）' % (what, end, len(patched)))
+    sess.buf = bytes(patched)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+    return sess.buf
+
+
+def _elem_range(w, info, index):
+    """算出目标 seq/map 第 index 个元素的字节范围（map 的"一个元素"= key+value）。"""
+    t = info['type']
+    if t.kind not in ('seq', 'map'):
+        raise ValueError('这里不是 seq/map（%r）' % (t,))
+    cnt = info['count']
+    if not (0 <= index <= cnt):
+        raise ValueError('下标 %d 超出 [0, %d]' % (index, cnt))
+    o = info['count_off'] + 8
+    if t.kind == 'seq':
+        for _ in range(index):
+            o = w._value(t.a, o, 1)
+        return o, (w._value(t.a, o, 1) if index < cnt else o)
+    for _ in range(index):
+        o = w._value(t.a, o, 1)
+        o = w._value(t.b, o, 1)
+    if index >= cnt:
+        return o, o
+    start = o
+    o = w._value(t.a, o, 1)
+    return start, w._value(t.b, o, 1)
+
+
+def element_bytes(sess, path, index):
+    """取出第 index 个元素的**原始字节**（克隆现有元素就靠它，不必理解结构）。"""
+    info = sess.walker.locate(path)
+    a, b = _elem_range(sess.walker, info, index)
+    return sess.buf[a:b]
+
+
+def insert_element(sess, path, index, raw):
+    """把一个元素（原始字节）插进 seq/map 的第 index 位，并把所有祖先计数 +1。"""
+    info = sess.walker.locate(path)
+    a, _b = _elem_range(sess.walker, info, index)
+    counts = [(info['count_off'], info['count'])] + list(info['ancestors'])
+    return _splice(sess, a, 0, raw, counts, '插入元素')
+
+
+def remove_element(sess, path, index):
+    """删掉第 index 个元素，并把所有祖先计数 -1。"""
+    info = sess.walker.locate(path)
+    a, b = _elem_range(sess.walker, info, index)
+    if b <= a:
+        raise ValueError('第 %d 个元素是空的，删不了' % index)
+    counts = [(info['count_off'], info['count'])] + list(info['ancestors'])
+    return _splice(sess, a, b - a, b'', counts, '删除元素')
+
+
+def set_string(sess, path, text):
+    """改一个字符串（`str`）—— 它自己的 u64 长度前缀跟着重写，祖先计数**不用动**。"""
+    w = sess.walker
+    off, end, t = w.resolve(path)
+    if t.kind != 'leaf' or t.a != 'str':
+        raise ValueError('%s 不是字符串（%r）' % ('.'.join(map(str, path)), t))
+    raw = text.encode('utf-8') if isinstance(text, str) else bytes(text)
+    old_len = int.from_bytes(sess.buf[off:off + 8], 'little')
+    if end - off - 8 != old_len:
+        raise ValueError('这个字符串的长度前缀对不上（%d / %d）' % (old_len, end - off - 8))
+    patched = bytearray(bytes(sess.buf[:off]) + int(len(raw)).to_bytes(8, 'little')
+                        + raw + bytes(sess.buf[end:]))
+    done = verify(sess.schema, bytes(patched))
+    if done != len(patched):
+        raise vera_walk.Desync(done, '改字符串后长度对不上（%d / %d）' % (done, len(patched)))
+    sess.buf = bytes(patched)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+    return sess.buf
+
+
+def set_description(sess, text):
+    """改存档名（信封里的 `description`）。
+
+    引擎**不校验**这个字段（其余 tick/map_name/两个哈希都会被比对），所以它是
+    信封里唯一能安全改的；改完在游戏的「载入游戏」列表里就是新名字。
+    """
+    return set_string(sess, ['description'], text)

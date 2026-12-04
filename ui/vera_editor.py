@@ -41,6 +41,7 @@ class VeraSaveWindow(tk.Toplevel):
         tk.Toplevel.__init__(self, master)
         self.path = path
         self.env = env or {}
+        self._orig_size = (env or {}).get('size', 0)
         self.icon_path = icon_path
         self.sess = None
         self.items = []
@@ -93,6 +94,20 @@ class VeraSaveWindow(tk.Toplevel):
         self.txt.pack(fill='x')
         self.txt.insert('1.0', self._meta_text())
         self.txt.config(state='disabled')
+
+        namebar = tk.Frame(self, bg='#ffffff')
+        namebar.pack(fill='x', padx=14, pady=(6, 0))
+        tk.Label(namebar, text='存档名', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_desc = tk.StringVar(value=(self.env or {}).get('description', ''))
+        self.ent_desc = tk.Entry(namebar, textvariable=self.var_desc, width=34,
+                                 font=(FONT_UI, 9))
+        self.ent_desc.pack(side='left', padx=(6, 6))
+        self.btn_desc = tk.Button(namebar, text='改名', width=8, command=self._rename,
+                                  state='disabled')
+        self.btn_desc.pack(side='left')
+        tk.Label(namebar, text='  引擎不校验这个字段，改了在「载入游戏」列表里就是新名字',
+                 bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left')
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill='both', expand=True, padx=12, pady=(8, 0))
@@ -277,6 +292,7 @@ class VeraSaveWindow(tk.Toplevel):
         self._fill_objects(cats)
         self._fill_triggers()
         self.btn_apply.config(state='normal')
+        self.btn_desc.config(state='normal')
         self.btn_trig_on.config(state='normal')
         self.btn_trig_off.config(state='normal')
         self.cmb_owner['values'] = [it['name'] for it in items]
@@ -321,6 +337,30 @@ class VeraSaveWindow(tk.Toplevel):
         self.lbl_trig.config(
             text='共 %d 条触发定义（只读；事件/动作名按地编编号对应，'
                  '计时 = 起始帧+时长）' % len(self.triggers))
+
+    # ---------------- 存档名 ----------------
+    def _rename(self):
+        if not self.sess:
+            return
+        text = self.var_desc.get().strip()
+        if not text:
+            self.lbl_status.config(text='存档名不能空', fg='#b45309')
+            return
+        try:
+            vera_edit.set_description(self.sess, text)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='改名失败：%s' % e, fg='#b91c1c')
+            return
+        self.env['description'] = text
+        self.env['size'] = len(self.sess.buf)      # 元信息里的"大小"跟着当前字节数走
+        self.dirty = True
+        self.txt.config(state='normal')
+        self.txt.delete('1.0', 'end')
+        self.txt.insert('1.0', self._meta_text())
+        self.txt.config(state='disabled')
+        self.lbl_status.config(
+            text='存档名 → %s（长度 %+d 字节，已重走校验）；还没写盘'
+                 % (text, len(self.sess.buf) - self._orig_size), fg='#1d4ed8')
 
     # ---------------- 对象改值 ----------------
     def _obj_at(self):

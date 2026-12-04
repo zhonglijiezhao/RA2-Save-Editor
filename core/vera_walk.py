@@ -343,6 +343,8 @@ class Walker(object):
         t = Type('name', self.schema.root)
         off = 0
         seen = []
+        # ★变长编辑要"所有祖先 seq/map 的计数位置"：下钻时顺手记下来。
+        self._ancestors = []
 
         def name_of(ty):
             return ty.a if ty.kind in ('name', 'leaf') else ty.kind
@@ -377,7 +379,9 @@ class Walker(object):
             if kind == 'seq':
                 if not isinstance(want, int):
                     raise Desync(off, 'seq 需要下标')
+                cnt_off = off
                 cnt, off = self._count(off, 'seq')
+                self._ancestors.append((cnt_off, cnt))
                 if want < 0 or want >= cnt:
                     raise Desync(off, 'seq 只有 %d 个元素，取不到 %r' % (cnt, want))
                 for _ in range(want):
@@ -389,7 +393,9 @@ class Walker(object):
                 # 下标 = 第几条**条目**，取它的 value（key 跳过）。要 key 用 read_key()。
                 if not isinstance(want, int):
                     raise Desync(off, 'map 需要下标（第几条条目）')
+                cnt_off = off
                 cnt, off = self._count(off, 'map')
+                self._ancestors.append((cnt_off, cnt))
                 if want < 0 or want >= cnt:
                     raise Desync(off, 'map 只有 %d 条，取不到 %r' % (cnt, want))
                 for _ in range(want):
@@ -448,6 +454,23 @@ class Walker(object):
             t = shape[1]
         return t
 
+
+    # ---------------- 定位一个容器（变长编辑用） ----------------
+    def locate(self, path):
+        """→ {'start','end','type','count','count_off','ancestors'}。
+
+        `start` 是该值自己的起点；如果它是 seq/map，`count_off == start`、`count` 是元素数。
+        `ancestors` = 路径上**外层**每个 seq/map 的 (计数偏移, 元素数)，由外到内。
+        拼接字节时要靠它把每个祖先的计数 +1/-1 —— 少改一个，整份就再也不到尾。
+        """
+        off, end, t = self.resolve(path)
+        info = {'start': off, 'end': end, 'type': t,
+                'ancestors': list(getattr(self, '_ancestors', []))}
+        if t.kind in ('seq', 'map'):
+            info['count_off'] = off
+            info['count'] = _U64(self.buf, off)[0]
+            info['elem'] = t.a
+        return info
 
     # ---------------- 按偏移直接读写（已知位置时用，省掉整趟走查）----------------
     def read_at(self, t, off):
