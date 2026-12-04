@@ -174,6 +174,28 @@ class VeraSaveWindow(tk.Toplevel):
         self.tree_obj.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y')
         self.tree_obj.pack(fill='both', expand=True, padx=1, pady=1, side='left')
+        self.tree_obj.bind('<<TreeviewSelect>>', self._on_obj_pick)
+
+        bar = tk.Frame(parent, bg='#ffffff')
+        bar.pack(fill='x', pady=(6, 6))
+        tk.Label(bar, text='血量', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_hp = tk.StringVar()
+        self.ent_hp = tk.Entry(bar, textvariable=self.var_hp, width=9,
+                               font=('Consolas', 10))
+        self.ent_hp.pack(side='left', padx=(4, 4))
+        tk.Button(bar, text='改血量', width=8,
+                  command=self._apply_obj_health).pack(side='left')
+        tk.Label(bar, text='   所属方', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_owner = tk.StringVar()
+        self.cmb_owner = ttk.Combobox(bar, textvariable=self.var_owner, width=18,
+                                      state='readonly')
+        self.cmb_owner.pack(side='left', padx=(4, 4))
+        tk.Button(bar, text='改所属', width=8,
+                  command=self._apply_obj_owner).pack(side='left')
+        tk.Label(bar, text='  （位置不支持：挪格要同时改占用格，暂不做）',
+                 bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left')
 
     # ---- 页签 3：触发 ----
     def _build_triggers(self, parent):
@@ -196,6 +218,20 @@ class VeraSaveWindow(tk.Toplevel):
         self.tree_trig.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y')
         self.tree_trig.pack(fill='both', expand=True, padx=1, pady=1, side='left')
+        self.tree_trig.bind('<<TreeviewSelect>>', self._on_trig_pick)
+
+        bar = tk.Frame(parent, bg='#ffffff')
+        bar.pack(fill='x', pady=(6, 6))
+        self.btn_trig_on = tk.Button(bar, text='启用选中', width=10,
+                                     command=lambda: self._set_trig_enabled(True),
+                                     state='disabled')
+        self.btn_trig_on.pack(side='left')
+        self.btn_trig_off = tk.Button(bar, text='禁用选中', width=10,
+                                      command=lambda: self._set_trig_enabled(False),
+                                      state='disabled')
+        self.btn_trig_off.pack(side='left', padx=6)
+        tk.Label(bar, text='定义期 + 运行期两个启用位一起改（引擎派发查运行期，重绑查定义期）',
+                 bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left', padx=6)
 
     # ---------------- 解析（后台） ----------------
     def _start_parse(self):
@@ -241,6 +277,9 @@ class VeraSaveWindow(tk.Toplevel):
         self._fill_objects(cats)
         self._fill_triggers()
         self.btn_apply.config(state='normal')
+        self.btn_trig_on.config(state='normal')
+        self.btn_trig_off.config(state='normal')
+        self.cmb_owner['values'] = [it['name'] for it in items]
         self.btn_save.config(state='normal')
         self.btn_saveas.config(state='normal')
         self.nb.tab(1, text='对象 (%d)' % len(objs))
@@ -261,8 +300,8 @@ class VeraSaveWindow(tk.Toplevel):
 
     def _fill_objects(self, cats):
         self.tree_obj.delete(*self.tree_obj.get_children())
-        for o in self.objects:
-            self.tree_obj.insert('', 'end', values=(
+        for i, o in enumerate(self.objects):
+            self.tree_obj.insert('', 'end', iid=str(i), values=(
                 CAT_TEXT.get(o['cat'], o['cat']), o['type'], o['owner'],
                 '(%d,%d)' % (o['rx'], o['ry']), o['health'], o['id']))
         parts = ['%s %d' % (CAT_TEXT.get(k, k), v) for k, v in
@@ -272,18 +311,110 @@ class VeraSaveWindow(tk.Toplevel):
 
     def _fill_triggers(self):
         self.tree_trig.delete(*self.tree_trig.get_children())
-        for t in self.triggers:
+        for i, t in enumerate(self.triggers):
             ev = '；'.join('%s=%s' % (e[1], e[2]) for e in t['events']) or '（无）'
             ac = '；'.join(a[1] for a in t['actions']) or '（无）'
             tm = '%d+%d' % t['timer'] if t['timer'] else ''
-            self.tree_trig.insert('', 'end', values=(
+            self.tree_trig.insert('', 'end', iid=str(i), values=(
                 t['id'], t['owner'] or '（地图）',
                 '启用' if t['enabled'] else '禁用', ev, ac, tm, t['completed']))
         self.lbl_trig.config(
             text='共 %d 条触发定义（只读；事件/动作名按地编编号对应，'
                  '计时 = 起始帧+时长）' % len(self.triggers))
 
-    # ---------------- 改值 ----------------
+    # ---------------- 对象改值 ----------------
+    def _obj_at(self):
+        sel = self.tree_obj.selection()
+        if not sel:
+            self.lbl_status.config(text='先在对象表里选一个对象', fg='#b45309')
+            return None
+        return self.objects[int(sel[0])]
+
+    def _refresh_obj_row(self, i):
+        o = self.objects[i]
+        self.tree_obj.item(str(i), values=(
+            CAT_TEXT.get(o['cat'], o['cat']), o['type'], o['owner'],
+            '(%d,%d)' % (o['rx'], o['ry']), o['health'], o['id']))
+
+    def _on_obj_pick(self, _ev=None):
+        sel = self.tree_obj.selection()
+        if not sel:
+            return
+        o = self.objects[int(sel[0])]
+        self.var_hp.set(str(o['health']))
+        self.var_owner.set(o['owner'])
+
+    def _apply_obj_health(self):
+        if not self.sess:
+            return
+        o = self._obj_at()
+        if o is None:
+            return
+        try:
+            hp = int(self.var_hp.get().strip().replace(',', ''), 0)
+        except ValueError:
+            self.lbl_status.config(text='血量要写整数', fg='#b45309')
+            return
+        try:
+            vera_edit.set_object_health(self.sess, o, hp)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_obj_row(self.objects.index(o))
+        self.lbl_status.config(text='%s 血量 → %d；还没写盘' % (o['type'], hp),
+                               fg='#1d4ed8')
+
+    def _apply_obj_owner(self):
+        if not self.sess:
+            return
+        o = self._obj_at()
+        if o is None:
+            return
+        want = self.var_owner.get().strip()
+        house = next((it for it in self.items if it['name'] == want), None)
+        if house is None:
+            self.lbl_status.config(text='先在下拉里选一个阵营', fg='#b45309')
+            return
+        try:
+            vera_edit.set_object_owner(self.sess, o, house['name_id'])
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        o['owner'] = house['name']
+        self.dirty = True
+        self._refresh_obj_row(self.objects.index(o))
+        self.lbl_status.config(text='%s 所属方 → %s；还没写盘' % (o['type'], house['name']),
+                               fg='#1d4ed8')
+
+    # ---------------- 触发改值 ----------------
+    def _on_trig_pick(self, _ev=None):
+        return
+
+    def _set_trig_enabled(self, on):
+        if not self.sess:
+            return
+        sel = self.tree_trig.selection()
+        if not sel:
+            self.lbl_status.config(text='先在触发表里选一条', fg='#b45309')
+            return
+        t = self.triggers[int(sel[0])]
+        try:
+            vera_edit.set_trigger_enabled(self.sess, t, on)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        ev = '；'.join('%s=%s' % (e[1], e[2]) for e in t['events']) or '（无）'
+        ac = '；'.join(a[1] for a in t['actions']) or '（无）'
+        tm = '%d+%d' % t['timer'] if t['timer'] else ''
+        self.tree_trig.item(str(t['index']), values=(
+            t['id'], t['owner'] or '（地图）', '启用' if on else '禁用',
+            ev, ac, tm, t['completed']))
+        self.lbl_status.config(text='%s → %s；还没写盘' % (t['id'], '启用' if on else '禁用'),
+                               fg='#1d4ed8')
+
+    # ---------------- 阵营改值 ----------------
     def _on_pick(self, _ev=None):
         sel = self.tree.selection()
         if not sel:

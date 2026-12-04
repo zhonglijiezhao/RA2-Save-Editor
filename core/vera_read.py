@@ -77,7 +77,11 @@ def objects(sess):
         hp, _ = w.read_at(hmap['current'][2], hmap['current'][0])
         item = {'id': oid, 'cat': cat, 'type': _name(names, type_id),
                 'owner': _name(names, owner_id), 'rx': rx, 'ry': ry,
-                'health': hp, 'off': fmap['stable_id'][0]}
+                'health': hp, 'off': fmap['stable_id'][0],
+                # ★改值要用的偏移（都是定长，原地写就行）
+                'type_id': type_id, 'owner_id': owner_id,
+                'owner_off': fmap['owner'][0], 'health_off': hmap['current'][0],
+                'rx_off': pmap['rx'][0], 'ry_off': pmap['ry'][0]}
         out.append(item)
         by_cat[cat] = by_cat.get(cat, 0) + 1
     return out, by_cat
@@ -138,7 +142,8 @@ def triggers(sess):
             kind = struct.unpack_from('<i', sess.buf, em['kind'][0])[0]
             acs.append((kind, action_name(kind)))
         defs.append({'id': tid, 'owner': owner, 'enabled': enabled,
-                     'events': evs, 'actions': acs})
+                     'events': evs, 'actions': acs,
+                     'enabled_off': m['enabled'][0]})
 
     # 存档期状态（与定义表对齐）
     live = []
@@ -159,13 +164,16 @@ def triggers(sess):
         dur, _ = w.read_at(tmm['duration'][2], tmm['duration'][0])
         comp, _ = w.read_at(Type('leaf', 'u32'), lm['completed'][0])
         en, _ = w.read_at(Type('leaf', 'bool'), lm['enabled'][0])
-        live.append({'timer': (start, dur), 'completed': comp, 'enabled': en})
+        live.append({'timer': (start, dur), 'completed': comp, 'enabled': en,
+                     'enabled_off': lm['enabled'][0]})
 
     out = []
     for i, d in enumerate(defs):
         st = live[i] if i < len(live) else None
         out.append({'index': i, 'id': d['id'], 'owner': d['owner'],
                     'enabled': d['enabled'] and (st['enabled'] if st else True),
+                    'def_enabled': d['enabled'], 'enabled_off': d['enabled_off'],
+                    'live_enabled_off': st['enabled_off'] if st else None,
                     'events': d['events'], 'actions': d['actions'],
                     'timer': st['timer'] if st else None,
                     'completed': st['completed'] if st else 0,

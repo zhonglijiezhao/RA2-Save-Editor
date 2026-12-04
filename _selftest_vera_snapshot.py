@@ -488,6 +488,58 @@ def t_read_triggers():
         assert isinstance(t['enabled'], bool)
 
 
+def t_edit_trigger_toggle():
+    """启用/禁用一条触发：定义期与运行期两个位都要变，且整份仍走到尾。"""
+    import vera_edit
+    import vera_read
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    trs = vera_read.triggers(sess)
+    if not trs:
+        raise SkipTest('这份档没有触发')
+    t = trs[0]
+    before = t['enabled']
+    vera_edit.set_trigger_enabled(sess, t, not before)
+    t2 = vera_read.triggers(sess)[0]
+    assert t2['def_enabled'] is (not before), t2['def_enabled']
+    assert t2['enabled'] is (not before), t2['enabled']
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
+def t_edit_object():
+    """对象血量与所属方：改完回读一致，长度不变，整份仍走到尾。"""
+    import vera_edit
+    import vera_read
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    assert objs, '没有对象'
+    o = objs[0]
+    old_hp, old_owner = o['health'], o['owner']
+    houses = vera_edit.houses(sess)
+    other = next((h for h in houses if h['name'] != old_owner), None)
+    if other is None:
+        raise SkipTest('只有一个阵营，改不了所属')
+    n = len(sess.buf)
+    vera_edit.set_object_health(sess, o, old_hp + 1)
+    vera_edit.set_object_owner(sess, o, other['name_id'])
+    assert len(sess.buf) == n, '长度不该变'
+    o2 = vera_read.objects(sess)[0][0]
+    assert o2['health'] == old_hp + 1, o2['health']
+    assert o2['owner'] == other['name'], o2['owner']
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -514,6 +566,8 @@ def run():
         ('vera_edit 读改链路（可选）', t_edit_houses),
         ('对象只读浏览（可选）', t_read_objects),
         ('触发只读浏览（可选）', t_read_triggers),
+        ('触发启用位改值（可选）', t_edit_trigger_toggle),
+        ('对象血量/所属改值（可选）', t_edit_object),
     ]
     for name, fn in tests:
         check(name, fn)

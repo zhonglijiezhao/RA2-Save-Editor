@@ -100,7 +100,7 @@ def houses(sess):
         econ_label = eft.a
         ef, _eend = w.struct_fields(econ_label, ea)
         emap = {f: (a, b, ft) for f, a, b, ft in ef}
-        item = {'idx': k, 'name': name, 'short': short}
+        item = {'idx': k, 'name': name, 'short': short, 'name_id': name_id}
         for f, key in (('credits', 'credits'),
                        ('scenario_credits', 'scenario_credits'),
                        ('spent_credits', 'spent_credits'),
@@ -159,3 +159,65 @@ def save_atomic(path, buf, backup=False):
     with open(tmp, 'wb') as f:
         f.write(buf)
     os.replace(tmp, path)
+
+
+# ---------------- 通用原位写 ----------------
+def _apply(sess, patches):
+    """patches = [(偏移, 字节数, 值, 是否有符号)] → 原地改 + 同步 sess。
+
+    只做定长原位写：**长度不变**，所以不用重编码、不用改任何计数，
+    落盘前的 `verify()` 仍会整份走一遍兜底。
+    """
+    buf = bytearray(sess.buf)
+    out = []
+    for off, size, val, signed in patches:
+        old = int.from_bytes(buf[off:off + size], 'little', signed=signed)
+        lo = -(1 << (size * 8 - 1)) if signed else 0
+        hi = (1 << (size * 8 - (1 if signed else 0))) - 1
+        if not (lo <= int(val) <= hi):
+            raise ValueError('值 %r 超出 %d 字节%s整数的范围 [%d, %d]'
+                             % (val, size, '带符号' if signed else '无符号', lo, hi))
+        buf[off:off + size] = int(val).to_bytes(size, 'little', signed=signed)
+        out.append((off, old, int(val)))
+    sess.buf = bytes(buf)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+    return out
+
+
+def set_trigger_enabled(sess, trig, on):
+    """启用/禁用一条触发 —— **定义期和运行期两个启用位一起写**。
+
+    引擎里（`sim/trigger_runtime/lifecycle.rs`）：挂上/重绑时 `LiveTrigger.enabled =
+    typ.enabled && admits_difficulty(...)`，而派发时（`dispatch.rs` / `events.rs`）
+    查的是 `LiveTrigger.enabled`。只改运行期 ⇒ 下次重绑又被定义位推回去；
+    只改定义期 ⇒ 这一帧还开着。所以两个都写。
+    """
+    val = bool(on)
+    patches = [(trig['enabled_off'], 1, val, False)]
+    if trig.get('live_enabled_off') is not None:
+        patches.append((trig['live_enabled_off'], 1, val, False))
+    _apply(sess, patches)
+    trig['def_enabled'] = val
+    trig['enabled'] = val
+    return patches
+
+
+def set_object_health(sess, obj, hp):
+    """改对象的当前血量（`Health.current`，i32）。上限/估算值不动。"""
+    _apply(sess, [(obj['health_off'], 4, hp, True)])
+    obj['health'] = int(hp)
+
+
+def set_object_owner(sess, obj, owner_id):
+    """改对象的所属方（`GameEntity.owner` = interner 下标，u32）。
+
+    ⚠ 只改实体自己的 owner 字段：引擎读的是它（对象没有别的"户主表"），
+    但阵营统计、得分归属这类**派生数字**不会跟着回算 —— 和西木档改所属方一个道理。
+    """
+    _apply(sess, [(obj['owner_off'], 4, owner_id, False)])
+    obj['owner_id'] = int(owner_id)
+
+
+def house_choices(items):
+    """→ [(名字, InternedId)]，给"改所属方"下拉用。"""
+    return [(it['name'], it['name_id']) for it in items]
