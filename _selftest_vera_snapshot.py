@@ -270,6 +270,123 @@ def t_schema_pack():
     assert '已找到' in vs._schema_status(0xB3B99F82), vs._schema_status(0xB3B99F82)
 
 
+# ---------------- 类型表 / 走查（有类型表才跑） ----------------
+def _schema_for(layout):
+    import vera_schema
+    import vera_layout
+    hit = vera_schema.find(layout)
+    if not hit:
+        return None
+    return vera_layout.Schema(hit[1])
+
+
+def t_layout_parse():
+    """两份已收录的类型表都要能解析，且根类型/字段对得上。"""
+    import vera_layout
+    try:
+        import vera_schema
+    except Exception:
+        raise SkipTest('vera_schema 不可用')
+    if not vera_schema.schema_files():
+        raise SkipTest('本机没收录任何类型表')
+    for layout in (0xD7451610, 0xB3B99F82):
+        s = _schema_for(layout)
+        if s is None:
+            continue
+        assert s.root == 'GameSnapshot', s.root
+        assert 'sim' in [f for f, _t in s.structs['GameSnapshot'][1]], '根缺 sim'
+        assert 'Simulation' in s.structs, '缺 Simulation'
+        assert len(s.enums) > 50, len(s.enums)
+        # 信封字段顺序必须与 vera_snapshot 的解码一致
+        names = [f for f, _t in s.structs['GameSnapshot'][1]][:9]
+        assert names == ['product_magic', 'envelope_version', 'layout', 'description',
+                         'map_hash', 'rules_hash', 'tick', 'save_timestamp', 'map_name'], names
+        # 语法覆盖：newtype（InternedId）/ 枚举 / 元组 都解析出来了
+        assert s.structs['InternedId'][0] == 'newtype', s.structs.get('InternedId')
+        assert 'RulesCompatibility' in s.enums, '缺枚举 RulesCompatibility'
+
+
+def _official_save():
+    for p in (r'F:\YURI\VERA20K\saves\ALL01UMD.sav',):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def t_walk_official_eof():
+    """官方存档：整份走完必须**恰好停在最后一个字节**。"""
+    import vera_walk
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    s = _schema_for(0xD7451610)
+    if s is None:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    buf = open(p, 'rb').read()
+    w = vera_walk.Walker(s, buf)
+    end = w.walk()
+    assert end == len(buf), '走查停在 %d / %d' % (end, len(buf))
+    assert w.stats.leaves > 100000, w.stats.leaves
+
+
+def t_walk_wrong_schema_fails():
+    """拿包的类型表去走官方档 → 必须报错（证明"走到尾"不是随便就能过）。"""
+    import vera_walk
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    s = _schema_for(0xB3B99F82)
+    if s is None:
+        raise SkipTest('没收录包的类型表')
+    buf = open(p, 'rb').read()
+    try:
+        vera_walk.Walker(s, buf).walk()
+    except vera_walk.Desync:
+        return
+    raise AssertionError('用错类型表居然也走到了尾 —— 校验无效')
+
+
+def t_read_header_tick():
+    """信封里的 tick 与正文 session.tick 必须是同一个数（引擎载入时会比对）。"""
+    import vera_walk
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    s = _schema_for(0xD7451610)
+    if s is None:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    buf = open(p, 'rb').read()
+    w = vera_walk.Walker(s, buf)
+    assert w.read_int(['tick']) == 0, w.read_int(['tick'])
+    assert w.read_str(['map_name']) == 'ALL01UMD.MAP'
+    assert w.read_int(['envelope_version']) == 2
+
+
+def t_patch_roundtrip():
+    """改一个 i32 → 长度不变、重走仍然恰好到尾、值读得回来。"""
+    import tempfile
+    import vera_walk
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    s = _schema_for(0xD7451610)
+    if s is None:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    buf = open(p, 'rb').read()
+    w = vera_walk.Walker(s, buf)
+    path = ['sim', 'houses', 'states', 0, 'economy', 'credits']
+    old, off, end, t = w.read_any(path)
+    assert t.a == 'i32' and end - off == 4, (t, end - off)
+    patched = bytearray(buf)
+    patched[off:end] = (123456).to_bytes(4, 'little', signed=True)
+    w2 = vera_walk.Walker(s, bytes(patched))
+    assert w2.walk() == len(patched), '改完走不到尾'
+    assert w2.read_any(path)[0] == 123456
+    assert len(patched) == len(buf), '改值不该改变长度'
+    diff = sum(1 for i in range(off, end) if patched[i] != buf[i])
+    assert 0 < diff <= 4, '改动字节数异常：%d' % diff
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -287,6 +404,11 @@ def run():
         ('类型表收录/列表', t_schema_registry),
         ('官方 v0.4.4 类型表（可选）', t_schema_official_v044),
         ('本地包类型表 + 真实档（可选）', t_schema_pack),
+        ('类型表解析', t_layout_parse),
+        ('官方档走查到最后字节（可选）', t_walk_official_eof),
+        ('错类型表必须走不通（可选）', t_walk_wrong_schema_fails),
+        ('读信封 tick / 地图名（可选）', t_read_header_tick),
+        ('改值往返（可选）', t_patch_roundtrip),
     ]
     for name, fn in tests:
         check(name, fn)

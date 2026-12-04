@@ -34,6 +34,10 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
     RA2存档编辑器.exe --vera-schema [类型表.txt [存档]]    # ★VERA20K 类型表：收录/核对
         # 不带参数 = 列出已收录的；带类型表 = 打印它的指纹；再带一个存档 = 核对能否读它。
         # 类型表放 %LOCALAPPDATA%\RA2SED_cache\vera_schema\（或环境变量 VERA20K_SCHEMA_DIR）。
+    RA2存档编辑器.exe --vera-walk <存档> [--depth N] [--at 路径]   # ★按类型表走一遍
+        # 走到最后一个字节 = 类型表与这份档是同一棵树；顺带列出带偏移的纲目。
+    RA2存档编辑器.exe --vera-get <存档> <路径>            # 读字段（例 sim.houses.states[0].economy.credits）
+    RA2存档编辑器.exe --vera-set <存档> <输出> <路径> <值>  # 改定长整数（原地长度不变，写完重走校验）
     RA2存档编辑器.exe --putunit <in> <out> <类型> <cx> <cy> [--house 阵营] [--vet 0|1|2]
                               # ★克隆放置单位（同类型克隆，U2 游戏内已验收）
                               #   带 --house ⇒ **给对面刷兵**（改记录 +352/+560 的所属方）
@@ -178,6 +182,172 @@ def gametables(arg):
     lines.append('')
     lines.append('一句话: %s' % game_tables.describe(used))
     _write_report('\n'.join(lines))
+    return 0
+
+
+def _vera_open(path):
+    """存档 + 匹配的类型表 → (env, schema, buf, schema_path)。没类型表就报人话。"""
+    import vera_snapshot
+    import vera_schema
+    import vera_layout
+    env = vera_snapshot.probe(path)
+    if env is None:
+        raise RuntimeError('%s 不是 VERA20K 存档（文件头不是 VERA20K\\0）' % path)
+    hit = vera_schema.find(env['layout'])
+    if not hit:
+        raise RuntimeError(
+            '这份档的类型表（layout 0x%08X）还没收录，读不了正文。\n'
+            '把写入方那个构建导出的 `snapshot-layout --describe` 存成 .txt 放进：\n  %s'
+            % (env['layout'], '\n  '.join(vera_schema.schema_dirs())))
+    schema = vera_layout.Schema(hit[1])
+    with open(path, 'rb') as f:
+        buf = f.read()
+    return env, schema, buf, hit[0]
+
+
+def vera_walk_cmd(args):
+    """`--vera-walk`：按类型表把整份存档走一遍（校验 + 带偏移的纲目）。"""
+    import time
+    import vera_walk
+    if not args:
+        _write_report('用法: --vera-walk <存档> [--depth N] [--at 路径]')
+        return 2
+    path = args[0]
+    depth, at = 2, None
+    i = 1
+    while i < len(args):
+        if args[i] == '--depth' and i + 1 < len(args):
+            depth = int(args[i + 1])
+            i += 2
+        elif args[i] == '--at' and i + 1 < len(args):
+            at = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    try:
+        env, schema, buf, sp = _vera_open(path)
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    w = vera_walk.Walker(schema, buf)
+    t0 = time.time()
+    try:
+        end = w.walk()
+    except vera_walk.Desync as e:
+        _write_report('× 走查失败：%s\n（类型表 %s）' % (e, sp))
+        return 1
+    dt = time.time() - t0
+    lines = [
+        '存档        %s' % os.path.basename(path),
+        '大小        %d 字节' % len(buf),
+        '类型表      %s（layout 0x%08X，%d 个类型）'
+        % (os.path.basename(sp), env['layout'],
+           len(schema.structs) + len(schema.enums)),
+        '走查        %d / %d 字节，%s（%.2fs）'
+        % (end, len(buf), '恰好到尾 ✅ 类型表与这份档是同一棵树'
+           if end == len(buf) else '没走到尾 ❌ 差 %d 字节' % (len(buf) - end), dt),
+        '内容        %d 个叶子 / %d 个字符串 / %d 个结构体 / %d 个枚举，最深 %d 层'
+        % (w.stats.leaves, w.stats.strings, w.stats.structs, w.stats.enums,
+           w.stats.max_depth),
+        '最多的类型  ' + '、'.join('%s×%d' % kv for kv in w.stats.top(5)),
+        '',
+    ]
+    try:
+        if at:
+            rows, _e = w.outline_at(vera_walk.parse_path(at), max_depth=depth)
+        else:
+            rows, _e = w.outline(max_depth=depth)
+    except vera_walk.Desync as e:
+        _write_report('\n'.join(lines) + '\n纲目失败：%s' % e)
+        return 1
+    lines.append('纲目（深度 %d%s）' % (depth, '，从 %s 起' % at if at else ''))
+    for d, name, b, e2 in rows:
+        lines.append('%-12s %s%s  [0x%X..0x%X] %d 字节'
+                     % ('  ' * d, name, ' ' * max(0, 44 - len(name) - 2 * d),
+                        b, e2, e2 - b))
+    _write_report('\n'.join(lines))
+    return 0
+
+
+def vera_get_cmd(args):
+    """`--vera-get <存档> <路径>`：读一个字段（证明"能定位、能读准"）。"""
+    import vera_walk
+    if len(args) < 2:
+        _write_report('用法: --vera-get <存档> <路径>  例: sim.houses.states[0].economy.credits')
+        return 2
+    try:
+        env, schema, buf, sp = _vera_open(args[0])
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    w = vera_walk.Walker(schema, buf)
+    path = vera_walk.parse_path(args[1])
+    try:
+        val, off, end, t = w.read_any(path)
+    except vera_walk.Desync as e:
+        _write_report('× %s' % e)
+        return 1
+    _write_report('路径        %s\n偏移        0x%X..0x%X（%d 字节）\n类型        %r\n值          %r'
+                  % (args[1], off, end, end - off, t, val))
+    return 0
+
+
+def vera_set_cmd(args):
+    """`--vera-set <存档> <输出> <路径> <值>`：只改定长整数的那几个字节。
+
+    正文长度不变 ⇒ layout 不用重算、信封不用重写；写盘前把整份重新走一遍确认
+    仍然"恰好到尾"，然后原子替换。这是后续所有编辑操作的模板。
+    """
+    import vera_walk
+    if len(args) < 4:
+        _write_report('用法: --vera-set <存档> <输出> <路径> <整数值>')
+        return 2
+    src, out, path_s, val_s = args[0], args[1], args[2], args[3]
+    try:
+        env, schema, buf, sp = _vera_open(src)
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    w = vera_walk.Walker(schema, buf)
+    path = vera_walk.parse_path(path_s)
+    try:
+        old, off, end, t = w.read_any(path)
+    except vera_walk.Desync as e:
+        _write_report('× %s' % e)
+        return 1
+    if t.kind != 'leaf' or t.a not in vera_walk.FIXED or t.a in ('f32', 'f64'):
+        _write_report('× %s 是 %r，暂时只支持定长整数（u8..u64 / i8..i64）' % (path_s, t))
+        return 2
+    try:
+        new = int(val_s, 0)
+    except ValueError:
+        _write_report('× 值不是整数：%r' % val_s)
+        return 2
+    width = end - off
+    lo = -(1 << (width * 8 - 1)) if t.a.startswith('i') else 0
+    hi = (1 << (width * 8 - (1 if t.a.startswith('i') else 0))) - 1
+    if not (lo <= new <= hi):
+        _write_report('× %d 超出 %s 的范围 [%d, %d]' % (new, t.a, lo, hi))
+        return 2
+    patched = bytearray(buf)
+    patched[off:end] = new.to_bytes(width, 'little', signed=t.a.startswith('i'))
+    # 写完必须整份重走一遍：长度不变 + 恰好到尾 ⇒ 没把结构改坏
+    w2 = vera_walk.Walker(schema, bytes(patched))
+    try:
+        end2 = w2.walk()
+    except vera_walk.Desync as e:
+        _write_report('× 改完走不通，已放弃：%s' % e)
+        return 1
+    if end2 != len(patched):
+        _write_report('× 改完长度对不上（%d / %d），已放弃' % (end2, len(patched)))
+        return 1
+    tmp = out + '.rsed-tmp'
+    with open(tmp, 'wb') as f:
+        f.write(patched)
+    os.replace(tmp, out)
+    _write_report('已写入      %s\n路径        %s\n偏移        0x%X..0x%X\n类型        %s\n'
+                  '原值        %r\n新值        %r\n校验        重走 %d / %d 字节，恰好到尾 ✅'
+                  % (out, path_s, off, end, t.a, old, new, end2, len(patched)))
     return 0
 
 
@@ -2544,6 +2714,16 @@ def main():
                           '用法: %s --selftest <存档.SAV>' % (sav, sys.argv[0]))
             return 2
         return selftest(sav)
+    if '--vera-walk' in sys.argv:
+        # ★2026-12-04：按类型表把整份存档走一遍 —— 走到最后一个字节 = 类型表与档同源。
+        i = sys.argv.index('--vera-walk')
+        return vera_walk_cmd(sys.argv[i + 1:])
+    if '--vera-get' in sys.argv:
+        i = sys.argv.index('--vera-get')
+        return vera_get_cmd(sys.argv[i + 1:])
+    if '--vera-set' in sys.argv:
+        i = sys.argv.index('--vera-set')
+        return vera_set_cmd(sys.argv[i + 1:])
     if '--vera-schema' in sys.argv:
         # ★2026-12-04：VERA20K 类型表（layout description）的收录与核对。
         #   类型表是"跟着构建走的数据"：指纹对不上就一个字节都用不了。
