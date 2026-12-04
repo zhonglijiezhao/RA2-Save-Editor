@@ -58,6 +58,13 @@ a = Analysis(
                    #   打出来的 exe 一选参数就 ImportError。
                    'mix_vfs', 'blowfish_tables', 'game_tables', 'csf', 'fa2_tables',
                    'script_actions',      # ★§253 脚本动作中文名表（动态 import，必须列在这里）
+                   # ★2026-12-04：VERA20K（Rust 引擎）存档链路。这些模块在
+                   #   app_main 的命令分支、SaveDoc.load、以及 ui/page_search 的
+                   #   `from ui.vera_editor import ...` 里都是**函数内 import**，
+                   #   静态分析追不到，不列就会被裁掉 —— 打出来的 exe 一开 VERA 档就
+                   #   ModuleNotFoundError。
+                   'vera_snapshot', 'vera_schema', 'vera_layout', 'vera_walk',
+                   'vera_edit', 'vera_read', 'ui.vera_editor',
                    'errormsg'],  # ★2026-11-06 坏档人话提示（ui/page_search 顶部 import；
                                  #   现在静态可被追到，列出防以后改成函数内 import 时被裁掉）
     hookspath=[],

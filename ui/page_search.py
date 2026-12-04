@@ -399,8 +399,14 @@ class SearchPage(object):
             self.load_doc(sel[0])
 
     def open_dialog(self):
-        p = filedialog.askopenfilename(title='选择存档',
-                                       filetypes=[('红警存档', '*.sav *.SAV'), ('所有文件', '*.*')])
+        # ★2026-12-04：VERA20K 的快速存档是 `.bin`（不是 `.sav`），以前的过滤器
+        #   只认 sav，玩家在自己的存档目录里根本看不见那些档 —— 加进来。
+        p = filedialog.askopenfilename(
+            title='选择存档',
+            filetypes=[('存档（西木 .sav / VERA20K .bin）', '*.sav *.SAV *.bin'),
+                       ('红警存档', '*.sav *.SAV'),
+                       ('VERA20K 存档', '*.bin'),
+                       ('所有文件', '*.*')])
         if p:
             self.load_doc(p)
 

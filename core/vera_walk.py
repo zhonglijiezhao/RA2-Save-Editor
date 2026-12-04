@@ -449,6 +449,49 @@ class Walker(object):
         return t
 
 
+    # ---------------- 按偏移直接读写（已知位置时用，省掉整趟走查）----------------
+    def read_at(self, t, off):
+        """在指定偏移读一个叶子 → (值, 结束偏移)。newtype 自动脱壳。"""
+        t = self._unwrap(t)
+        if t.kind != 'leaf':
+            raise Desync(off, 'read_at 只接受叶子（%r）' % (t,))
+        name = t.a
+        if name == 'str':
+            ln = int.from_bytes(self.buf[off:off + 8], 'little')
+            return self.buf[off + 8:off + 8 + ln].decode('utf-8'), off + 8 + ln
+        if name == 'bytes':
+            ln = int.from_bytes(self.buf[off:off + 8], 'little')
+            return self.buf[off + 8:off + 8 + ln], off + 8 + ln
+        if name == 'bool':
+            return bool(self.buf[off]), off + 1
+        if name == 'char':
+            b0 = self.buf[off]
+            width = 1 if b0 <= 0x7F else 2 if b0 <= 0xDF else 3 if b0 <= 0xEF else 4
+            return self.buf[off:off + width].decode('utf-8'), off + width
+        if name in ('f32', 'f64'):
+            w = FIXED[name]
+            fmt = '<f' if name == 'f32' else '<d'
+            return struct.unpack(fmt, self.buf[off:off + w])[0], off + w
+        w = FIXED[name]
+        return (int.from_bytes(self.buf[off:off + w], 'little',
+                               signed=name.startswith('i')), off + w)
+
+    def struct_fields(self, label, off):
+        """从 `off` 开始走完一个结构体 → ([(字段, 起, 止, 类型)], 结束偏移)。"""
+        shape = self.structs.get(label)
+        if shape is None:
+            raise Desync(off, '没有结构体 %r' % label)
+        if shape[0] != 'fields':
+            end = self._value(Type('name', label), off, 1)
+            return [], end
+        out = []
+        for fname, ft in shape[1]:
+            begin = off
+            off = self._value(ft, off, 1)
+            out.append((fname, begin, off, ft))
+        return out, off
+
+
 def parse_path(text):
     """`sim.houses.states[0].economy.credits` → ['sim','houses','states',0,'economy','credits']
 
