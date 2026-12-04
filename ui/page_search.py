@@ -27,6 +27,7 @@ for _p in (_ROOT, os.path.join(_ROOT, 'core')):
 
 from editor_core import SaveDoc
 from errormsg import explain as _explain_error
+import vera_snapshot
 from ui.msg import filedialog
 from ui.msg import messagebox
 from ui.msg import simpledialog
@@ -82,7 +83,12 @@ class SearchPage(object):
                 return
             for n in names:
                 fp = os.path.join(dirp, n)
-                if n.lower().endswith(('.sav', '.sav.bak')):
+                low = n.lower()
+                if low.endswith(('.sav', '.sav.bak')):
+                    files.append((fp, prefix + n))
+                elif low.endswith('.bin') and vera_snapshot.is_vera(fp):
+                    # ★2026-12-04：VERA20K 的快速存档/自动存档是 `.bin`（不是 `.sav`），
+                    #   扩展名认不出来就得看 magic。只读 8 字节，扫一百个也不疼。
                     files.append((fp, prefix + n))
                 elif not prefix and os.path.isdir(fp) and n != '_备份存档':
                     _collect(fp, n + '/')
@@ -178,6 +184,18 @@ class SearchPage(object):
                         self.q.put(('row', p, hit[2], hit[3], hit[4]))
                         continue                    # ★命中：不解码、不写盘
                     try:
+                        # ★2026-12-04：VERA20K 档只解信封（读 264 字节），别走 CFB/LZO ——
+                        #   85MB 的档 CFB 一进来就抛，列表会显示成 "?"。
+                        if vera_snapshot.is_vera(p):
+                            _v = vera_snapshot.probe(p)
+                            _title = '%s · %s' % (_v['description'], _v['map_name'])
+                            _t = vera_snapshot.timestamp_text(_v['save_timestamp'])[5:16]
+                            self.q.put(('row', p, _title, _t, None))
+                            if _mt is not None:
+                                cache[p] = [_mt, _sz, _title, _t, None]
+                                dirty += 1
+                            time.sleep(0.05)
+                            continue
                         raw = open(p, 'rb').read()
                         from cfb import CFB
                         c = CFB(raw)
@@ -228,7 +246,13 @@ class SearchPage(object):
                     self.pbar.stop()
                     self._pending_load = False
                     if msg[1] is not None:
-                        self._set_doc_async(msg[1])
+                        # ★2026-12-04：VERA20K 档**不进**正常的 6 步刷新 ——
+                        #   那 6 步全建立在西木明文（records/houses/地图挂接）上，
+                        #   对 bincode 值流没有意义。这里只弹一个只读信息窗。
+                        if getattr(msg[1], 'is_vera', False):
+                            self._show_vera_readonly(msg[1])
+                        else:
+                            self._set_doc_async(msg[1])
                 elif kind == 'done':
                     self.pbar.stop()
                     self._saving = False
@@ -407,6 +431,66 @@ class SearchPage(object):
                 self.q.put(('err', _explain_error(e, path, '打开')))
         threading.Thread(target=work, daemon=True).start()
         # 结果统一由常驻的 _poll() 处理（不要在这里另开"临时等待链"）
+
+    # ---------------- 打开：VERA20K 存档（只读信息窗，2026-12-04） ----------------
+    def _show_vera_readonly(self, doc):
+        """VERA20K 档打开后只弹信息窗 —— **不替换 `self.doc`**，当前档不受影响。
+
+        为什么不接进正常流程：6 步刷新（挂地图 / 扫触发 / 所属方 / AI / 地图页）
+        全建立在西木明文和 SWIZZLE 指针表上，对 bincode 值流没有对应物。
+        与其给一堆空页签让人以为"读到了但内容是空的"，不如把**能确定的东西**摊开：
+        存档名、地图、时间、帧号、layout 指纹、两个哈希，外加一句为什么现在只能读。
+        """
+        import tkinter as tk
+        env = getattr(doc, 'vera', None)
+        if not env:
+            return
+        txt = vera_snapshot.report(env, doc.path)
+        self.status.set('已识别 VERA20K 存档（只读）：%s' % os.path.basename(doc.path))
+        try:
+            win = tk.Toplevel(self)
+            win.title('VERA20K 存档 · 只读')
+            win.configure(bg='#ffffff')
+            win.transient(self)
+            hdr = tk.Frame(win, bg='#f4f6f9')
+            hdr.pack(fill='x')
+            tk.Label(hdr, text='VERA20K 存档（只读）', bg='#f4f6f9',
+                     font=('Microsoft YaHei UI', 12, 'bold')).pack(side='left', padx=14, pady=9)
+            tk.Label(hdr, text=os.path.basename(doc.path), bg='#f4f6f9', fg='#6b7280',
+                     font=('Microsoft YaHei UI', 9)).pack(side='left', padx=4)
+            body = tk.Text(win, width=92, height=24, wrap='word',
+                           font=('Consolas', 10), bd=0, padx=14, pady=10)
+            body.pack(fill='both', expand=True)
+            body.insert('1.0', txt)
+            body.config(state='disabled')
+            bar = tk.Frame(win, bg='#ffffff')
+            bar.pack(fill='x', padx=14, pady=(0, 10))
+
+            def _copy():
+                try:
+                    self.clipboard_clear()
+                    self.clipboard_append(txt)
+                    self.status.set('VERA20K 存档信息已复制到剪贴板')
+                except Exception:
+                    _swallow()
+            tk.Button(bar, text='复制信息', width=10, command=_copy).pack(side='right')
+            tk.Button(bar, text='关闭', width=8,
+                      command=win.destroy).pack(side='right', padx=8)
+            win.update_idletasks()
+            try:
+                px, py = self.winfo_rootx(), self.winfo_rooty()
+                win.geometry('+%d+%d' % (px + 80, py + 60))
+            except Exception:
+                _swallow()
+            win.focus_set()
+            if self._icon_path:
+                try:
+                    win.iconbitmap(self._icon_path)
+                except Exception:
+                    _swallow()
+        except Exception as e:
+            messagebox.showinfo('VERA20K 存档（只读）', txt)
+            self.status.set('只读信息窗打开失败（%s），已改用对话框' % e)
 
     # ---------------- 打开：分阶段刷新（§272 大档读条） ----------------
     def _doc_steps(self):

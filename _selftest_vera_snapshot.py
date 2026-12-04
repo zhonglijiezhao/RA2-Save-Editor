@@ -1,0 +1,242 @@
+# -*- coding: utf-8 -*-
+"""自检：VERA20K 存档的「信封级只读」链路（2026-12-04）
+
+跑法：
+    python _selftest_vera_snapshot.py
+
+★样本策略（按项目铁律）：真实存档只当**可选**样本 —— 游戏目录里的 `.sav` 随时会被
+  同名默认档顶替（`E:/YURI` 那次教训），样本不在就**跳过**，不算 FAIL。
+  结构性断言（乱码/截断/版本不符/非 VERA 档）用合成字节，任何机器上都能跑。
+"""
+import os
+import struct
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, 'core'))
+sys.path.insert(0, _HERE)
+
+import vera_snapshot as vs            # noqa: E402
+
+OK = []
+BAD = []
+SKIP = []
+
+
+class SkipTest(Exception):
+    """样本不在就跳过（不是失败）。"""
+
+
+def check(name, fn):
+    try:
+        fn()
+        OK.append(name)
+    except SkipTest as e:
+        SKIP.append('%s —— %s' % (name, e))
+    except AssertionError as e:
+        BAD.append('%s —— %s' % (name, e))
+    except Exception as e:
+        BAD.append('%s —— 抛了 %s: %s' % (name, type(e).__name__, e))
+
+
+def skip(name, why):
+    SKIP.append('%s —— %s' % (name, why))
+
+
+# ---------------- 合成样本 ----------------
+
+def make_env(desc='测试档', map_name='TEST.MAP', layout=0xB3B99F82,
+             env_ver=2, tick=123, ts=1796283507, compat=0, body=b'\x00' * 32):
+    def s(x):
+        b = x.encode('utf-8')
+        return struct.pack('<Q', len(b)) + b
+    head = (vs.MAGIC + struct.pack('<II', env_ver, layout) + s(desc)
+            + struct.pack('<QQQQ', 0xFFB0631D8A98F584, 0x3E6FAE00B2C2CDBC, tick, ts)
+            + s(map_name) + struct.pack('<I', compat))
+    return head + body
+
+
+def t_synthetic_roundtrip():
+    raw = make_env()
+    env = vs.envelope(raw)
+    assert env['envelope_version'] == 2, env['envelope_version']
+    assert env['layout'] == 0xB3B99F82, hex(env['layout'])
+    assert env['description'] == '测试档', env['description']
+    assert env['map_name'] == 'TEST.MAP', env['map_name']
+    assert env['tick'] == 123 and env['save_timestamp'] == 1796283507, env
+    assert env['header_len'] == len(raw) - 32, (env['header_len'], len(raw))
+    assert env['body_len'] == 32, env['body_len']
+
+
+def t_bad_magic():
+    try:
+        vs.envelope(b'NOTVERA\x00' + b'\x00' * 64)
+    except vs.VeraFormatError as e:
+        assert 'VERA20K' in str(e), str(e)
+        return
+    raise AssertionError('非 VERA 存档居然解析成功了')
+
+
+def t_truncated():
+    raw = make_env(desc='很长的描述' * 40)
+    for cut in (4, 12, 20, len(raw) - 40):
+        try:
+            vs.envelope(raw[:cut])
+        except vs.VeraFormatError:
+            continue
+        except Exception as e:                 # struct.error / IndexError 都算不合格
+            raise AssertionError('截断到 %d 字节时抛了 %s（应统一是 VeraFormatError）'
+                                 % (cut, type(e).__name__))
+        raise AssertionError('截断到 %d 字节居然解析成功' % cut)
+
+
+def t_wrong_version():
+    try:
+        vs.envelope(make_env(env_ver=1))
+    except vs.VeraFormatError as e:
+        assert '信封版本' in str(e), str(e)
+        return
+    raise AssertionError('信封版本 1 应被拒绝（字段与 v2 不同，硬解会错位）')
+
+
+def t_huge_string_rejected():
+    raw = bytearray(make_env())
+    struct.pack_into('<Q', raw, 16, 10 ** 9)     # description 长度写成 1GB
+    try:
+        vs.envelope(bytes(raw))
+    except vs.VeraFormatError as e:
+        assert '长度异常' in str(e), str(e)
+        return
+    raise AssertionError('离谱的字符串长度应被拒绝')
+
+
+def t_info_and_report():
+    env = vs.envelope(make_env())
+    info = vs.info_dict(env)
+    for k in ('格式', '任务名', '存档名', '地图', '时间', 'layout', '规则', '大小'):
+        assert k in info, k
+    assert info['layout'] == '0xB3B99F82', info['layout']
+    assert '0xB3B99F82' in vs.layout_note(env['layout'])
+    txt = vs.report(env, 'x.sav')
+    for k in ('存档名', '地图', '模拟帧号', '地图哈希', '规则哈希', '只读'):
+        assert k in txt, k
+
+
+def t_compat_names():
+    assert vs.compat_name(0) == 'Retail'
+    assert vs.compat_name(1) == 'Ares'
+    assert vs.compat_text(0).startswith('原版规则')
+    assert vs.compat_name(999).startswith('未知')
+
+
+def t_probe_non_vera_is_none():
+    # 任意非 VERA 文件 → None（不抛异常），列表扫描才不会被一堆报错打断
+    tmp = os.path.join(_HERE, '_selftest_vera_tmp.bin')
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(b'RIFFxxxx' + b'\x00' * 100)
+        assert vs.probe(tmp) is None
+        assert vs.is_vera(tmp) is False
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+# ---------------- 真实样本（可选） ----------------
+REAL = [
+    r'C:\Users\zhao5\Desktop\VERA20K-20261202\saves\SOV01UMD.sav',
+    r'C:\Users\zhao5\Desktop\VERA20K-20261202\saves\ALL01UMD.sav',
+    r'C:\Users\zhao5\Desktop\VERA20K-20261202\saves\save_Quick_tick2827_1796283507.bin',
+]
+
+
+def t_real_files():
+    here = [p for p in REAL if os.path.exists(p)]
+    if not here:
+        raise SkipTest('三个 VERA20K 样本都不在')
+    for p in here:
+        env = vs.probe(p)
+        assert env is not None, p
+        assert env['envelope_version'] == 2, (p, env['envelope_version'])
+        assert env['layout'] & 0x80000000, 'layout 最高位应为 1：%s' % hex(env['layout'])
+        assert 0 < env['header_len'] < 4096, (p, env['header_len'])
+        assert env['body_len'] == os.path.getsize(p) - env['header_len'], p
+        assert env['description'], p
+        assert env['map_name'].upper().endswith('.MAP'), (p, env['map_name'])
+
+
+def t_savedoc_integration():
+    here = [p for p in REAL if os.path.exists(p)]
+    if not here:
+        raise SkipTest('三个 VERA20K 样本都不在')
+    from editor_core import SaveDoc
+    d = SaveDoc(here[0])
+    assert d.is_vera is True
+    assert d.records == []
+    assert d.info.get('layout', '').startswith('0x')
+    assert d.info.get('地图'), d.info
+    # 写盘必须被挡住：本工具没解析正文，放过去就是写一份打不开的空壳
+    tmp = os.path.join(_HERE, '_selftest_vera_should_not_exist.SAV')
+    try:
+        try:
+            d.save(tmp)
+        except RuntimeError as e:
+            assert 'VERA20K' in str(e), str(e)
+        else:
+            raise AssertionError('VERA20K 档居然被允许写盘了')
+        assert not os.path.exists(tmp), '写盘被拒了但目标文件还是建出来了'
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def t_westwood_regression():
+    cands = []
+    bk = os.path.join(_HERE, '_备份存档')
+    if os.path.isdir(bk):
+        cands = [os.path.join(bk, n) for n in sorted(os.listdir(bk))[:3]]
+    cands = [p for p in cands if os.path.isfile(p)]
+    if not cands:
+        raise SkipTest('没有可用的西木存档样本')
+    from editor_core import SaveDoc
+    d = SaveDoc(cands[0])
+    assert d.is_vera is False, '西木档被误判成 VERA20K'
+    assert d.records, '西木档解析不出记录（回归失败）'
+
+
+def run():
+    tests = [
+        ('合成信封往返', t_synthetic_roundtrip),
+        ('非 VERA 文件被拒', t_bad_magic),
+        ('截断统一报 VeraFormatError', t_truncated),
+        ('信封版本不符被拒', t_wrong_version),
+        ('离谱长度被拒', t_huge_string_rejected),
+        ('info / report 字段齐全', t_info_and_report),
+        ('兼容标记名表', t_compat_names),
+        ('probe 对非 VERA 返回 None', t_probe_non_vera_is_none),
+        ('真实 VERA20K 样本（可选）', t_real_files),
+        ('SaveDoc 集成（可选）', t_savedoc_integration),
+        ('西木存档回归（可选）', t_westwood_regression),
+    ]
+    for name, fn in tests:
+        check(name, fn)
+
+    print('VERA20K 信封自检')
+    print('-' * 60)
+    for x in OK:
+        print('  OK   ' + x)
+    for x in SKIP:
+        print('  SKIP ' + x)
+    for x in BAD:
+        print('  FAIL ' + x)
+    print('-' * 60)
+    print('%d 通过 / %d 跳过 / %d 失败' % (len(OK), len(SKIP), len(BAD)))
+    return 0 if not BAD else 1
+
+
+if __name__ == '__main__':
+    sys.exit(run())

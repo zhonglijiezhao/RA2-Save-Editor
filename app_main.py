@@ -26,6 +26,11 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
     RA2存档编辑器.exe --tables [游戏目录或存档]            # 游戏侧列表表从哪来、有多少条
         # ↑ 排查"触发参数下拉是空的"用：内置 MIX 解密（散文件 > MIX 数字大优先）读
         #   rules/art/soundmd/evamd/thememd/ra2md.csf，报告写到 exe 旁的「自检结果.txt」。
+    RA2存档编辑器.exe --vera-info <save.sav|.bin ...>      # ★VERA20K 存档（只读）
+        # VERA20K 是 Rust 重写的 YR 引擎，存档是自有格式（magic `VERA20K\0` + bincode 1），
+        # 和西木 .SAV 完全不通用。这里只解**信封**：存档名/地图/时间/帧号/layout 指纹/
+        # 地图哈希/规则哈希。正文是引擎按自己类型表写的一整条值流，要编辑得先导出类型表
+        # （引擎自带 `snapshot-layout --describe`），本工具暂不解析。
     RA2存档编辑器.exe --putunit <in> <out> <类型> <cx> <cy> [--house 阵营] [--vet 0|1|2]
                               # ★克隆放置单位（同类型克隆，U2 游戏内已验收）
                               #   带 --house ⇒ **给对面刷兵**（改记录 +352/+560 的所属方）
@@ -170,6 +175,34 @@ def gametables(arg):
     lines.append('')
     lines.append('一句话: %s' % game_tables.describe(used))
     _write_report('\n'.join(lines))
+    return 0
+
+
+def vera_info(paths):
+    """`--vera-info`：VERA20K 存档的信封（只读）。可一次给多个文件。
+
+    只读文件头 264 字节 ⇒ 85MB 的大档也是毫秒级。给"这批档到底是哪个引擎版本、
+    配的哪张图、什么规则"做批量核对用（layout 指纹一变，整批档就作废了）。
+    """
+    import vera_snapshot
+    blocks = []
+    for p in paths:
+        if not os.path.exists(p):
+            blocks.append('× 文件不存在：%s' % p)
+            continue
+        try:
+            env = vera_snapshot.probe(p)
+        except vera_snapshot.VeraFormatError as e:
+            blocks.append('× %s\n  信封读不出来：%s' % (p, e))
+            continue
+        except Exception as e:
+            blocks.append('× %s\n  读取失败：%s' % (p, e))
+            continue
+        if env is None:
+            blocks.append('× %s\n  不是 VERA20K 存档（文件头不是 VERA20K\\0）' % p)
+            continue
+        blocks.append(vera_snapshot.report(env, p))
+    _write_report('\n\n'.join(blocks))
     return 0
 
 
@@ -2462,6 +2495,11 @@ def main():
                           '用法: %s --selftest <存档.SAV>' % (sav, sys.argv[0]))
             return 2
         return selftest(sav)
+    if '--vera-info' in sys.argv:
+        # ★2026-12-04：VERA20K（Rust 引擎）存档的只读信封。它和西木 .SAV 是两套容器，
+        #   别和上面的 --tables / --selftest 混着用。
+        i = sys.argv.index('--vera-info')
+        return vera_info(sys.argv[i + 1:])
     if '--tables' in sys.argv:
         # ★2026-11-04：报告游戏侧列表表（动画/音效/语音/音乐/影片/文本）的来源与条数。
         #   也给"打包后的 MIX 解密还能不能用"提供了一个可实测的入口。

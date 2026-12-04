@@ -30,6 +30,9 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from cfb import CFB                      # noqa: E402
+# ★2026-12-04：VERA20K（Rust 引擎）存档 —— 另一套容器（magic `VERA20K\0` + bincode 值流），
+#   这里只做信封级只读识别；正文定位要引擎导出的类型表，见模块头部的说明。
+import vera_snapshot                     # noqa: E402
 from lzo1x import lzo1x_decompress       # noqa: E402
 from lzo_compress import compress        # noqa: E402
 import cfb_surgery                       # noqa: E402
@@ -1085,11 +1088,54 @@ class SaveDoc(object):
         return plain, ranges, 'decode'
 
     def load(self):
+        # ★★2026-12-04：VERA20K 存档走另一条路。
+        #   它是 Rust 引擎的自有格式（`VERA20K\0` + bincode 1 值流），没有 CFB / LZO /
+        #   SWIZZLE 指针表 —— 硬按西木档解析会在 `CFB()` 里炸出 `KEYERROR`/`struct.error`，
+        #   玩家看到的就是"打不开"。这里改成：识别出来 → 只填**信封级元信息**（只读），
+        #   给界面一个能解释清楚的窗口，而不是一条看不懂的异常。
+        #   判定只看 8 字节 magic，不读整个文件（大档 85MB，列表扫描别被拖死）。
+        try:
+            _v = vera_snapshot.probe(self.path)
+        except vera_snapshot.VeraFormatError as e:
+            raise RuntimeError('这是 VERA20K 存档，但信封读不出来：%s' % e)
+        if _v is not None:
+            self.is_vera = True
+            self.vera = _v
+            self.raw = b''                 # 正文一律不载入内存（85MB 没必要留两份）
+            self.cfb = None
+            self.contents = b''
+            self.plain_orig = b''
+            self.ranges = []
+            self.plain_src = 'vera'
+            self.plain = bytearray()
+            self._reset_caches()
+            self.info = vera_snapshot.info_dict(_v)
+            self.records = []
+            self.pending_money = None
+            self.pending_houses = {}
+            self.pending_triggers = {}
+            self.pending_events = {}
+            self.pending_actions = {}
+            self.pending_attach = []
+            return
+        self.is_vera = False
         self.raw = open(self.path, 'rb').read()
         self.cfb = CFB(self.raw)
         self.contents = self.cfb.open('CONTENTS')
         self.plain_orig, self.ranges, self.plain_src = self._load_plain(self.raw, self.contents)
         self.plain = bytearray(self.plain_orig)
+        self._reset_caches()
+        self.info = self._read_info()
+        self.records = self._scan_records()
+        self.pending_money = None
+        self.pending_houses = {}         # short -> 目标金额
+        self.pending_triggers = {}       # sid -> bool
+        self.pending_events = {}         # 事件偏移 -> (类型, 参数)
+        self.pending_actions = {}        # 行为偏移 -> (类型, 参数)
+        self.pending_attach = []         # 挂接操作 [(字段偏移, 旧值)]
+
+    def _reset_caches(self):
+        """把「按明文现算」的各路缓存清空（载入时两套格式都要走这一遍）。"""
         self._house_arr = None           # 所属方记录数组缓存
         self._house_econ = None          # 所属方经济结构缓存
         self._house_keys_memo = None     # 阵营短名 → House 对象键 缓存（2026-10-17）
@@ -1120,14 +1166,6 @@ class SaveDoc(object):
         #   ⇒ 5250 条触发的档 = 5250 ×（全量名字匹配）⇒ 直接卡死。
         self._tagpairs_memo = None        # [(tag_sid, trig_sid)]
         self._tagpersist_memo = None      # {tag_sid: '0'/'1'/'2'/None}
-        self.info = self._read_info()
-        self.records = self._scan_records()
-        self.pending_money = None
-        self.pending_houses = {}         # short -> 目标金额
-        self.pending_triggers = {}       # sid -> bool
-        self.pending_events = {}         # 事件偏移 -> (类型, 参数)
-        self.pending_actions = {}        # 行为偏移 -> (类型, 参数)
-        self.pending_attach = []         # 挂接操作 [(字段偏移, 旧值)]
 
     @staticmethod
     def _decode(cc):
@@ -17159,6 +17197,10 @@ class SaveDoc(object):
     def save(self, out_path, backup=True):
         """重建 CONTENTS 并写盘（**块布局与游戏一致**：65536 × N，无短尾块）。
 
+        ★★2026-12-04：VERA20K 档在这里**直接拒绝**。它的容器是 `VERA20K\0` + bincode 值流，
+        本工具一行都没解析（`self.plain` 是空的）—— 放过去写出来就是一个 0 字节正文的空壳，
+        而玩家很可能"以为改成功了"。宁可报错，不可静默写坏。
+
         写入容器两条路：先试 `cfb_surgery`（原位改扇区/链，物理改动最小），
         写完**立即解码回验**；若回验不过（旧档 FAT 不干净会被它截断）则改用
         `cfb_write.rebuild`（从零重建容器）重写一遍 —— 两条路都回验，不允许静默写坏。
@@ -17174,6 +17216,11 @@ class SaveDoc(object):
           免得任何人（包括我以后改代码）把"另存为"指到地图上把玩家的图冲掉。
         """
         _low = str(out_path).lower()
+        if getattr(self, 'is_vera', False):
+            raise RuntimeError(
+                'VERA20K 存档目前只支持读取：本工具没有解析它的正文'
+                '（引擎按自己的类型表写的一整条值流），写出来只会是一份打不开的空壳。\n'
+                '原文件未做任何改动。')
         if _low.endswith(('.map', '.mmx', '.yrm', '.mpr')):
             raise MapWriteForbidden(MAP_WRITE_REFUSED + '（目标路径 %s 是地图文件）' % out_path)
         # ★§288：上一次编辑留下了"清不掉的键引用" ⇒ 这份档进游戏必弹框，不许写盘
