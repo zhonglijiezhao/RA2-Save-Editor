@@ -38,6 +38,9 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
         # 走到最后一个字节 = 类型表与这份档是同一棵树；顺带列出带偏移的纲目。
     RA2存档编辑器.exe --vera-get <存档> <路径>            # 读字段（例 sim.houses.states[0].economy.credits）
     RA2存档编辑器.exe --vera-set <存档> <输出> <路径> <值>  # 改定长整数（原地长度不变，写完重走校验）
+    RA2存档编辑器.exe --vera-money <存档> <输出> <阵营> <金额> [--spent N] [--scenario N]
+        # ★改 VERA 战役金钱：credits / scenario_credits / spent_credits **三个一起改**
+        #   （钱包=新值、基准=新值、已花=0）。结算分 score 不读钱，不动它。
     RA2存档编辑器.exe --putunit <in> <out> <类型> <cx> <cy> [--house 阵营] [--vet 0|1|2]
                               # ★克隆放置单位（同类型克隆，U2 游戏内已验收）
                               #   带 --house ⇒ **给对面刷兵**（改记录 +352/+560 的所属方）
@@ -348,6 +351,133 @@ def vera_set_cmd(args):
     _write_report('已写入      %s\n路径        %s\n偏移        0x%X..0x%X\n类型        %s\n'
                   '原值        %r\n新值        %r\n校验        重走 %d / %d 字节，恰好到尾 ✅'
                   % (out, path_s, off, end, t.a, old, new, end2, len(patched)))
+    return 0
+
+
+def vera_money_cmd(args):
+    """`--vera-money`：改一个阵营的钱，**三个字段一起改**（VERA 版）。
+
+    为什么必须一起改（`src/sim/economy.rs` 的注释就是答案）：
+      · `credits`         House+0x30C，活钱包；
+      · `scenario_credits` House+0x1DC，地图 `Credits=` × 100 的**基准**，
+                          `initialize_scenario_credits` 用它初始化钱包，
+                          战役结转 `add_campaign_carry_over` 也同步加减它；
+      · `spent_credits`   House+0x2DC，`Spend_Money` 的累计。
+    只改钱包的话，`scenario_credits - credits` 这个隐含关系就错了 —— 下一关结转、
+    "本关起始/已花" 这类读数会露馅。所以默认写成：钱包 = 新值、基准 = 新值、已花 = 0。
+    结算分（`score`，击杀/占领/矿车倒矿）**不读钱**，这里不碰它。
+
+    用法：--vera-money <存档> <输出> <阵营> <金额> [--spent N] [--scenario N]
+      阵营可写 `Americans` / `Americans House` / `盟军`（按 interner 里的名字匹配）
+    """
+    import vera_walk
+    if len(args) < 4:
+        _write_report('用法: --vera-money <存档> <输出> <阵营> <金额> '
+                      '[--spent N] [--scenario N]')
+        return 2
+    src, out, who, amount_s = args[0], args[1], args[2], args[3]
+    spent = None
+    scenario = None
+    i = 4
+    while i < len(args) - 1:
+        if args[i] == '--spent':
+            spent = int(args[i + 1], 0)
+            i += 2
+        elif args[i] == '--scenario':
+            scenario = int(args[i + 1], 0)
+            i += 2
+        else:
+            i += 1
+    try:
+        amount = int(amount_s, 0)
+    except ValueError:
+        _write_report('× 金额不是整数：%r' % amount_s)
+        return 2
+    try:
+        env, schema, buf, sp = _vera_open(src)
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    w = vera_walk.Walker(schema, buf)
+    try:
+        off, _e, t = w.resolve(['sim', 'houses', 'states'])
+        if t.kind != 'map':
+            _write_report('× sim.houses.states 不是 map（类型表不对劲）')
+            return 1
+        cnt = int.from_bytes(buf[off:off + 8], 'little')
+        want = who.strip().lower()
+        rows = []
+        for k in range(cnt):
+            nid = w.read_int(['sim', 'houses', 'states', k, 'name'])
+            nm = w.read_str(['sim', 'interner', nid])
+            rows.append((k, nm))
+    except vera_walk.Desync as e:
+        _write_report('× %s' % e)
+        return 1
+    hit = None
+    for k, nm in rows:
+        short = nm[:-6] if nm.lower().endswith(' house') else nm
+        if want in (nm.lower(), short.lower()):
+            hit = (k, nm, short)
+            break
+    if hit is None:
+        _write_report('× 没有这个阵营：%r\n现有：%s'
+                      % (who, '、'.join(nm for _k, nm in rows)))
+        return 2
+    k, full, short = hit
+    fields = [
+        ('credits', amount),
+        ('scenario_credits', amount if scenario is None else scenario),
+        ('spent_credits', 0 if spent is None else spent),
+    ]
+    patched = bytearray(buf)
+    changes = []
+    try:
+        for fname, val in fields:
+            p = ['sim', 'houses', 'states', k, 'economy', fname]
+            old, a, b, ft = w.read_any(p)
+            if ft.a != 'i32' or b - a != 4:
+                _write_report('× %s 不是 i32（类型表变了？）' % fname)
+                return 1
+            if not (-(1 << 31) <= val < (1 << 31)):
+                _write_report('× %d 超出 i32 范围' % val)
+                return 2
+            patched[a:b] = int(val).to_bytes(4, 'little', signed=True)
+            changes.append((fname, old, val, a))
+    except vera_walk.Desync as e:
+        _write_report('× %s' % e)
+        return 1
+    w2 = vera_walk.Walker(schema, bytes(patched))
+    try:
+        end2 = w2.walk()
+    except vera_walk.Desync as e:
+        _write_report('× 改完走不通，已放弃：%s' % e)
+        return 1
+    if end2 != len(patched):
+        _write_report('× 改完长度对不上（%d / %d），已放弃' % (end2, len(patched)))
+        return 1
+    if os.path.exists(out) and os.path.abspath(out) == os.path.abspath(src):
+        bak = src + '.bak'
+        try:
+            with open(bak, 'wb') as f:
+                f.write(buf)
+        except OSError as e:
+            _write_report('× 备份失败，未写入：%s' % e)
+            return 1
+    tmp = out + '.rsed-tmp'
+    with open(tmp, 'wb') as f:
+        f.write(patched)
+    os.replace(tmp, out)
+    lines = ['已写入      %s' % out,
+             '阵营        %s（第 %d 条 / 共 %d 条）' % (full, k, cnt),
+             '']
+    for fname, old, new, a in changes:
+        lines.append('  %-18s %12d → %-12d @0x%X' % (fname, old, new, a))
+    lines += ['',
+              '校验        重走 %d / %d 字节，恰好到尾 ✅' % (end2, len(patched)),
+              '说明        score（结算分）不读钱，未改动；'
+              'scenario_credits 是下一关结转的基准，所以跟钱包同步。']
+    _write_report('\n'.join(lines))
     return 0
 
 
@@ -2714,6 +2844,9 @@ def main():
                           '用法: %s --selftest <存档.SAV>' % (sav, sys.argv[0]))
             return 2
         return selftest(sav)
+    if '--vera-money' in sys.argv:
+        i = sys.argv.index('--vera-money')
+        return vera_money_cmd(sys.argv[i + 1:])
     if '--vera-walk' in sys.argv:
         # ★2026-12-04：按类型表把整份存档走一遍 —— 走到最后一个字节 = 类型表与档同源。
         i = sys.argv.index('--vera-walk')

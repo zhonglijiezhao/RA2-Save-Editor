@@ -387,6 +387,40 @@ def t_patch_roundtrip():
     assert 0 < diff <= 4, '改动字节数异常：%d' % diff
 
 
+def t_money_triple():
+    """钱包 / 基准 / 已花 三个字段互洽：改完只剩这几处字节变化，score 不动。"""
+    import vera_walk
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    s = _schema_for(0xD7451610)
+    if s is None:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    buf = open(p, 'rb').read()
+    w = vera_walk.Walker(s, buf)
+    base = ['sim', 'houses', 'states', 0, 'economy']
+    before = {}
+    for f in ('credits', 'scenario_credits', 'spent_credits', 'score'):
+        before[f] = w.read_any(base + [f])[:1]
+    patched = bytearray(buf)
+    touched = []
+    for f, val in (('credits', 3000000), ('scenario_credits', 3000000), ('spent_credits', 0)):
+        _old, a, b, t = w.read_any(base + [f])
+        assert t.a == 'i32', (f, t)
+        patched[a:b] = val.to_bytes(4, 'little', signed=True)
+        touched.append((a, b))
+    w2 = vera_walk.Walker(s, bytes(patched))
+    assert w2.walk() == len(patched), '改完走不到尾'
+    assert w2.read_any(base + ['credits'])[0] == 3000000
+    assert w2.read_any(base + ['scenario_credits'])[0] == 3000000
+    assert w2.read_any(base + ['spent_credits'])[0] == 0
+    assert w2.read_any(base + ['score'])[0] == before['score'][0], 'score 不该被动到'
+    # 只允许改这三段
+    diff = [i for i in range(len(buf)) if buf[i] != patched[i]]
+    for i in diff:
+        assert any(a <= i < b for a, b in touched), '改到了范围外的字节 0x%X' % i
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -409,6 +443,7 @@ def run():
         ('错类型表必须走不通（可选）', t_walk_wrong_schema_fails),
         ('读信封 tick / 地图名（可选）', t_read_header_tick),
         ('改值往返（可选）', t_patch_roundtrip),
+        ('金钱三字段互洽（可选）', t_money_triple),
     ]
     for name, fn in tests:
         check(name, fn)
