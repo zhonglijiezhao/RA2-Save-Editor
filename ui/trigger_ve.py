@@ -71,6 +71,24 @@ class VeraTriggerWindow(tk.Toplevel):
                                 font=(FONT_UI, 9))
         self.lbl_tag.pack(side='right', padx=8)
 
+        sub = tk.Frame(self, bg='#ffffff')
+        sub.pack(fill='x', padx=12, pady=(6, 0))
+        tk.Label(sub, text='ID', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_id = tk.StringVar()
+        tk.Entry(sub, textvariable=self.var_id, width=16,
+                 font=(FONT_MONO, 10)).pack(side='left', padx=(4, 4))
+        tk.Button(sub, text='改名', width=7, command=self._rename).pack(side='left')
+        tk.Label(sub, text='   所属方', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_owner = tk.StringVar()
+        self.cmb_owner = ttk.Combobox(sub, textvariable=self.var_owner, width=16,
+                                      state='readonly')
+        self.cmb_owner.pack(side='left', padx=(4, 4))
+        tk.Button(sub, text='应用', width=6, command=self._apply_owner).pack(side='left')
+        tk.Button(sub, text='全局 / 局部变量…', width=15,
+                  command=self._open_vars).pack(side='left', padx=(12, 0))
+
         body = tk.Frame(self, bg='#ffffff')
         body.pack(fill='both', expand=True, padx=12, pady=(8, 0))
 
@@ -158,6 +176,10 @@ class VeraTriggerWindow(tk.Toplevel):
         self.lbl_head.config(text='%s    所属方 %s'
                              % (t['id'], vera_param.readable(t['owner'] or '') or '（地图）'))
         self.btn_toggle.config(text='禁用' if t['enabled'] else '启用')
+        self.var_id.set(t['id'])
+        names = [''] + [h['short'] for h in vera_edit.houses(self.sess)]
+        self.cmb_owner['values'] = names
+        self.var_owner.set(t['owner'] or '')
         if self._tag_label is None:
             self._tag_label = self._tag_of(t['id'])
         self.lbl_tag.config(text=self._tag_label)
@@ -185,6 +207,41 @@ class VeraTriggerWindow(tk.Toplevel):
         self.ix.invalidate()
         self._reload()
         self._status(msg, '#1d4ed8')
+
+    # ---------------- 改：ID / 所属方 / 变量 ----------------
+    def _rename(self):
+        """改触发 ID（变长字符串；挂接关系不变，标签还是那个标签）。"""
+        new = self.var_id.get().strip()
+        if not new or new == self.trig['id']:
+            self._status('没改动', '#6b7280')
+            return
+        try:
+            vera_trigger.set_trigger_id(self.sess, self.trig, new)
+        except Exception as e:                            # noqa: BLE001
+            self._status('改不了：%s' % e, '#b91c1c')
+            return
+        self.tid = new
+        self.title('编辑触发 · %s' % new)
+        self._tag_label = None
+        self._after_change('ID → %s（还没写盘）' % new)
+
+    def _apply_owner(self):
+        txt = self.var_owner.get().strip()
+        owner = txt or None
+        try:
+            vera_trigger.set_trigger_owner(self.sess, self.trig, owner)
+        except Exception as e:                            # noqa: BLE001
+            self._status('改不了：%s' % e, '#b91c1c')
+            return
+        self._after_change('所属方 → %s（还没写盘）'
+                           % (vera_param.readable(owner) if owner else '（地图）'))
+
+    def _open_vars(self):
+        dlg = _VarsDialog(self, self.sess)
+        self.wait_window(dlg)
+        if dlg.changed:
+            self.dirty = True
+            self._status('变量已改（还没写盘）', '#1d4ed8')
 
     # ---------------- 改 ----------------
     def _toggle(self):
@@ -702,3 +759,119 @@ class _NewTagDialog(tk.Toplevel):
                        'repeat': repeat,
                        'trigger_id': self.var_trig.get().strip()}
         self.destroy()
+
+
+class _VarsDialog(tk.Toplevel):
+    """全局 / 局部变量（`TriggerRuntime.globals_set / locals_set`，都是 seq<u32>）。
+
+    这两个表是触发事件「局部变量被设置 / 被清除」判定的依据；原版编辑器里叫
+    「全局变量」「局部变量」。这里只给最朴素的"看/加/改/删"。
+    """
+
+    def __init__(self, master, sess):
+        tk.Toplevel.__init__(self, master)
+        self.sess = sess
+        self.changed = False
+        self.title('全局 / 局部变量')
+        self.configure(bg='#ffffff')
+        self.transient(master)
+        self.minsize(420, 420)
+        self._build()
+        self._reload()
+
+    def _build(self):
+        wrap = tk.Frame(self, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True, padx=12, pady=(12, 6))
+        self.tree = ttk.Treeview(wrap, columns=('domain', 'idx', 'value'), show='headings',
+                                 height=12)
+        for c, t, w, a in (('domain', '域', 80, 'w'), ('idx', '下标', 70, 'e'),
+                           ('value', '值', 100, 'e')):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor=a)
+        self.tree.pack(fill='both', expand=True, side='left')
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.tree.bind('<<TreeviewSelect>>', self._pick)
+
+        bar = tk.Frame(self, bg='#ffffff')
+        bar.pack(fill='x', padx=12, pady=(0, 6))
+        tk.Label(bar, text='新值', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_val = tk.StringVar(value='0')
+        tk.Entry(bar, textvariable=self.var_val, width=10,
+                 font=('Consolas', 10)).pack(side='left', padx=(4, 6))
+        tk.Label(bar, text='加到', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_dom = tk.StringVar(value='全局')
+        ttk.Combobox(bar, textvariable=self.var_dom, values=['全局', '局部'], width=6,
+                     state='readonly').pack(side='left', padx=(4, 6))
+        tk.Button(bar, text='新增', width=7, command=self._add).pack(side='left')
+        tk.Button(bar, text='改选中', width=8, command=self._set).pack(side='left', padx=4)
+        tk.Button(bar, text='删除选中', width=9, command=self._del).pack(side='left')
+
+        foot = tk.Frame(self, bg='#ffffff')
+        foot.pack(fill='x', padx=12, pady=(0, 10))
+        self.lbl = tk.Label(foot, text='', bg='#ffffff', fg='#6b7280',
+                            font=(FONT_UI, 9), anchor='w')
+        self.lbl.pack(side='left', fill='x', expand=True)
+        tk.Button(foot, text='关闭', width=8, command=self.destroy).pack(side='right')
+
+    def _domain(self):
+        return 'globals' if self.var_dom.get().startswith('全') else 'locals'
+
+    def _reload(self):
+        self.tree.delete(*self.tree.get_children())
+        for dom, label in (('globals', '全局'), ('locals', '局部')):
+            for i, v in enumerate(vera_trigger.variables(self.sess, dom)):
+                self.tree.insert('', 'end', iid='%s-%d' % (dom, i),
+                                 values=(label, i, v))
+        self.lbl.config(text='全局 %d 个 / 局部 %d 个'
+                        % (len(vera_trigger.variables(self.sess, 'globals')),
+                           len(vera_trigger.variables(self.sess, 'locals'))))
+
+    def _pick(self, _ev=None):
+        sel = self.tree.selection()
+        if sel:
+            self.var_val.set(str(self.tree.item(sel[0], 'values')[2]))
+            self.var_dom.set('全局' if sel[0].startswith('globals') else '局部')
+
+    def _value(self):
+        return int(self.var_val.get().strip() or '0')
+
+    def _add(self):
+        try:
+            vera_trigger.add_variable(self.sess, self._domain(), self._value())
+        except Exception as e:                            # noqa: BLE001
+            self.lbl.config(text='加不了：%s' % e, fg='#b91c1c')
+            return
+        self.changed = True
+        self._reload()
+
+    def _set(self):
+        sel = self.tree.selection()
+        if not sel:
+            self.lbl.config(text='先选一个', fg='#b45309')
+            return
+        dom, idx = sel[0].split('-')
+        try:
+            vera_trigger.set_variable(self.sess, dom, int(idx), self._value())
+        except Exception as e:                            # noqa: BLE001
+            self.lbl.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.changed = True
+        self._reload()
+
+    def _del(self):
+        sel = self.tree.selection()
+        if not sel:
+            self.lbl.config(text='先选一个', fg='#b45309')
+            return
+        dom, idx = sel[0].split('-')
+        try:
+            vera_trigger.remove_variable(self.sess, dom, int(idx))
+        except Exception as e:                            # noqa: BLE001
+            self.lbl.config(text='删不了：%s' % e, fg='#b91c1c')
+            return
+        self.changed = True
+        self._reload()

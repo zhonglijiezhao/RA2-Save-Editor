@@ -986,7 +986,10 @@ def t_trigger_edit_parts():
 
 
 def t_trigger_delete():
-    """删除触发：下标移位后 linked/标签/顺序 全部要对。"""
+    """删除触发：下标移位后 linked / 标签 / 顺序 全部要对。
+
+    ★不假设样本里有几条触发（玩家的档会变）：只断言"相对关系"。
+    """
     import vera_edit
     import vera_read
     import vera_trigger as vt
@@ -997,18 +1000,79 @@ def t_trigger_delete():
         sess = vera_edit.load(p)
     except vera_edit.NoSchema:
         raise SkipTest('没收录官方 v0.4.4 类型表')
-    if not vt.trigger_ids(sess):
+    before = [t['id'] for t in vera_read.triggers(sess)]
+    if not before:
+        raise SkipTest('这份档没有触发')
+    n0 = len(before)
+    src = before[0]
+    _idx, nid = vt.clone_trigger(sess, src)
+    assert len(vera_read.triggers(sess)) == n0 + 1
+    vt.delete_trigger(sess, 0)                     # 删链头（原触发）
+    ids = [t['id'] for t in vera_read.triggers(sess)]
+    assert len(ids) == n0, (n0, len(ids))
+    assert src not in ids, '被删的还在'
+    assert nid in ids, '复刻的那条被连累了'
+    assert not vt.validate(sess), vt.validate(sess)
+    # 一路删空
+    while vera_read.triggers(sess):
+        vt.delete_trigger(sess, 0)
+        assert not vt.validate(sess), vt.validate(sess)
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
+def t_trigger_rename():
+    """改触发 ID / 所属方：都是变长字符串，改完链与语义仍自洽。"""
+    import vera_edit
+    import vera_read
+    import vera_trigger as vt
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    ids = vt.trigger_ids(sess)
+    if not ids:
         raise SkipTest('没有触发')
-    src = vt.trigger_ids(sess)[0][1]
-    vt.clone_trigger(sess, src)
-    assert len(vera_read.triggers(sess)) == 2
-    vt.delete_trigger(sess, 0)                 # 删链头（原触发）
-    trs = vera_read.triggers(sess)
-    assert len(trs) == 1 and trs[0]['id'] == src + '-2', [t['id'] for t in trs]
+    t = vera_read.triggers(sess)[ids[0][0]]
+    old_id, old_owner = t['id'], t['owner']
+    vt.set_trigger_id(sess, t, 'ZZTEST')
+    assert vera_read.triggers(sess)[ids[0][0]]['id'] == 'ZZTEST'
+    vt.set_trigger_owner(sess, t, 'Russians')
+    assert vera_read.triggers(sess)[ids[0][0]]['owner'] == 'Russians'
+    vt.set_trigger_owner(sess, t, None)
+    assert vera_read.triggers(sess)[ids[0][0]]['owner'] is None
+    vt.set_trigger_owner(sess, t, old_owner)
+    vt.set_trigger_id(sess, t, old_id)
+    assert vera_read.triggers(sess)[ids[0][0]]['id'] == old_id
     assert not vt.validate(sess), vt.validate(sess)
-    vt.delete_trigger(sess, 0)                 # 再删剩下的
-    assert len(vera_read.triggers(sess)) == 0
-    assert not vt.validate(sess), vt.validate(sess)
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
+def t_trigger_vars():
+    """全局/局部变量（seq<u32>）的增删改。"""
+    import vera_edit
+    import vera_trigger as vt
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    g0 = vt.variables(sess, 'globals')
+    l0 = vt.variables(sess, 'locals')
+    vt.add_variable(sess, 'globals', 7)
+    vt.add_variable(sess, 'locals', 3)
+    assert vt.variables(sess, 'globals') == g0 + [7], vt.variables(sess, 'globals')
+    assert vt.variables(sess, 'locals') == l0 + [3]
+    vt.set_variable(sess, 'globals', len(g0), 9)
+    assert vt.variables(sess, 'globals')[-1] == 9
+    vt.remove_variable(sess, 'globals', len(g0))
+    vt.remove_variable(sess, 'locals', len(l0))
+    assert vt.variables(sess, 'globals') == g0
+    assert vt.variables(sess, 'locals') == l0
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
@@ -1054,6 +1118,8 @@ def run():
         ('删除对象（可选）', t_delete_object),
         ('事件/动作增删（可选）', t_trigger_edit_parts),
         ('删除触发（可选）', t_trigger_delete),
+        ('触发改名/所属方（可选）', t_trigger_rename),
+        ('全局/局部变量（可选）', t_trigger_vars),
     ]
     for name, fn in tests:
         check(name, fn)
