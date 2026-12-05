@@ -370,7 +370,7 @@ def move_unit(sess, obj, rx, ry):
     """
     import vera_edit
     if obj['cat'] != 'Unit':
-        raise ValueError('现在只支持载具（这个对象是 %s）' % obj['cat'])
+        raise ValueError('挪位请走 move_object（载具/建筑分派）；这里是 1×1 载具专用')
     if (obj['rx'], obj['ry']) == (rx, ry):
         return rx, ry
     occ, _n = occupancy(sess)
@@ -937,3 +937,159 @@ def _clear_infantry_marks(sess, cell, plane):
     buf[off] = buf[off] & 0xF0
     sess.buf = bytes(buf)
     sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+
+
+def _grid_value_bytes(sess, grid, field, cell, size):
+    for key, start, _end, _i in _ordered_cells(sess, grid, field):
+        if key == cell:
+            return sess.buf[start:start + size]
+    return None
+
+
+def _write_grid_entry(sess, grid, field, cell, val):
+    """把某格在某格网里的值写成 val（有就覆盖，没有就新建）。"""
+    import vera_edit
+    for key, start, _end, _i in _ordered_cells(sess, grid, field):
+        if key == cell:
+            buf = bytearray(sess.buf)
+            buf[start:start + len(val)] = val
+            sess.buf = bytes(buf)
+            sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+            return
+    info = sess.walker.locate(['sim', 'substrate', grid, field])
+    vera_edit.insert_element(sess, ['sim', 'substrate', grid, field], info['count'],
+                             struct.pack('<HH', cell[0], cell[1]) + val, check=False)
+
+
+def _remove_grid_entry(sess, grid, field, cell):
+    import vera_edit
+    for key, _start, _end, i in _ordered_cells(sess, grid, field):
+        if key == cell:
+            vera_edit.remove_element(sess, ['sim', 'substrate', grid, field], i, check=False)
+            return True
+    return False
+
+
+def move_building(sess, obj, rx, ry):
+    """整座建筑挪到新锚点（rx,ry）：地基整体平移，位掩码与两本额外账跟着走。
+
+    做法：先把旧格在 hidden / base_reservations 里的值抄下来，再把旧格的账全部拆掉
+    （占位登记、0x80、两本额外账），然后按同样的相对地基在新位置重建，最后改坐标。
+    """
+    import vera_edit
+    if obj['cat'] != 'Structure':
+        raise ValueError('这不是建筑（%s）' % obj['cat'])
+    base = (obj['rx'], obj['ry'])
+    cells = _cells_of(sess, obj['id'])
+    if not cells:
+        raise ValueError('建筑 %d 在占位格里没有登记' % obj['id'])
+    rel = [(c[0] - base[0], c[1] - base[1], lay) for c, lay in cells]
+    occ, _n = occupancy(sess)
+    for dx, dy, _l in rel:
+        t = (rx + dx, ry + dy)
+        if occ.get(t):
+            raise ValueError('目标格 %s 已经有对象（地基放不下）' % (t,))
+
+    # 抄旧格的额外账
+    extras = {}
+    for c, _l in cells:
+        extras[c] = (_grid_value_bytes(sess, 'hidden_occupation', 'cells', c, 4),
+                     _grid_value_bytes(sess, 'base_reservations', 'masks', c, 4))
+
+    # 拆旧
+    for c, lay in cells:
+        _drop_membership(sess, c, obj['id'], lay)
+    objs_now = {o['id']: o for o in _objects_cache(sess)}
+    occ2, _n2 = occupancy(sess)
+    struct_cells = {}
+    for cell, items in occ2.items():
+        struct_cells[cell] = any(objs_now.get(i, {}).get('cat') == 'Structure'
+                                 for i, _l in items)
+    for c, lay in cells:
+        plane = 'Ground' if lay == 0 else 'Bridge'
+        _set_raw_bit(sess, c, plane, BIT_BUILDING, struct_cells.get(c, False))
+        _remove_grid_entry(sess, 'hidden_occupation', 'cells', c)
+        _remove_grid_entry(sess, 'base_reservations', 'masks', c)
+
+    # 落新
+    for (dx, dy, lay), (c, _l) in zip(rel, cells):
+        t = (rx + dx, ry + dy)
+        _add_membership(sess, t, obj['id'], lay)
+        _set_raw_bit(sess, t, 'Ground' if lay == 0 else 'Bridge', BIT_BUILDING, True)
+        hid, bs = extras.get(c, (None, None))
+        if hid is not None:
+            _write_grid_entry(sess, 'hidden_occupation', 'cells', t, hid)
+        if bs is not None:
+            _write_grid_entry(sess, 'base_reservations', 'masks', t, bs)
+
+    # ★建筑的动态动画是独立对象、坐标是绝对的 —— 必须一起搬，否则旧位置还在转
+    my_anims = [aid for (bid, _slot), aid in building_anim_refs(sess).items()
+                if bid == obj['id']]
+    if my_anims:
+        shift_anims(sess, my_anims, rx - base[0], ry - base[1])
+
+    fo = entity_field_offsets(sess, obj['id'])
+    buf = bytearray(sess.buf)
+    buf[fo['start'] + fo['rx']:fo['start'] + fo['rx'] + 2] = struct.pack('<H', rx)
+    buf[fo['start'] + fo['ry']:fo['start'] + fo['ry'] + 2] = struct.pack('<H', ry)
+    sess.buf = bytes(buf)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+
+    end = vera_edit.verify(sess.schema, sess.buf)
+    if end != len(sess.buf):
+        raise vera_walk.Desync(end, '挪建筑后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    obj['rx'], obj['ry'] = rx, ry
+    obj['anims_shifted'] = len(my_anims)
+    return rx, ry
+
+
+def move_object(sess, obj, rx, ry):
+    """按类别分派挪位：载具 → move_unit；建筑 → move_building。"""
+    if obj['cat'] == 'Unit':
+        return move_unit(sess, obj, rx, ry)
+    if obj['cat'] == 'Structure':
+        return move_building(sess, obj, rx, ry)
+    raise ValueError('%s 还不支持挪位（现在支持载具与建筑）' % obj['cat'])
+
+
+def anim_world_coord(sess, aid):
+    """读一个动画的世界坐标（lepton，256/格）。"""
+    w = sess.walker
+    info = w.locate(['sim', 'substrate', 'anims'])
+    ot = info['type']
+    o = info['start'] + 8
+    for _ in range(info['count']):
+        cur = struct.unpack_from('<Q', sess.buf, o)[0]
+        start = o + 8
+        if cur == aid:
+            fields, _e = w.struct_fields('AnimObject', start)
+            m = {n: (a, b, t) for n, a, b, t in fields}
+            wc, _e2 = w.struct_fields('AnimWorldCoord', m['world_coord'][0])
+            wm = {n: (a, b, t) for n, a, b, t in wc}
+            x = struct.unpack_from('<i', sess.buf, wm['x'][0])[0]
+            y = struct.unpack_from('<i', sess.buf, wm['y'][0])[0]
+            return x, y, wm['x'][0], wm['y'][0]
+        o = w._value(ot.a, o, 1)
+        o = w._value(ot.b, start, 1)
+    return None
+
+
+def shift_anims(sess, anim_ids, dx_cells, dy_cells):
+    """把一批动画的世界坐标按格子数平移（lepton = 256/格）。
+
+    ★建筑的动态动画是**独立对象**，坐标是绝对的：只挪建筑不挪动画，动画会留在原地
+      （旧位置还在转、新位置空着）。所以挪建筑时必须把它们一起搬。
+    """
+    done = []
+    for aid in anim_ids:
+        got = anim_world_coord(sess, aid)
+        if got is None:
+            continue
+        x, y, xo, yo = got
+        buf = bytearray(sess.buf)
+        struct.pack_into('<i', buf, xo, x + dx_cells * 256)
+        struct.pack_into('<i', buf, yo, y + dy_cells * 256)
+        sess.buf = bytes(buf)
+        sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+        done.append((aid, x, y))
+    return done

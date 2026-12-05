@@ -748,6 +748,52 @@ def t_clone_unit():
         assert not prob2, prob2[:3]
 
 
+def t_move_building():
+    """整座建筑挪位：地基整体平移、0x80 跟着走、体检自洽。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    b = next((o for o in objs if o['cat'] == 'Structure'), None)
+    if b is None:
+        raise SkipTest('没有建筑')
+    cells = oc._cells_of(sess, b['id'])
+    rel = [(c[0] - b['rx'], c[1] - b['ry']) for c, _l in cells]
+    occ, _n = oc.occupancy(sess)
+    spot = None
+    for y in range(90, 130):
+        for x in range(90, 130):
+            if all((x + dx, y + dy) not in occ for dx, dy in rel):
+                spot = (x, y)
+                break
+        if spot:
+            break
+    if spot is None:
+        raise SkipTest('找不到整块空地')
+    old = (b['rx'], b['ry'])
+    anims = [aid for (bid, _sl), aid in oc.building_anim_refs(sess).items()
+             if bid == b['id']]
+    before = {a: oc.anim_world_coord(sess, a)[:2] for a in anims}
+    oc.move_object(sess, b, spot[0], spot[1])
+    assert (b['rx'], b['ry']) == spot and old != spot
+    # ★动画是独立对象、坐标绝对：必须跟着一起搬，否则旧位置还在转
+    for a in anims:
+        now = oc.anim_world_coord(sess, a)[:2]
+        assert now[0] - before[a][0] == (spot[0] - old[0]) * 256, (a, now, before[a])
+        assert now[1] - before[a][1] == (spot[1] - old[1]) * 256, (a, now, before[a])
+    assert len(oc._cells_of(sess, b['id'])) == len(cells), '地基格数变了'
+    prob, _st = oc.check(sess)
+    assert not prob, prob[:3]
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def t_clone_building():
     """克隆建筑：按模板地基占多格、每格置 0x80、体检自洽。"""
     import vera_edit
@@ -895,6 +941,7 @@ def run():
         ('挪动载具（可选）', t_move_unit),
         ('克隆载具（可选）', t_clone_unit),
         ('克隆建筑（可选）', t_clone_building),
+        ('建筑挪位（可选）', t_move_building),
         ('克隆步兵（可选）', t_clone_infantry),
         ('删除对象（可选）', t_delete_object),
     ]

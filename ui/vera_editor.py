@@ -235,7 +235,7 @@ class VeraSaveWindow(tk.Toplevel):
                   command=self._clone_obj).pack(side='left')
         tk.Button(bar2, text='删除选中', width=9,
                   command=self._delete_obj).pack(side='left', padx=6)
-        tk.Label(bar2, text='载具 1×1、建筑按地基多格；目标是空格。步兵/飞机与删除下一步',
+        tk.Label(bar2, text='载具 1×1、建筑按地基整块平移；目标是空格。步兵/飞机下一步',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left')
 
     # ---- 页签 3：触发 ----
@@ -524,7 +524,7 @@ class VeraSaveWindow(tk.Toplevel):
             return
         old = (o['rx'], o['ry'])
         try:
-            vera_occupancy.move_unit(self.sess, o, rx, ry)
+            vera_occupancy.move_object(self.sess, o, rx, ry)
         except Exception as e:                            # noqa: BLE001
             self.lbl_status.config(text='挪不了：%s' % e, fg='#b91c1c')
             return

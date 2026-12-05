@@ -580,9 +580,9 @@ def vera_occupancy_cmd(args):
 
 
 def vera_move_cmd(args):
-    """`--vera-move <存档> <输出> <实体ID> <rx> <ry>`：把 1×1 载具挪到空格。
+    """`--vera-move <存档> <输出> <实体ID> <rx> <ry>`：挪对象（载具 / 建筑）。
 
-    改三处：占位列表（旧格删、新格加）、位掩码（0x20 按需清/置）、实体 Position。
+    载具：占位 + 0x20 + 坐标；建筑：整块地基 + 0x80 + hidden/base 两本账跟着走。
     改完整份走查 + 占用格体检，任何一项不过就不落盘。
     """
     import vera_edit
@@ -610,7 +610,7 @@ def vera_move_cmd(args):
         return 2
     old = (obj['rx'], obj['ry'])
     try:
-        oc.move_unit(sess, obj, rx, ry)
+        oc.move_object(sess, obj, rx, ry)
     except Exception as e:
         _write_report('× 挪不了：%s' % e)
         return 1
