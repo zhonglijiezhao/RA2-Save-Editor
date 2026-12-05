@@ -38,6 +38,8 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
         # 走到最后一个字节 = 类型表与这份档是同一棵树；顺带列出带偏移的纲目。
     RA2存档编辑器.exe --vera-get <存档> <路径>            # 读字段（例 sim.houses.states[0].economy.credits）
     RA2存档编辑器.exe --vera-set <存档> <输出> <路径> <值>  # 改定长整数（原地长度不变，写完重走校验）
+    RA2存档编辑器.exe --vera-occupancy <存档>          # ★占用格体检（对象 ↔ 五个格网对账）
+    RA2存档编辑器.exe --vera-move <存档> <输出> <实体ID> <rx> <ry>   # ★把 1×1 载具挪到空格
     RA2存档编辑器.exe --vera-trigger <存档> <输出> <触发ID> [--event N --ekind K --evalue V]
                                             [--action N --akind K --params a,b]   # ★改触发的事件/动作
     RA2存档编辑器.exe --vera-setstr <存档> <输出> <路径> <文本>   # ★改字符串（长度可变）
@@ -545,6 +547,87 @@ def vera_trigger_cmd(args):
     lines += ['', '已写入      %s' % out,
               '校验        重走 %d 字节，恰好到尾 ✅' % len(sess.buf)]
     _write_report('\n'.join(lines))
+    return 0
+
+
+def vera_occupancy_cmd(args):
+    """`--vera-occupancy <存档>`：占用格体检（对象 ↔ 五个格网互相对账）。"""
+    import vera_edit
+    import vera_occupancy as oc
+    if not args:
+        _write_report('用法: --vera-occupancy <存档>')
+        return 2
+    try:
+        sess = vera_edit.load(args[0])
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    prob, st = oc.check(sess)
+    lines = ['存档        %s' % os.path.basename(args[0]),
+             '对象        %d 个' % st['objects'],
+             '格网        占位 %d / 原始位 %d / 隐形 %d / 空中 %d / 基地预留 %d'
+             % (st['occupancy_cells'], st['raw_cells'], st['hidden_cells'],
+                st['air_cells'], st['base_cells']),
+             '结论        %s' % ('账目自洽 ✅' if not prob else '%d 处不一致 ❌' % len(prob))]
+    for p in prob[:40]:
+        lines.append('  - ' + p)
+    if len(prob) > 40:
+        lines.append('  …（还有 %d 条同类）' % (len(prob) - 40))
+    _write_report('\n'.join(lines))
+    return 0 if not prob else 1
+
+
+def vera_move_cmd(args):
+    """`--vera-move <存档> <输出> <实体ID> <rx> <ry>`：把 1×1 载具挪到空格。
+
+    改三处：占位列表（旧格删、新格加）、位掩码（0x20 按需清/置）、实体 Position。
+    改完整份走查 + 占用格体检，任何一项不过就不落盘。
+    """
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    if len(args) < 5:
+        _write_report('用法: --vera-move <存档> <输出> <实体ID> <rx> <ry>')
+        return 2
+    src, out, eid_s, rx_s, ry_s = args[0], args[1], args[2], args[3], args[4]
+    try:
+        sess = vera_edit.load(src)
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    objs, _c = vera_read.objects(sess)
+    obj = next((o for o in objs if str(o['id']) == str(eid_s)), None)
+    if obj is None:
+        _write_report('× 没有实体 %r（现有 id：%s）'
+                      % (eid_s, '、'.join(str(o['id']) for o in objs[:20])))
+        return 2
+    try:
+        rx, ry = int(rx_s), int(ry_s)
+    except ValueError:
+        _write_report('× 坐标要写整数')
+        return 2
+    old = (obj['rx'], obj['ry'])
+    try:
+        oc.move_unit(sess, obj, rx, ry)
+    except Exception as e:
+        _write_report('× 挪不了：%s' % e)
+        return 1
+    prob, st = oc.check(sess)
+    if prob:
+        _write_report('× 挪完体检有 %d 处不一致，已放弃：\n  %s'
+                      % (len(prob), '\n  '.join(prob[:5])))
+        return 1
+    try:
+        vera_edit.save_atomic(out, sess.buf,
+                              backup=(os.path.abspath(out) == os.path.abspath(src)))
+    except OSError as e:
+        _write_report('× 写盘失败：%s' % e)
+        return 1
+    _write_report('已写入      %s\n实体        %d（%s）\n位置        (%d,%d) → (%d,%d)\n'
+                  '体检        占位 %d 格 / 位掩码 %d 格，账目自洽 ✅\n'
+                  '校验        重走恰好到尾 ✅'
+                  % (out, obj['id'], obj['type'], old[0], old[1], rx, ry,
+                     st['occupancy_cells'], st['raw_cells']))
     return 0
 
 
@@ -2924,6 +3007,12 @@ def main():
     if '--vera-set' in sys.argv:
         i = sys.argv.index('--vera-set')
         return vera_set_cmd(sys.argv[i + 1:])
+    if '--vera-occupancy' in sys.argv:
+        i = sys.argv.index('--vera-occupancy')
+        return vera_occupancy_cmd([a for a in sys.argv[i + 1:] if not a.startswith('-')])
+    if '--vera-move' in sys.argv:
+        i = sys.argv.index('--vera-move')
+        return vera_move_cmd(sys.argv[i + 1:])
     if '--vera-trigger' in sys.argv:
         i = sys.argv.index('--vera-trigger')
         return vera_trigger_cmd(sys.argv[i + 1:])

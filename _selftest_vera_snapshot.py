@@ -655,6 +655,58 @@ def t_edit_trigger_parts():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_occupancy_check():
+    """占用格体检：真实档必须 0 处不一致（位掩码与占位列表自洽）。"""
+    import vera_edit
+    import vera_occupancy as oc
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    prob, st = oc.check(sess)
+    assert st['objects'] > 0, st
+    assert not prob, '体检发现 %d 处不一致：%s' % (len(prob), prob[:3])
+
+
+def t_move_unit():
+    """挪一个 1×1 载具：占位/位掩码/坐标三处同步，体检仍自洽。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    unit = next((o for o in objs if o['cat'] == 'Unit'), None)
+    if unit is None:
+        raise SkipTest('没有载具')
+    occ, _n = oc.occupancy(sess)
+    free = None
+    for rx, ry in ((unit['rx'] + 5, unit['ry'] + 5), (10, 10), (120, 120), (200, 200)):
+        if (rx, ry) not in occ:
+            free = (rx, ry)
+            break
+    if free is None:
+        raise SkipTest('找不到空格')
+    n0 = len(sess.buf)
+    oc.move_unit(sess, unit, free[0], free[1])
+    assert (unit['rx'], unit['ry']) == free, unit
+    prob, _st = oc.check(sess)
+    assert not prob, prob[:3]
+    assert len(sess.buf) != n0, '占位表变了，字节数该变'
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+    # 目标格现在必须登记了这个对象
+    occ2, _n2 = oc.occupancy(sess)
+    assert any(eid == unit['id'] for eid, _l in occ2.get(free, [])), occ2.get(free)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -687,6 +739,8 @@ def run():
         ('变长：seq 增删（可选）', t_splice_seq),
         ('批量改所属/血量（可选）', t_batch),
         ('触发事件/动作改造（可选）', t_edit_trigger_parts),
+        ('占用格体检（可选）', t_occupancy_check),
+        ('挪动载具（可选）', t_move_unit),
     ]
     for name, fn in tests:
         check(name, fn)

@@ -25,6 +25,7 @@ import threading
 import tkinter as tk
 
 import vera_edit
+import vera_occupancy
 import vera_read
 import vera_snapshot
 from tkinter import filedialog
@@ -213,7 +214,24 @@ class VeraSaveWindow(tk.Toplevel):
                   command=lambda: self._batch('type')).pack(side='left', padx=(10, 4))
         tk.Button(bar, text='批量(同类别)', width=13,
                   command=lambda: self._batch('cat')).pack(side='left')
-        tk.Label(bar, text='  位置不支持：挪格/增删要同时维护占用格',
+        # 第二行：挪位（只支持 1×1 载具；占用格同步维护）
+        bar2 = tk.Frame(parent, bg='#ffffff')
+        bar2.pack(fill='x', pady=(0, 6))
+        tk.Label(bar2, text='挪到格子', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_rx = tk.StringVar()
+        self.var_ry = tk.StringVar()
+        tk.Label(bar2, text='X', bg='#ffffff', fg='#6b7280',
+                 font=(FONT_UI, 8)).pack(side='left', padx=(4, 2))
+        tk.Entry(bar2, textvariable=self.var_rx, width=5,
+                 font=('Consolas', 10)).pack(side='left')
+        tk.Label(bar2, text='Y', bg='#ffffff', fg='#6b7280',
+                 font=(FONT_UI, 8)).pack(side='left', padx=(4, 2))
+        tk.Entry(bar2, textvariable=self.var_ry, width=5,
+                 font=('Consolas', 10)).pack(side='left')
+        tk.Button(bar2, text='挪位', width=8,
+                  command=self._move_obj).pack(side='left', padx=6)
+        tk.Label(bar2, text='只支持 1×1 载具、目标是空格；占用格会同步改（建筑/步兵/飞机下一步）',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left')
 
     # ---- 页签 3：触发 ----
@@ -326,7 +344,7 @@ class VeraSaveWindow(tk.Toplevel):
                 '(%d,%d)' % (o['rx'], o['ry']), o['health'], o['id']))
         parts = ['%s %d' % (CAT_TEXT.get(k, k), v) for k, v in
                  sorted(cats.items(), key=lambda kv: -kv[1])]
-        self.lbl_obj.config(text='共 %d 个对象：%s（只读）'
+        self.lbl_obj.config(text='共 %d 个对象：%s（血量 / 所属 / 位置可改）'
                             % (len(self.objects), '、'.join(parts) or '无'))
 
     def _fill_triggers(self):
@@ -387,6 +405,8 @@ class VeraSaveWindow(tk.Toplevel):
         o = self.objects[int(sel[0])]
         self.var_hp.set(str(o['health']))
         self.var_owner.set(o['owner'])
+        self.var_rx.set(str(o['rx']))
+        self.var_ry.set(str(o['ry']))
 
     def _apply_obj_health(self):
         if not self.sess:
@@ -469,6 +489,30 @@ class VeraSaveWindow(tk.Toplevel):
             self._refresh_obj_row(i)
         self.lbl_status.config(text='%s 的 %d 个对象已改（还没写盘）' % (label, len(group)),
                                fg='#1d4ed8')
+
+    def _move_obj(self):
+        """把选中的载具挪到 (X,Y)。占用格、位掩码、实体坐标三处一起改。"""
+        if not self.sess:
+            return
+        o = self._obj_at()
+        if o is None:
+            return
+        try:
+            rx = int(self.var_rx.get().strip())
+            ry = int(self.var_ry.get().strip())
+        except ValueError:
+            self.lbl_status.config(text='X / Y 要写整数格子坐标', fg='#b45309')
+            return
+        old = (o['rx'], o['ry'])
+        try:
+            vera_occupancy.move_unit(self.sess, o, rx, ry)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='挪不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_obj_row(self.objects.index(o))
+        self.lbl_status.config(text='%s (%d,%d) → (%d,%d)；占用格已同步，还没写盘'
+                               % (o['type'], old[0], old[1], rx, ry), fg='#1d4ed8')
 
     # ---------------- 触发改值 ----------------
     def _on_trig_pick(self, _ev=None):
