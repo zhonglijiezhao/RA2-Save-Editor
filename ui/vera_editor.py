@@ -24,6 +24,7 @@ import queue
 import threading
 import tkinter as tk
 
+import vera_check
 import vera_edit
 import vera_occupancy
 import vera_read
@@ -701,6 +702,16 @@ class VeraSaveWindow(tk.Toplevel):
             self.lbl_status.config(
                 text='校验没通过（%d / %d 字节），未写盘' % (end, len(self.sess.buf)),
                 fg='#b91c1c')
+            return
+        # ★结构走查只能证明"字节自洽"，引擎还会校验触发器链/占用格 —— 一起跑
+        try:
+            bad = vera_check.check(self.sess)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='语义体检跑不动，未写盘：%s' % e, fg='#b91c1c')
+            return
+        if bad:
+            self.lbl_status.config(
+                text='语义体检 %d 处问题，未写盘：%s' % (len(bad), bad[0]), fg='#b91c1c')
             return
         try:
             vera_edit.save_atomic(target, self.sess.buf, backup=backup)

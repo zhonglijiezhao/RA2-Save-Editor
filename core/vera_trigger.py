@@ -120,6 +120,20 @@ def clone_trigger(sess, src_id, new_id=None, tag_index=None, enable=False):
     elif new_id in taken:
         raise ValueError('触发 ID %r 已存在' % new_id)
 
+    # 先确定要挂到哪个标签、这个标签当前的主触发（链头）是谁
+    if tag_index is None:
+        for k, _tid, _nm, main in _tag_rows(sess):
+            got = _live_tag_triggers(sess, k)
+            if main == src_idx or (got and src_idx in got):
+                tag_index = k
+                break
+    old_head = None
+    if tag_index is not None:
+        for k, _tid, _nm, main in _tag_rows(sess):
+            if k == tag_index:
+                old_head = main
+                break
+
     path = _trigger_types_path()
     elems = _elements(sess, path)
     a, b = elems[src_idx][0], elems[src_idx][1]
@@ -127,8 +141,17 @@ def clone_trigger(sess, src_id, new_id=None, tag_index=None, enable=False):
     w = sess.walker
     fields, _e = w.struct_fields('TriggerType', a)
     m = {n: (x, y, t) for n, x, y, t in fields}
+    # ★★`linked` 是"上一个触发"（引擎从 TagType.trigger 出发沿 linked 走，走完再反转，
+    #   得到的正好是 Tag.triggers 的顺序）。不接进链，标签列表里就多一条链外触发：
+    #   `Tag 0 has a Trigger outside its retained linked-type order` —— 直接拒载。
+    #   注意顺序：**先**改 linked、**再**换 id。id 在 linked 前面，换了 id 长度会变，
+    #   反过来做就会把 linked 写到别处（踩过一次，整份崩成 0x0101... 的垃圾）。
+    new_raw = raw
+    if old_head is not None:
+        rel_l = m['linked'][0] - a
+        new_raw = new_raw[:rel_l] + b'\x01' + struct.pack('<Q', old_head) + new_raw[rel_l + 1:]
     rel_a, rel_b = m['id'][0] - a, m['id'][1] - a
-    new_raw = raw[:rel_a] + _str_blob(new_id) + raw[rel_b:]
+    new_raw = new_raw[:rel_a] + _str_blob(new_id) + new_raw[rel_b:]
 
     # ① 定义表追加
     n_def = sess.walker.locate(path)['count']
@@ -154,14 +177,9 @@ def clone_trigger(sess, src_id, new_id=None, tag_index=None, enable=False):
     vera_edit.insert_element(sess, ['sim', 'trigger_runtime', 'trigger_order'], n_order,
                              struct.pack('<Q', new_index), check=False)
 
-    # ④ 挂接
-    if tag_index is None:
-        for k, _tid, _nm, main in _tag_rows(sess):
-            got = _live_tag_triggers(sess, k)
-            if main == src_idx or (got and src_idx in got):
-                tag_index = k
-                break
+    # ④ 挂接：标签主触发指向新触发（链头前移），再把新下标追加到 LiveTag.triggers
     if tag_index is not None:
+        _set_tag_main(sess, tag_index, new_index)
         got = _live_tag_triggers(sess, tag_index)
         if got is None:
             raise ValueError('标签 %d 在 tags 里是空的（None）' % tag_index)
@@ -173,3 +191,116 @@ def clone_trigger(sess, src_id, new_id=None, tag_index=None, enable=False):
     if end != len(sess.buf):
         raise vera_walk.Desync(end, '复刻触发后长度对不上（%d / %d）' % (end, len(sess.buf)))
     return new_index, new_id
+
+
+def _set_tag_main(sess, tag_index, new_index):
+    """把标签的主触发改成 new_index。
+
+    已经是 Some 就原地改 8 字节；是 None 就得整条 TagType 元素重写（长出 8 字节）。
+    """
+    path = ['sim', 'trigger_runtime', 'definitions', 'tag_types']
+    info = sess.walker.locate(path)
+    o = info['start'] + 8
+    for k in range(info['count']):
+        f, o = sess.walker.struct_fields('TagType', o)
+        if k != tag_index:
+            continue
+        m = {n: (x, y, tt) for n, x, y, tt in f}
+        off = m['trigger'][0]
+        if sess.buf[off]:
+            buf = bytearray(sess.buf)
+            buf[off + 1:off + 9] = struct.pack('<Q', new_index)
+            sess.buf = bytes(buf)
+            sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+            return True
+        elems = _elements(sess, path)
+        a, b = elems[tag_index][0], elems[tag_index][1]
+        rel = off - a
+        raw = bytes(sess.buf[a:b])
+        new_raw = raw[:rel] + b'\x01' + struct.pack('<Q', new_index) + raw[rel + 1:]
+        vera_edit.remove_element(sess, path, tag_index, check=False)
+        vera_edit.insert_element(sess, path, tag_index, new_raw, check=False)
+        return True
+    return False
+
+
+def validate(sess):
+    """复刻一遍引擎载入时的触发一致性校验 → 问题列表（空 = 通过）。"""
+    problems = []
+    ids = [t for _i, t in trigger_ids(sess)]
+    rows = _tag_rows(sess)
+
+    def order_values(path):
+        info = sess.walker.locate(path)
+        o = info['start'] + 8
+        out = []
+        for _ in range(info['count']):
+            out.append(struct.unpack_from('<Q', sess.buf, o)[0])
+            o = sess.walker._value(info['type'].a, o, 1)
+        return out
+
+    t_order = order_values(['sim', 'trigger_runtime', 'trigger_order'])
+    tag_order = order_values(['sim', 'trigger_runtime', 'tag_order'])
+    live_trigs = _live_aligned(sess, 'triggers')
+    live_tags = _live_aligned(sess, 'tags')
+    if sorted(t_order) != sorted(i for i, v in enumerate(live_trigs) if v):
+        problems.append('trigger_order 与实际存活的触发不一致（引擎会拒载）')
+    if sorted(tag_order) != sorted(i for i, v in enumerate(live_tags) if v):
+        problems.append('tag_order 与实际存活的标签不一致（引擎会拒载）')
+
+    owners = {}
+    for k, _tid, _nm, main in rows:
+        chain = []
+        seen = set()
+        nxt = main
+        while nxt is not None and nxt < len(ids) and nxt not in seen:
+            seen.add(nxt)
+            chain.append(nxt)
+            nxt = _linked_of(sess, nxt)
+        chain.reverse()
+        got = _live_tag_triggers(sess, k)
+        if got is None:
+            continue
+        remain = list(chain)
+        for trg in got:
+            if trg >= len(live_trigs) or not live_trigs[trg]:
+                problems.append('标签 %d 挂着不存在的触发 %d' % (k, trg))
+                continue
+            if trg in owners:
+                problems.append('触发 %d 同时挂在标签 %d 和 %d 上' % (trg, owners[trg], k))
+            owners[trg] = k
+            pos = remain.index(trg) if trg in remain else None
+            if pos is None:
+                problems.append('标签 %d 的触发 %d 不在 linked 链里（引擎会拒载：'
+                                'outside its retained linked-type order）' % (k, trg))
+                continue
+            remain = remain[pos + 1:]
+    return problems
+
+
+def _linked_of(sess, idx):
+    w = sess.walker
+    path = _trigger_types_path()
+    info = w.locate(path)
+    o = info['start'] + 8
+    for k in range(info['count']):
+        f, o = w.struct_fields('TriggerType', o)
+        if k != idx:
+            continue
+        m = {n: (a, b, t) for n, a, b, t in f}
+        off = m['linked'][0]
+        if not sess.buf[off]:
+            return None
+        return struct.unpack_from('<Q', sess.buf, off + 1)[0]
+    return None
+
+
+def _live_aligned(sess, field):
+    info = sess.walker.locate(['sim', 'trigger_runtime', field])
+    o = info['start'] + 8
+    out = []
+    for _ in range(info['count']):
+        tag = sess.buf[o]
+        out.append(tag == 1)
+        o = sess.walker._value(info['type'].a, o, 1)
+    return out

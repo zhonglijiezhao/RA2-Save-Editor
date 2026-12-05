@@ -566,19 +566,29 @@ def vera_occupancy_cmd(args):
     except Exception as e:
         _write_report('× %s' % e)
         return 2
+    import vera_check
     prob, st = oc.check(sess)
+    trig = []
+    try:
+        trig = vera_check.vera_trigger.validate(sess)
+    except Exception as e:                            # noqa: BLE001
+        trig = ['触发器校验跑不动：%s' % e]
     lines = ['存档        %s' % os.path.basename(args[0]),
              '对象        %d 个' % st['objects'],
              '格网        占位 %d / 原始位 %d / 隐形 %d / 空中 %d / 基地预留 %d'
              % (st['occupancy_cells'], st['raw_cells'], st['hidden_cells'],
                 st['air_cells'], st['base_cells']),
-             '结论        %s' % ('账目自洽 ✅' if not prob else '%d 处不一致 ❌' % len(prob))]
+             '触发器      %s' % ('链自洽 ✅' if not trig else '%d 处 ❌' % len(trig)),
+             '结论        %s' % ('账目自洽 ✅' if not prob and not trig
+                                 else '%d 处不一致 ❌' % (len(prob) + len(trig)))]
+    for p in trig[:20]:
+        lines.append('  - 触发器：' + p)
     for p in prob[:40]:
         lines.append('  - ' + p)
     if len(prob) > 40:
         lines.append('  …（还有 %d 条同类）' % (len(prob) - 40))
     _write_report('\n'.join(lines))
-    return 0 if not prob else 1
+    return 0 if not prob and not trig else 1
 
 
 def vera_move_cmd(args):

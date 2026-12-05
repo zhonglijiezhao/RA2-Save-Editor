@@ -939,6 +939,10 @@ def t_clone_trigger():
     tags = vt._tag_rows(sess)
     hooked = [t for t in tags if idx in (vt._live_tag_triggers(sess, t[0]) or [])]
     assert hooked, '新触发没挂到任何标签'
+    # ★★回归：光挂进标签列表还不够，必须接进 `linked` 链，否则引擎拒载
+    #   （Tag 0 has a Trigger outside its retained linked-type order）
+    bad = vt.validate(sess)
+    assert not bad, bad
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
