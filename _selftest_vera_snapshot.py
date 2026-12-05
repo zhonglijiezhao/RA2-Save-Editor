@@ -308,6 +308,18 @@ def t_layout_parse():
         assert 'RulesCompatibility' in s.enums, '缺枚举 RulesCompatibility'
 
 
+def _air_save():
+    """带飞行单位的样本（玩家 2026-12-05 那份）；不在就跳过相关用例。"""
+    d = os.path.join('F:', os.sep, 'YURI', 'VERA20K', 'saves')
+    if not os.path.isdir(d):
+        return None
+    # ★按修改时间取最新的那份 —— 目录里还留着更早的 tick163（那次没有飞行单位）
+    cands = [os.path.join(d, n) for n in os.listdir(d)
+             if n.startswith('save_') and n.endswith('.bin')]
+    cands.sort(key=os.path.getmtime, reverse=True)
+    return cands[0] if cands else None
+
+
 def _official_save():
     for p in (r'F:\YURI\VERA20K\saves\ALL01UMD.sav',):
         if os.path.exists(p):
@@ -1105,6 +1117,67 @@ def t_tag_edit():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_aircraft():
+    """飞行单位：离地判定、空中挪位、克隆、删除（`air_slots` 是每格一个 AltObject）。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    p = _air_save()
+    if not p:
+        raise SkipTest('没有带飞行单位的样本')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, cats = vera_read.objects(sess)
+    air = [o for o in objs if o['cat'] == 'Aircraft']
+    hover = [o for o in objs if o.get('airborne')]
+    if not air or not hover:
+        raise SkipTest('这份样本里没有飞机或离地单位')
+    prob, st = oc.check(sess)
+    assert not prob, prob[:3]
+
+    # ① 离地判定：air_spatial_bucket 有值
+    assert all(o['airborne'] for o in hover)
+
+    # ② 空中挪位：只改坐标与跟踪格，不加占位登记
+    h = hover[0]
+    cells0 = len(oc._cells_of(sess, h['id']))
+    oc.move_object(sess, h, h['rx'] + 1, h['ry'] + 1)
+    assert len(oc._cells_of(sess, h['id'])) == cells0, '空中单位不该被塞进占位列表'
+    prob, _st = oc.check(sess)
+    assert not prob, prob[:3]
+
+    # ③ 克隆一架落地的飞机（在占位列表里、带 0x40）
+    plane = air[0]
+    occ, _n = oc.occupancy(sess)
+    rawg, _r = oc.raw(sess)
+    spot = None
+    for y in range(50, 110):
+        for x in range(50, 120):
+            if (x, y) not in occ and (x, y) not in rawg:
+                spot = (x, y)
+                break
+        if spot:
+            break
+    assert spot, '找不到空格'
+    nid = oc.clone_object(sess, plane, spot[0], spot[1])
+    clone = next(o for o in vera_read.objects(sess)[0] if o['id'] == nid)
+    assert clone['cat'] == 'Aircraft' and (clone['rx'], clone['ry']) == spot
+    prob, _st = oc.check(sess)
+    assert not prob, prob[:3]
+
+    # ④ 删除一个带空中槽位的单位 → 槽位必须跟着消失
+    holder = next((o for o in vera_read.objects(sess)[0]
+                   if oc.air(sess)[0].get((o['rx'], o['ry'])) == o['id']), None)
+    if holder is not None:
+        oc.delete_object(sess, holder)
+        assert holder['id'] not in set(oc.air(sess)[0].values()), '槽位没清掉'
+    prob, _st = oc.check(sess)
+    assert not prob, prob[:3]
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -1150,6 +1223,7 @@ def run():
         ('触发改名/所属方（可选）', t_trigger_rename),
         ('全局/局部变量（可选）', t_trigger_vars),
         ('标签改名/repeat（可选）', t_tag_edit),
+        ('飞行单位（可选）', t_aircraft),
     ]
     for name, fn in tests:
         check(name, fn)

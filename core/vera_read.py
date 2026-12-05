@@ -72,6 +72,13 @@ def objects(sess):
         pmap = {f: (a, b, ft) for f, a, b, ft in pf}
         rx, _ = w.read_at(pmap['rx'][2], pmap['rx'][0])
         ry, _ = w.read_at(pmap['ry'][2], pmap['ry'][0])
+        # ★离地判定：`FootAirState.air_spatial_bucket` 是 opt<u16>，有值 = 在空中
+        #   （悬停步兵/飞艇/浮空盘都靠这个标记，而不是占位列表）
+        fa_a, _fa_b, fa_t = fmap['foot_air']
+        airborne = bool(sess.buf[fa_a])
+        # 乘客（在运输工具/建筑里）也不在占位列表里 —— `passenger_role: Sparse<..>`，
+        # 首字节 0 = 没有角色，非 0 = 有（= 正被谁装着）
+        passenger = bool(sess.buf[fmap['passenger_role'][0]])
         hf, _he = w.struct_fields('Health', fmap['health'][0])
         hmap = {f: (a, b, ft) for f, a, b, ft in hf}
         hp, _ = w.read_at(hmap['current'][2], hmap['current'][0])
@@ -81,7 +88,9 @@ def objects(sess):
                 # ★改值要用的偏移（都是定长，原地写就行）
                 'type_id': type_id, 'owner_id': owner_id,
                 'owner_off': fmap['owner'][0], 'health_off': hmap['current'][0],
-                'rx_off': pmap['rx'][0], 'ry_off': pmap['ry'][0]}
+                'rx_off': pmap['rx'][0], 'ry_off': pmap['ry'][0],
+                'airborne': airborne, 'foot_air_off': fa_a,
+                'passenger': passenger}
         out.append(item)
         by_cat[cat] = by_cat.get(cat, 0) + 1
     return out, by_cat

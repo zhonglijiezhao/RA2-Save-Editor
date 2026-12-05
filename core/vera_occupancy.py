@@ -215,9 +215,19 @@ def check(sess, objects=None):
                             % (o['id'], o['type'], o['rx'], o['ry'], cells[0]))
 
     # 反向：有对象但在格网里没有登记
+    #   ★**空中单位本来就不在占位列表里**：悬停的（JUMPJET/浮空盘/飞艇）只占
+    #   `air_slots` 的 AltObject，或者干脆只活在 logic 里；引擎的
+    #   `validate_memberships` 只查"格子→对象"，不要求"对象→格子"。
+    slot_ids = {v for v in airg.values()}
     for o in objects:
-        if o['id'] not in refs:
-            problems.append('对象 %d（%s）在占用格里没有登记' % (o['id'], o['type']))
+        if o['id'] in refs:
+            continue
+        if o['id'] in slot_ids:
+            continue
+        # `air_spatial_bucket` 有值 ⇒ 真的在天上，本来就不在占位列表里
+        if o.get('airborne') or o.get('passenger') or o['cat'] == 'Aircraft':
+            continue
+        problems.append('对象 %d（%s）在占用格里没有登记' % (o['id'], o['type']))
 
     # ⑤ 建筑动画槽：同一个动画不能挂两座建筑（引擎 DuplicateBuildingSlotAnim 直接拒载）
     try:
@@ -238,6 +248,15 @@ def check(sess, objects=None):
             seen[aid] = (bid, slot)
     except Exception as e:
         problems.append('动画槽检查失败：%s' % e)
+
+    # ⑥ 空中槽位：引用的对象必须存在，且对象坐标必须就是那格（AltObject 是按格记的）
+    for cell, aid in airg.items():
+        o = by_id.get(aid)
+        if o is None:
+            problems.append('空中槽位 %s 引用了不存在的对象 %d（载入会被拒）' % (cell, aid))
+        elif (o['rx'], o['ry']) != cell:
+            problems.append('对象 %d（%s）占了空中槽位 %s，但它的坐标是 (%d,%d)'
+                            % (aid, o['type'], cell, o['rx'], o['ry']))
 
     stats = {'occupancy_cells': n_occ, 'raw_cells': n_raw, 'hidden_cells': n_hid,
              'air_cells': n_air, 'base_cells': n_base, 'objects': len(objects),
@@ -369,14 +388,16 @@ def move_unit(sess, obj, rx, ry):
     改完整份走查 + `check()` 体检，任何一项不过就抛错、由调用方丢弃。
     """
     import vera_edit
-    if obj['cat'] != 'Unit':
-        raise ValueError('挪位请走 move_object（载具/建筑分派）；这里是 1×1 载具专用')
+    if obj['cat'] not in ('Unit', 'Aircraft'):
+        raise ValueError('挪位请走 move_object（载具/建筑/飞机分派）；这里是 1×1 专用')
     if (obj['rx'], obj['ry']) == (rx, ry):
         return rx, ry
     occ, _n = occupancy(sess)
     if occ.get((rx, ry)):
         raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象，先挑个空格'
                          % (rx, ry, len(occ[(rx, ry)])))
+    if obj.get('airborne'):
+        return _move_airborne(sess, obj, rx, ry)
     # 原来在哪一层
     layer = 0
     for l_cell, items in occ.items():
@@ -384,6 +405,14 @@ def move_unit(sess, obj, rx, ry):
             if eid == obj['id'] and l_cell == (obj['rx'], obj['ry']):
                 layer = lay
     plane = 'Bridge' if layer == 1 else 'Ground'
+    bit = BIT_VEHICLE if obj['cat'] == 'Unit' else BIT_OBJECT
+    # 空中槽位（CellClass +0xE0 AltObject）：悬停的步兵/浮空单位不在占位列表里，
+    # 只在这个槽里登记。挪位要把它一起带走。
+    slots, _sn = air(sess)
+    had_slot = slots.get((obj['rx'], obj['ry'])) == obj['id']
+    if had_slot and (rx, ry) in slots:
+        raise ValueError('目标格 (%d,%d) 的空中槽位已经被对象 %d 占了'
+                         % (rx, ry, slots[(rx, ry)]))
 
     _drop_membership(sess, (obj['rx'], obj['ry']), obj['id'], layer)
     _add_membership(sess, (rx, ry), obj['id'], layer)
@@ -391,8 +420,12 @@ def move_unit(sess, obj, rx, ry):
     occ2, _n = occupancy(sess)
     still = any(True for eid, lay in occ2.get((obj['rx'], obj['ry']), [])
                 if lay == layer)
-    _set_raw_bit(sess, (obj['rx'], obj['ry']), plane, BIT_VEHICLE, still)
-    _set_raw_bit(sess, (rx, ry), plane, BIT_VEHICLE, True)
+    _set_raw_bit(sess, (obj['rx'], obj['ry']), plane, bit, still)
+    _set_raw_bit(sess, (rx, ry), plane, bit, True)
+    if had_slot:
+        _remove_grid_entry(sess, 'air_slots', 'cells', (obj['rx'], obj['ry']))
+        _write_grid_entry(sess, 'air_slots', 'cells', (rx, ry),
+                          struct.pack('<Q', obj['id']))
 
     # 实体坐标（Position.rx / ry 都是 u16）—— ★偏移必须现场重算，拼接已经让旧偏移失效
     fo = entity_field_offsets(sess, obj['id'])
@@ -467,8 +500,8 @@ def clone_unit(sess, obj, rx, ry):
     另外把 `next_stable_object_id` 抬到 新id+1，否则引擎之后自己发号会撞车。
     """
     import vera_edit
-    if obj['cat'] != 'Unit':
-        raise ValueError('现在只支持克隆载具（这个对象是 %s）' % obj['cat'])
+    if obj['cat'] not in ('Unit', 'Aircraft'):
+        raise ValueError('这里只克隆 1×1 的载具/飞机（这个对象是 %s）' % obj['cat'])
     occ, _n = occupancy(sess)
     if occ.get((rx, ry)):
         raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象' % (rx, ry, len(occ[(rx, ry)])))
@@ -517,7 +550,8 @@ def clone_unit(sess, obj, rx, ry):
                              struct.pack('<Q', new_id), check=False)
 
     _add_membership(sess, (rx, ry), new_id, 0)
-    _set_raw_bit(sess, (rx, ry), 'Ground', BIT_VEHICLE, True)
+    _set_raw_bit(sess, (rx, ry), 'Ground',
+                 BIT_VEHICLE if obj['cat'] == 'Unit' else BIT_OBJECT, True)
 
     # 计数器抬到 new_id + 1（写的是绝对偏移，但上面的插入都在它之前 —— 重新定位）
     off2, _e2, _t2 = sess.walker.resolve(['sim', 'substrate', 'next_stable_object_id'])
@@ -669,7 +703,9 @@ def clone_object(sess, obj, rx, ry):
         return clone_building(sess, obj, rx, ry)
     if obj['cat'] == 'Infantry':
         return clone_infantry(sess, obj, rx, ry)
-    raise ValueError('%s 还不支持克隆（现在支持载具/建筑/步兵）' % obj['cat'])
+    if obj['cat'] == 'Aircraft':
+        return clone_unit(sess, obj, rx, ry)
+    raise ValueError('%s 还不支持克隆（现在支持载具/建筑/步兵/飞机）' % obj['cat'])
 
 
 def _strip_building_anims(sess, eid, raw, e_start):
@@ -881,7 +917,20 @@ def delete_object(sess, obj):
            'Aircraft': BIT_OBJECT}.get(cat)
     cells = _cells_of(sess, eid)
     if not cells:
-        raise ValueError('对象 %d 在占位格里没有登记' % eid)
+        # 空中单位 / 乘客：本来就不在占位列表里，只清槽位与本体
+        slot_cell = next((c for c, v in air(sess)[0].items() if v == eid), None)
+        if slot_cell is not None:
+            _remove_grid_entry(sess, 'air_slots', 'cells', slot_cell)
+        _remove_value(sess, ['sim', 'substrate', 'logic'], eid)
+        _remove_value(sess, ['sim', 'substrate', 'display', 2], eid)
+        idx2, _s2 = _entity_index(sess, eid)
+        if idx2 is None:
+            raise ValueError('entities 里找不到 %d' % eid)
+        vera_edit.remove_element(sess, ['sim', 'substrate', 'entities'], idx2)
+        end0 = vera_edit.verify(sess.schema, sess.buf)
+        if end0 != len(sess.buf):
+            raise vera_walk.Desync(end0, '删除空中对象后长度对不上')
+        return eid
 
     # ① 占位登记
     for cell, layer in cells:
@@ -904,6 +953,11 @@ def delete_object(sess, obj):
             others = [i2 for i2 in remain]
             if not others:
                 _clear_infantry_marks(sess, cell, plane)
+
+    # ③b 空中槽位（如果这个对象占了某格的 AltObject）
+    slot_cell = next((c for c, v in air(sess)[0].items() if v == eid), None)
+    if slot_cell is not None:
+        _remove_grid_entry(sess, 'air_slots', 'cells', slot_cell)
 
     # ④ logic / display
     _remove_value(sess, ['sim', 'substrate', 'logic'], eid)
@@ -1049,7 +1103,10 @@ def move_object(sess, obj, rx, ry):
         return move_unit(sess, obj, rx, ry)
     if obj['cat'] == 'Structure':
         return move_building(sess, obj, rx, ry)
-    raise ValueError('%s 还不支持挪位（现在支持载具与建筑）' % obj['cat'])
+    if obj['cat'] == 'Aircraft':
+        return move_unit(sess, obj, rx, ry)
+    raise ValueError('%s 还不支持挪位（现在支持载具/建筑/飞机；悬停步兵见 air_slots）'
+                     % obj['cat'])
 
 
 def anim_world_coord(sess, aid):
@@ -1093,3 +1150,42 @@ def shift_anims(sess, anim_ids, dx_cells, dy_cells):
         sess.walker = vera_walk.Walker(sess.schema, sess.buf)
         done.append((aid, x, y))
     return done
+
+
+def _move_airborne(sess, obj, rx, ry):
+    """空中单位的挪位：**不碰占位列表与位掩码**，只改坐标 + 空中跟踪格 + 槽位。
+
+    ★它本来就不在 CellClass 的地面列表里（`foot_air.air_spatial_bucket` 有值），
+      硬加一条占位登记等于凭空"落地"，进游戏会变成压着地面的幽灵单位。
+    """
+    import vera_edit
+    w = sess.walker
+    eid = obj['id']
+    fa_off = obj['foot_air_off']
+    f, _e = w.struct_fields('FootAirState', fa_off)
+    m = {n: (a, b, t) for n, a, b, t in f}
+    slots, _sn = air(sess)
+    had_slot = slots.get((obj['rx'], obj['ry'])) == eid
+    if had_slot and (rx, ry) in slots and slots[(rx, ry)] != eid:
+        raise ValueError('目标格 (%d,%d) 的空中槽位已被对象 %d 占'
+                         % (rx, ry, slots[(rx, ry)]))
+
+    fo = entity_field_offsets(sess, eid)
+    buf = bytearray(sess.buf)
+    struct.pack_into('<H', buf, fo['start'] + fo['rx'], rx)
+    struct.pack_into('<H', buf, fo['start'] + fo['ry'], ry)
+    for name in ('air_tracker_cell', 'air_slot_cell'):
+        off = m[name][0]
+        struct.pack_into('<hh', buf, off, rx, ry)
+    sess.buf = bytes(buf)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+
+    if had_slot:
+        _remove_grid_entry(sess, 'air_slots', 'cells', (obj['rx'], obj['ry']))
+        _write_grid_entry(sess, 'air_slots', 'cells', (rx, ry),
+                          struct.pack('<Q', eid))
+    end = vera_edit.verify(sess.schema, sess.buf)
+    if end != len(sess.buf):
+        raise vera_walk.Desync(end, '挪空中单位后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    obj['rx'], obj['ry'] = rx, ry
+    return rx, ry
