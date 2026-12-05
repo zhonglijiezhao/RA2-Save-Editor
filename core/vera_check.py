@@ -38,4 +38,9 @@ def report(sess):
              '触发器      %s' % ('链自洽 ✅' if not trig_probs else '%d 处 ❌' % len(trig_probs))]
     for p in (occ_probs + trig_probs)[:40]:
         lines.append('  - ' + p)
+    warns = st.get('warnings') or []
+    if warns:
+        lines.append('提示        %d 条（不当作错误）' % len(warns))
+        for w in warns[:10]:
+            lines.append('  · ' + w)
     return '\n'.join(lines)

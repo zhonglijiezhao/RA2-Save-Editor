@@ -156,6 +156,8 @@ def check(sess, objects=None):
     import vera_read
 
     problems = []
+    warnings = []
+    layer_map = {}
     if objects is None:
         objects, _cats = vera_read.objects(sess)
     by_id = {o['id']: o for o in objects}
@@ -258,9 +260,53 @@ def check(sess, objects=None):
             problems.append('对象 %d（%s）占了空中槽位 %s，但它的坐标是 (%d,%d)'
                             % (aid, o['type'], cell, o['rx'], o['ry']))
 
+    # ⑦ 显示层：引用的对象必须存在；同一对象不该跨两层
+    #   ★显示层放的是**全局对象 id**，不只实体 —— 动画（anims）也在里面
+    #   （实测：某档 display[2] 里 194/196/200 全是 AnimStore 的动画）。
+    import struct as _st
+    known_ids = set(by_id)
+    for store in ('anims', 'voxel_anims', ('terrain_objects', 'objects'),
+                  ('terrain_objects', 'animations'), ('projectiles', 'projectiles'),
+                  ('waves', 'waves')):
+        try:
+            path2 = (['sim', 'substrate', store[0], store[1]] if isinstance(store, tuple)
+                     else ['sim', 'substrate', store])
+            info2 = sess.walker.locate(path2)
+            if info2['type'].kind == 'map':
+                o2 = info2['start'] + 8
+                for _k in range(info2['count']):
+                    known_ids.add(_st.unpack_from('<Q', sess.buf, o2)[0])
+                    o2 = sess.walker._value(info2['type'].b, o2 + 8, 1)
+        except Exception:                                  # noqa: BLE001
+            pass
+    for layer in range(5):
+        try:
+            info = sess.walker.locate(['sim', 'substrate', 'display', layer])
+        except Exception:                                  # noqa: BLE001
+            continue
+        o = info['start'] + 8
+        n = _st.unpack_from('<Q', sess.buf, info['start'])[0]
+        for k in range(n):
+            did = _st.unpack_from('<Q', sess.buf, o + 8 * k)[0]
+            if did not in known_ids:
+                # ★不当成硬错误：显示层放的是全局对象 id，我们只能枚举出
+                #   实体/动画/地形/抛射体/波这几类；引擎还会认别的注册表
+                #   （实测某档 display[2] 里的 186 就查不到，游戏却载得进）。
+                #   所以这里只记"可疑"，真正致命的（比如删对象忘了清层）由
+                #   `delete_object` 的用例守着。
+                warnings.append('显示层 [%d] 引用了本工具认不出的对象 %d'
+                                % (layer, did))
+            elif did in layer_map.setdefault(did, []):
+                pass
+            else:
+                layer_map[did].append(layer)
+    for did, ls in layer_map.items():
+        if len(ls) > 1:
+            problems.append('对象 %d 同时出现在显示层 %r' % (did, ls))
+
     stats = {'occupancy_cells': n_occ, 'raw_cells': n_raw, 'hidden_cells': n_hid,
              'air_cells': n_air, 'base_cells': n_base, 'objects': len(objects),
-             'problems': len(problems)}
+             'problems': len(problems), 'warnings': warnings}
     return problems, stats
 
 
@@ -502,6 +548,9 @@ def clone_unit(sess, obj, rx, ry):
     import vera_edit
     if obj['cat'] not in ('Unit', 'Aircraft'):
         raise ValueError('这里只克隆 1×1 的载具/飞机（这个对象是 %s）' % obj['cat'])
+    if obj.get('airborne'):
+        raise ValueError('离地单位暂不支持克隆（空中槽位是每格唯一的，'
+                         '而且 foot_air 的跟踪状态没法凭空造出来）')
     occ, _n = occupancy(sess)
     if occ.get((rx, ry)):
         raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象' % (rx, ry, len(occ[(rx, ry)])))
@@ -922,7 +971,8 @@ def delete_object(sess, obj):
         if slot_cell is not None:
             _remove_grid_entry(sess, 'air_slots', 'cells', slot_cell)
         _remove_value(sess, ['sim', 'substrate', 'logic'], eid)
-        _remove_value(sess, ['sim', 'substrate', 'display', 2], eid)
+        for layer in range(5):          # ★五个显示层都要清（空中单位在 [4]）
+            _remove_value(sess, ['sim', 'substrate', 'display', layer], eid)
         idx2, _s2 = _entity_index(sess, eid)
         if idx2 is None:
             raise ValueError('entities 里找不到 %d' % eid)
@@ -959,9 +1009,10 @@ def delete_object(sess, obj):
     if slot_cell is not None:
         _remove_grid_entry(sess, 'air_slots', 'cells', slot_cell)
 
-    # ④ logic / display
+    # ④ logic / display（★五个层都清：离地单位在 [4]，普通单位在 [2]）
     _remove_value(sess, ['sim', 'substrate', 'logic'], eid)
-    _remove_value(sess, ['sim', 'substrate', 'display', 2], eid)
+    for layer in range(5):
+        _remove_value(sess, ['sim', 'substrate', 'display', layer], eid)
 
     # ⑤ 本体
     idx, _st = _entity_index(sess, eid)

@@ -1171,8 +1171,18 @@ def t_aircraft():
     holder = next((o for o in vera_read.objects(sess)[0]
                    if oc.air(sess)[0].get((o['rx'], o['ry'])) == o['id']), None)
     if holder is not None:
+        hid = holder['id']
         oc.delete_object(sess, holder)
-        assert holder['id'] not in set(oc.air(sess)[0].values()), '槽位没清掉'
+        assert hid not in set(oc.air(sess)[0].values()), '槽位没清掉'
+        # ★离地单位在 display[4]，普通单位在 [2]：删除必须把**五个层**都清
+        import struct as _st
+        w = sess.walker
+        for L in range(5):
+            info = w.locate(['sim', 'substrate', 'display', L])
+            n = _st.unpack_from('<Q', sess.buf, info['start'])[0]
+            o = info['start'] + 8
+            ids = [_st.unpack_from('<Q', sess.buf, o + 8 * k)[0] for k in range(n)]
+            assert hid not in ids, '对象 %d 还留在显示层 [%d]' % (hid, L)
     prob, _st = oc.check(sess)
     assert not prob, prob[:3]
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
