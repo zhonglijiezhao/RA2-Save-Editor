@@ -1276,3 +1276,52 @@ def remove_variable(sess, which, i):
         raise ValueError('变量下标 %d 越界（共 %d 个）' % (i, n))
     _edit_many(sess, [(off, off + 8 + 4 * i, 4, b'', n - 1)])
     verify_all(sess, '删变量')
+
+
+# ---------------- 标签属性（名字 / repeat / 主触发） ----------------
+def tag_ids(sess, sc=None):
+    """→ [(定义下标, 标签 ID, 名字, repeat, 主触发)]"""
+    sc = sc or scan(sess)
+    return [(t['index'], t['id'], t['name'], t['repeat'], t['trigger'])
+            for t in sc['tag_types']]
+
+
+def _replace_tag_element(sess, idx, new_raw, what='改标签定义'):
+    sc = scan(sess)
+    t = sc['tag_types'][idx]
+    _edit_many(sess, [(sc['tag_types_seq_off'], t['start'], t['end'] - t['start'],
+                       new_raw, len(sc['tag_types']))])
+    verify_all(sess, what)
+
+
+def set_tag_name(sess, tag_index, name):
+    """改标签名字（`TagType.name: str`，长度可变）。"""
+    if not name:
+        raise ValueError('标签名不能空')
+    sc = scan(sess)
+    t = sc['tag_types'][tag_index]
+    f, _e = sess.walker.struct_fields('TagType', t['start'])
+    m = {n: (a, b, tt) for n, a, b, tt in f}
+    rel_a, rel_b = m['name'][0] - t['start'], m['name'][1] - t['start']
+    raw = bytes(sess.buf[t['start']:t['end']])
+    new_raw = raw[:rel_a] + _str_blob(name) + raw[rel_b:]
+    _replace_tag_element(sess, tag_index, new_raw, '改标签名')
+    return name
+
+
+def set_tag_repeat(sess, tag_index, repeat):
+    """改标签的 repeat 类型（i32，原位）。"""
+    sc = scan(sess)
+    t = sc['tag_types'][tag_index]
+    f, _e = sess.walker.struct_fields('TagType', t['start'])
+    m = {n: (a, b, tt) for n, a, b, tt in f}
+    _poke(sess, [(m['repeat'][0], struct.pack('<i', int(repeat)))])
+    return int(repeat)
+
+
+def set_tag_main(sess, tag_index, trigger_index):
+    """把标签的主触发指向某个触发（None = 没有主触发），并顺手对齐分类注册表。"""
+    _set_tag_main(sess, tag_index, trigger_index)
+    ensure_registry(sess)
+    verify_all(sess, '改标签主触发')
+    return trigger_index

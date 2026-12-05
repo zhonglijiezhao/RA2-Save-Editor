@@ -875,3 +875,137 @@ class _VarsDialog(tk.Toplevel):
             return
         self.changed = True
         self._reload()
+
+
+class TagsDialog(tk.Toplevel):
+    """标签列表：改名字 / 改 repeat（主触发暂只读，见下）。
+
+    ★为什么不给"改主触发"动的地方：`TagType.trigger` 是 `linked` 链的链头，
+      改它等于把链的方向/成员改了；而 `LiveTag.triggers` 放的是**活下标**、
+      链里放的是**定义下标**（这档实测就有 活0↔定义1 的错位），两套下标一一对上
+      还得处理"同一条触发不能挂两个标签"。盲改九成会触发引擎的
+      `outside its retained linked-type order` / `linked by multiple live Tags`。
+      等把"按链重建整张标签表"做出来之后再放开。
+    """
+
+    def __init__(self, master, sess, on_close=None):
+        tk.Toplevel.__init__(self, master)
+        self.sess = sess
+        self.on_close = on_close
+        self.changed = False
+        self.title('标签')
+        self.configure(bg='#ffffff')
+        self.transient(master)
+        self.minsize(680, 460)
+        self._build()
+        self._reload()
+
+    def _build(self):
+        wrap = tk.Frame(self, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True, padx=12, pady=(12, 6))
+        self.tree = ttk.Treeview(wrap, columns=('id', 'name', 'repeat', 'main', 'n'),
+                                 show='headings', height=12)
+        for c, t, w, a in (('id', '标签 ID', 120, 'w'), ('name', '名字', 220, 'w'),
+                           ('repeat', 'repeat', 70, 'e'), ('main', '主触发', 100, 'e'),
+                           ('n', '挂几个触发', 90, 'e')):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor=a, stretch=(c == 'name'))
+        self.tree.pack(fill='both', expand=True, side='left')
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.tree.bind('<<TreeviewSelect>>', self._pick)
+
+        bar = tk.Frame(self, bg='#ffffff')
+        bar.pack(fill='x', padx=12, pady=(0, 4))
+        tk.Label(bar, text='名字', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_name = tk.StringVar()
+        tk.Entry(bar, textvariable=self.var_name, width=26,
+                 font=(FONT_UI, 9)).pack(side='left', padx=(4, 4))
+        tk.Button(bar, text='改名', width=7, command=self._rename).pack(side='left')
+        tk.Label(bar, text='  repeat', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_rep = tk.StringVar()
+        tk.Entry(bar, textvariable=self.var_rep, width=6,
+                 font=('Consolas', 9)).pack(side='left', padx=(4, 4))
+        tk.Button(bar, text='应用', width=6, command=self._set_repeat).pack(side='left')
+
+        tk.Label(self, text='主触发只读：改它等于改 linked 链头，还会牵动其它标签的挂接，暂不开放',
+                 bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8),
+                 anchor='w').pack(fill='x', padx=12)
+
+        foot = tk.Frame(self, bg='#ffffff')
+        foot.pack(fill='x', padx=12, pady=(4, 10))
+        self.lbl = tk.Label(foot, text='', bg='#ffffff', fg='#6b7280',
+                            font=(FONT_UI, 9), anchor='w')
+        self.lbl.pack(side='left', fill='x', expand=True)
+        tk.Button(foot, text='关闭', width=8, command=self._close).pack(side='right')
+
+    def _reload(self):
+        # ★重填表会丢选中项 —— 记住它，重填后恢复（否则"改名之后接着改 repeat"会
+        #   报"先选一个标签"，因为 selection 被 delete 清掉了）
+        keep = self.tree.selection()
+        keep = keep[0] if keep else None
+        self.tree.delete(*self.tree.get_children())
+        rows = vera_trigger.tag_ids(self.sess)
+        live = vera_trigger.tag_live_triggers(self.sess)
+        for (idx, tid, name, rep, main), lv in zip(rows, live):
+            self.tree.insert('', 'end', iid=str(idx),
+                             values=(tid, name, rep,
+                                     '' if main is None else main,
+                                     len(lv[3]) if lv else 0))
+        if keep and self.tree.exists(keep):
+            self.tree.selection_set(keep)
+        self.lbl.config(text='共 %d 个标签' % len(rows))
+
+    def _pick(self, _ev=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        vals = self.tree.item(sel[0], 'values')
+        self.var_name.set(vals[1])
+        self.var_rep.set(str(vals[2]))
+
+    def _idx(self):
+        sel = self.tree.selection()
+        if not sel:
+            self.lbl.config(text='先选一个标签', fg='#b45309')
+            return None
+        return int(sel[0])
+
+    def _rename(self):
+        i = self._idx()
+        if i is None:
+            return
+        try:
+            vera_trigger.set_tag_name(self.sess, i, self.var_name.get().strip())
+        except Exception as e:                            # noqa: BLE001
+            self.lbl.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.changed = True
+        self._reload()
+        self.lbl.config(text='名字已改（还没写盘）', fg='#1d4ed8')
+
+    def _set_repeat(self):
+        i = self._idx()
+        if i is None:
+            return
+        try:
+            rep = int(self.var_rep.get().strip() or '0')
+        except ValueError:
+            self.lbl.config(text='repeat 要写整数', fg='#b45309')
+            return
+        try:
+            vera_trigger.set_tag_repeat(self.sess, i, rep)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.changed = True
+        self._reload()
+        self.lbl.config(text='repeat 已改（还没写盘）', fg='#1d4ed8')
+
+    def _close(self):
+        if self.on_close:
+            self.on_close(self.changed)
+        self.destroy()

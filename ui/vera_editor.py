@@ -277,6 +277,8 @@ class VeraSaveWindow(tk.Toplevel):
                   command=self._edit_trigger).pack(side='left', padx=6)
         tk.Button(bar, text='复刻选中', width=9,
                   command=self._clone_trigger).pack(side='left')
+        tk.Button(bar, text='标签…', width=8,
+                  command=self._open_tags).pack(side='left', padx=(6, 0))
         tk.Button(bar, text='新建标签…', width=10,
                   command=self._new_tag).pack(side='left', padx=(6, 0))
         tk.Button(bar, text='删除触发', width=9,
@@ -697,6 +699,27 @@ class VeraSaveWindow(tk.Toplevel):
         win = VeraTriggerWindow(self, self.sess, t['id'], on_close=done)
         try:
             win.geometry('+%d+%d' % (self.winfo_rootx() + 80, self.winfo_rooty() + 60))
+        except Exception:
+            pass
+
+    def _open_tags(self):
+        """标签列表：改名字 / repeat（主触发只读，原因见 TagsDialog 注释）。"""
+        if not self.sess:
+            return
+        try:
+            from ui.trigger_ve import TagsDialog
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='标签窗打不开：%s' % e, fg='#b91c1c')
+            return
+
+        def done(changed):
+            if changed:
+                self.dirty = True
+                self._refresh_all()
+                self.lbl_status.config(text='标签已改；还没写盘', fg='#1d4ed8')
+        win = TagsDialog(self, self.sess, on_close=done)
+        try:
+            win.geometry('+%d+%d' % (self.winfo_rootx() + 90, self.winfo_rooty() + 70))
         except Exception:
             pass
 

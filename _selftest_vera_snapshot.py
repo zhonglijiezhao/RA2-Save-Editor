@@ -1076,6 +1076,35 @@ def t_trigger_vars():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_tag_edit():
+    """标签改名 / 改 repeat（主触发不动，避免牵动 linked 链）。"""
+    import vera_edit
+    import vera_trigger as vt
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    rows = vt.tag_ids(sess)
+    if not rows:
+        raise SkipTest('没有标签')
+    idx, tid, name, rep, main = rows[0]
+    new_name = '测试标签名字'
+    vt.set_tag_name(sess, idx, new_name)
+    got = vt.tag_ids(sess)[0]
+    assert got[2] == new_name, got
+    assert got[4] == main, '改名字不该动主触发'
+    vt.set_tag_repeat(sess, idx, 7)
+    assert vt.tag_ids(sess)[0][3] == 7
+    vt.set_tag_repeat(sess, idx, rep)
+    vt.set_tag_name(sess, idx, name)
+    assert vt.tag_ids(sess)[0][2] == name and vt.tag_ids(sess)[0][3] == rep
+    assert not vt.validate(sess), vt.validate(sess)
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -1120,6 +1149,7 @@ def run():
         ('删除触发（可选）', t_trigger_delete),
         ('触发改名/所属方（可选）', t_trigger_rename),
         ('全局/局部变量（可选）', t_trigger_vars),
+        ('标签改名/repeat（可选）', t_tag_edit),
     ]
     for name, fn in tests:
         check(name, fn)
