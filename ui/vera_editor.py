@@ -277,9 +277,12 @@ class VeraSaveWindow(tk.Toplevel):
                   command=self._edit_trigger).pack(side='left', padx=6)
         tk.Button(bar, text='复刻选中', width=9,
                   command=self._clone_trigger).pack(side='left')
+        tk.Button(bar, text='新建标签…', width=10,
+                  command=self._new_tag).pack(side='left', padx=(6, 0))
         tk.Button(bar, text='删除触发', width=9,
                   command=self._delete_trigger).pack(side='left', padx=6)
-        tk.Label(bar, text='定义期 + 运行期两个启用位一起改；复刻=复制事件/动作并挂回原标签（默认禁用）',
+        tk.Label(bar, text='启用/禁用两个位一起改；复刻=连体复制并挂回原标签；'
+                           '新建标签=建标签+空触发',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left', padx=6)
 
     # ---------------- 解析（后台） ----------------
@@ -369,7 +372,7 @@ class VeraSaveWindow(tk.Toplevel):
                 t['id'], t['owner'] or '（地图）',
                 '启用' if t['enabled'] else '禁用', ev, ac, tm, t['completed']))
         self.lbl_trig.config(
-            text='共 %d 条触发定义（只读；事件/动作名按地编编号对应，'
+            text='共 %d 条触发定义（可编辑：选中后点「编辑选中…」/「新建标签…」；'
                  '计时 = 起始帧+时长）' % len(self.triggers))
 
     def _refresh_all(self):
@@ -637,6 +640,40 @@ class VeraSaveWindow(tk.Toplevel):
         self.lbl_status.config(text='已复刻 %s → %s（下标 %d，禁用）；还没写盘'
                                % (t['id'], nid, idx), fg='#1d4ed8')
 
+    def _new_tag(self):
+        """新建标签 + 一条空触发（之后在「编辑选中…」里给它加事件/动作）。"""
+        if not self.sess:
+            return
+        try:
+            from ui.trigger_ve import _NewTagDialog
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='对话框打不开：%s' % e, fg='#b91c1c')
+            return
+        dlg = _NewTagDialog(self, self.sess)
+        self.wait_window(dlg)
+        if not dlg.result:
+            return
+        self.lbl_status.config(text='正在写入（大档要十几秒）…', fg='#6b7280')
+        self.update_idletasks()
+        try:
+            r = vera_trigger.create_tag(self.sess, **dlg.result)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='建不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_all()
+        sub = next((t for t in self.triggers if t['id'] == r['trigger_id']), None)
+        if sub is not None:
+            try:
+                self.tree_trig.selection_set(str(sub['index']))
+                self.tree_trig.see(str(sub['index']))
+            except Exception:                             # noqa: BLE001
+                pass
+        self.lbl_status.config(
+            text='已新建标签 %s（触发 %s）：选中它点「编辑选中…」加事件；'
+                 '空触发不会被轮询，加了事件保存时会自动登记；还没写盘'
+                 % (r['tag_id'], r['trigger_id']), fg='#1d4ed8')
+
     def _edit_trigger(self):
         """打开触发器编辑窗（事件/动作的增删改）。"""
         if not self.sess:
@@ -756,6 +793,14 @@ class VeraSaveWindow(tk.Toplevel):
                 text='校验没通过（%d / %d 字节），未写盘' % (end, len(self.sess.buf)),
                 fg='#b91c1c')
             return
+        # ★注册表先对齐：改了事件/动作 ⇒ 标签的分类位会变 ⇒ logic/map/house 三张表
+        #   必须跟着重算，否则"加了流逝时间事件但标签不进 logic_tags" ⇒ 永不触发。
+        #   （引擎载入时 classified=true 就直接用表，不会自己重算。）
+        try:
+            fixed = vera_trigger.ensure_registry(self.sess)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='注册表同步失败，未写盘：%s' % e, fg='#b91c1c')
+            return
         # ★结构走查只能证明"字节自洽"，引擎还会校验触发器链/占用格 —— 一起跑
         try:
             bad = vera_check.check(self.sess)
@@ -774,7 +819,8 @@ class VeraSaveWindow(tk.Toplevel):
         self.dirty = False
         self.path = target
         self.title('VERA20K 存档 · %s' % os.path.basename(target))
-        self.lbl_status.config(text='已写入 %s（%d 字节走了校验）' % (target, end),
+        extra = ('；顺手修正了 ' + '，'.join(fixed)) if fixed else ''
+        self.lbl_status.config(text='已写入 %s（%d 字节走了校验）%s' % (target, end, extra),
                                fg='#047857')
 
     def _save(self):

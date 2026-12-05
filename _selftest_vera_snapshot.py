@@ -935,9 +935,12 @@ def t_clone_trigger():
                                 'trigger_types'])['count']
     n_live = sess.walker.locate(['sim', 'trigger_runtime', 'triggers'])['count']
     assert n_def == n_live == len(trs), (n_def, n_live, len(trs))
-    # 挂接：原标签现在挂着两条
-    tags = vt._tag_rows(sess)
-    hooked = [t for t in tags if idx in (vt._live_tag_triggers(sess, t[0]) or [])]
+    # 挂接：原标签现在挂着两条（★走 scan：注册表/挂接里放的是 **Live** 下标，
+    #   不是定义下标 —— 2026-12-05 定案，别再拿定义下标去比）
+    sc = vt.scan(sess)
+    def _types(lv):
+        return [sc['live_triggers'][x]['type_index'] for x in lv['triggers']]
+    hooked = [lv for lv in sc['tags'] if lv and idx in _types(lv)]
     assert hooked, '新触发没挂到任何标签'
     # ★★回归：光挂进标签列表还不够，必须接进 `linked` 链，否则引擎拒载
     #   （Tag 0 has a Trigger outside its retained linked-type order）
@@ -964,11 +967,17 @@ def t_trigger_edit_parts():
     t = vera_read.triggers(sess)[0]
     assert len(t['events']) == n_ev + 1 and t['events'][-1]['kind'] == 9
     assert t['events'][-1]['value'] == 123
-    vt.add_action(sess, t, 53, ['A'], 7)
+    # ★2026-12-05：add_action 现在会把参数补齐成**7 槽**（存档里 685/685 都是这个形状），
+    #   并把第 7 槽写成路径点字母 ⇒ 断言改成看槽位语义，不再逐字比 params。
+    vt.add_action(sess, t, 53, ['2', '01000004'], 7)
     t = vera_read.triggers(sess)[0]
     assert len(t['actions']) == n_ac + 1
-    assert t['actions'][-1]['kind'] == 53 and t['actions'][-1]['params'] == ['A']
-    assert t['actions'][-1]['waypoint'] == 7
+    _a = t['actions'][-1]
+    assert _a['kind'] == 53, _a
+    assert len(_a['params']) == 7, '参数没补齐成 7 槽：%r' % (_a['params'],)
+    assert _a['params'][0] == '2' and _a['params'][1] == '01000004', _a['params']
+    assert _a['params'][6] == 'H', '路径点字母没写（7 → H）：%r' % (_a['params'][6],)
+    assert _a['waypoint'] == 7, _a['waypoint']
     vt.remove_event(sess, t, n_ev)
     vt.remove_action(sess, t, n_ac)
     t = vera_read.triggers(sess)[0]

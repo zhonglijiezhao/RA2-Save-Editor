@@ -65,7 +65,9 @@ a = Analysis(
                    #   ModuleNotFoundError。
                    'vera_snapshot', 'vera_schema', 'vera_layout', 'vera_walk',
                    'vera_edit', 'vera_read', 'vera_trigger', 'vera_check',
-                   'vera_occupancy', 'ui.vera_editor', 'ui.trigger_ve',
+                   'vera_occupancy', 'vera_param', 'ui.vera_editor', 'ui.trigger_ve',
+                   # ★2026-12-05：vera_param（ptype 表/候选/路径点字母）在
+                   #   ui/trigger_ve 与 vera_trigger.add_action 里都是函数内 import。
                    'errormsg'],  # ★2026-11-06 坏档人话提示（ui/page_search 顶部 import；
                                  #   现在静态可被追到，列出防以后改成函数内 import 时被裁掉）
     hookspath=[],

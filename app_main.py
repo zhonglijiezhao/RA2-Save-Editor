@@ -46,6 +46,11 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
                                             # ★复刻触发器（事件/动作原样、默认禁用、挂原标签）
     RA2存档编辑器.exe --vera-trigger <存档> <输出> <触发ID> [--event N --ekind K --evalue V]
                                             [--action N --akind K --params a,b]   # ★改触发的事件/动作
+                                            #   保存前会按事件/动作重算标签的分类注册表
+    RA2存档编辑器.exe --vera-tag-list <存档>      # ★标签清单（存活数 / 触发 / 分类位）
+    RA2存档编辑器.exe --vera-tag-new <存档> <输出> [--id 标签ID] [--name 名字]
+                                            [--repeat N] [--trigger 新触发ID]
+                                            # ★新建标签 + 一条空触发（加事件后自动登记注册表）
     RA2存档编辑器.exe --vera-setstr <存档> <输出> <路径> <文本>   # ★改字符串（长度可变）
         # 例：--vera-setstr in.sav out.sav description "[盟軍 01 - 改过名]"
         # 变长编辑 = 重写自身长度 + 拼接字节；祖先 seq/map 计数不动，写完整份重走校验。
@@ -481,6 +486,7 @@ def vera_trigger_cmd(args):
     """
     import vera_edit
     import vera_read
+    import vera_trigger as vera_trigger_mod
     if len(args) < 3:
         _write_report('用法: --vera-trigger <存档> <输出> <触发ID> '
                       '[--event N --ekind K --evalue V] [--action N --akind K --params a,b]')
@@ -539,6 +545,9 @@ def vera_trigger_cmd(args):
         if len(lines) == 1:
             _write_report('× 没给要改什么（--event / --action）')
             return 2
+        fixed = vera_trigger_mod.ensure_registry(sess)
+        if fixed:
+            lines.append('  注册表重算  ' + '；'.join(fixed))
         end = vera_edit.verify(sess.schema, sess.buf)
         if end != len(sess.buf):
             _write_report('× 改完长度对不上（%d / %d），已放弃' % (end, len(sess.buf)))
@@ -741,6 +750,102 @@ def vera_delete_cmd(args):
     return 0
 
 
+def vera_tag_cmd(args):
+    """`--vera-tag-new` / `--vera-tag-list`：标签（Tag）的新建与清单。
+
+    用法：
+        --vera-tag-list <存档>
+        --vera-tag-new  <存档> <输出> [--id 标签ID] [--name 名字] [--repeat N]
+                                       [--trigger 新触发ID]
+
+    ★新建标签会**连一条空触发一起建**：标签的分类位（logic/map/house）是从触发链
+      算出来的，没有触发就永远进不了注册表、不会被轮询。空触发先建好，再往里加事件。
+    """
+    import vera_edit
+    import vera_param as vp
+    import vera_trigger as vt
+    list_only = '--vera-tag-list' in sys.argv
+    if list_only:
+        if not args:
+            _write_report('用法: --vera-tag-list <存档>')
+            return 2
+        try:
+            sess = vera_edit.load(args[0])
+        except Exception as e:                        # noqa: BLE001
+            _write_report('× %s' % e)
+            return 2
+        sc = vt.scan(sess)
+        fl = vt.tag_flags(sc)
+        rows = vt.tag_live_triggers(sess, sc)
+        lines = ['存档        %s' % os.path.basename(args[0]),
+                 '标签定义    %d 个 / 存活 %d 个' % (len(sc['tag_types']), len(sc['tags'])),
+                 '注册表      logic %d / map %d / house %d'
+                 % (len(sc['logic_tags']), len(sc['map_tags']),
+                    sum(len(v) for _h, v in sc['house_tags'])),
+                 '']
+        for idx, tid, name, trg in rows:
+            live = [lv['index'] for lv in sc['tags'] if lv and lv['type_index'] == idx]
+            flags = [fl[i] for i in live] or [0]
+            bits = []
+            if flags[0] & 4:
+                bits.append('map')
+            if flags[0] & 8:
+                bits.append('house')
+            if flags[0] & 16:
+                bits.append('logic')
+            lines.append('  %-10s %-28s 存活 %-4s 触发 %-12s 分类 0x%02X %s'
+                         % (tid, vp.readable(name)[:28], live or '-', trg or '-', flags[0],
+                            '、'.join(bits) or '（不进任何表）'))
+        _write_report('\n'.join(lines))
+        return 0
+
+    if len(args) < 2:
+        _write_report('用法: --vera-tag-new <存档> <输出> [--id 标签ID] '
+                      '[--name 名字] [--repeat N] [--trigger 新触发ID]')
+        return 2
+    src, out = args[0], args[1]
+    opt = {'id': None, 'name': '新标签', 'repeat': 0, 'trigger': None}
+    i = 2
+    while i < len(args) - 1:
+        k = args[i].lstrip('-')
+        if k in opt:
+            opt[k] = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    try:
+        sess = vera_edit.load(src)
+    except Exception as e:                            # noqa: BLE001
+        _write_report('× %s' % e)
+        return 2
+    try:
+        r = vt.create_tag(sess, tag_id=opt['id'], name=opt['name'],
+                          repeat=int(opt['repeat'] or 0), trigger_id=opt['trigger'])
+    except Exception as e:                            # noqa: BLE001
+        _write_report('× 建不了：%s' % e)
+        return 1
+    fixed = vt.ensure_registry(sess)
+    problems = vt.validate(sess)
+    try:
+        vera_edit.save_atomic(out, sess.buf,
+                              backup=(os.path.abspath(out) == os.path.abspath(src)))
+    except OSError as e:
+        _write_report('× 写盘失败：%s' % e)
+        return 1
+    lines = ['已写入      %s' % out,
+             '新标签      %s（名字 %s，重复 %s）'
+             % (r['tag_id'], opt['name'], opt['repeat']),
+             '新触发      %s（空：0 事件 / 0 动作）' % r['trigger_id'],
+             '下标        标签定义 %d / 标签实例 %d / 触发定义 %d / 触发实例 %d'
+             % (r['tag_index'], r['live_tag'], r['trigger_index'], r['live_trigger']),
+             '分类位      0x%02X（空触发 ⇒ 不进注册表，加事件后会自己进去）' % r['flags'],
+             '注册表      ' + ('；'.join(fixed) if fixed else '未改'),
+             '校验        ' + ('通过 ✅' if not problems
+                                else '%d 处问题：%s' % (len(problems), problems[0]))]
+    _write_report('\n'.join(lines))
+    return 0 if not problems else 1
+
+
 def vera_trigger_clone_cmd(args):
     """`--vera-trigger-clone <存档> <输出> <触发ID> [--id 新ID] [--tag N] [--enable]`
 
@@ -784,7 +889,8 @@ def vera_trigger_clone_cmd(args):
         _write_report('× 复刻不了：%s' % e)
         return 1
     trs = vera_read.triggers(sess)
-    tags = vt._tag_rows(sess)
+    fixed = vt.ensure_registry(sess)
+    tags = vt.tag_live_triggers(sess)
     try:
         vera_edit.save_atomic(out, sess.buf,
                               backup=(os.path.abspath(out) == os.path.abspath(src)))
@@ -797,9 +903,9 @@ def vera_trigger_clone_cmd(args):
                 len(trs[0]['events']), len(trs[0]['actions'])),
              '复刻        %s（下标 %d，%s）' % (nid, idx, '启用' if enable else '禁用'),
              '触发数      %d → %d' % (before, len(trs)),
-             '标签        ' + '、'.join('%s(%s) 挂 %s'
-                                       % (t[1], t[2], vt._live_tag_triggers(sess, t[0]))
-                                       for t in tags),
+             '标签        ' + ('、'.join('%s(%s) 挂 %s'
+                                        % (t[1], t[2], t[3]) for t in tags) or '（无）'),
+             '注册表      ' + ('；'.join(fixed) if fixed else '与分类一致，未改'),
              '校验        重走恰好到尾 ✅']
     _write_report('\n'.join(lines))
     return 0
@@ -3193,6 +3299,10 @@ def main():
     if '--vera-move' in sys.argv:
         i = sys.argv.index('--vera-move')
         return vera_move_cmd(sys.argv[i + 1:])
+    if '--vera-tag-new' in sys.argv or '--vera-tag-list' in sys.argv:
+        key = '--vera-tag-new' if '--vera-tag-new' in sys.argv else '--vera-tag-list'
+        i = sys.argv.index(key)
+        return vera_tag_cmd([a for a in sys.argv[i + 1:]])
     if '--vera-trigger-clone' in sys.argv:
         i = sys.argv.index('--vera-trigger-clone')
         return vera_trigger_clone_cmd(sys.argv[i + 1:])
