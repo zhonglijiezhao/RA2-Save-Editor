@@ -905,6 +905,43 @@ def t_delete_object():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_clone_trigger():
+    """复刻触发：五处账（定义/状态/顺序/挂接/主触发）+ 默认禁用 + 事件动作原样。"""
+    import vera_edit
+    import vera_read
+    import vera_trigger as vt
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    ids = vt.trigger_ids(sess)
+    if not ids:
+        raise SkipTest('这份档没有触发')
+    src_idx, src_id = ids[0]
+    src = vera_read.triggers(sess)[src_idx]
+    n_before = len(vera_read.triggers(sess))
+    idx, nid = vt.clone_trigger(sess, src_id)
+    trs = vera_read.triggers(sess)
+    assert len(trs) == n_before + 1, (n_before, len(trs))
+    new = trs[idx]
+    assert new['id'] == nid and new['enabled'] is False, new
+    assert len(new['events']) == len(src['events']), '事件没复制全'
+    assert len(new['actions']) == len(src['actions']), '动作没复制全'
+    # 状态表与定义表必须仍然按下标对齐
+    n_def = sess.walker.locate(['sim', 'trigger_runtime', 'definitions',
+                                'trigger_types'])['count']
+    n_live = sess.walker.locate(['sim', 'trigger_runtime', 'triggers'])['count']
+    assert n_def == n_live == len(trs), (n_def, n_live, len(trs))
+    # 挂接：原标签现在挂着两条
+    tags = vt._tag_rows(sess)
+    hooked = [t for t in tags if idx in (vt._live_tag_triggers(sess, t[0]) or [])]
+    assert hooked, '新触发没挂到任何标签'
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -937,6 +974,7 @@ def run():
         ('变长：seq 增删（可选）', t_splice_seq),
         ('批量改所属/血量（可选）', t_batch),
         ('触发事件/动作改造（可选）', t_edit_trigger_parts),
+        ('复刻触发（可选）', t_clone_trigger),
         ('占用格体检（可选）', t_occupancy_check),
         ('挪动载具（可选）', t_move_unit),
         ('克隆载具（可选）', t_clone_unit),

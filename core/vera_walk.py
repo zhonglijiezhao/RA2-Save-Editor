@@ -361,6 +361,9 @@ class Walker(object):
                 off += 1
                 if not tag:
                     raise Desync(off - 1, '%s 是 None' % '.'.join(map(str, seen)))
+                # ★这一步只是脱掉 Option：`want` 还没被消费，必须放回队头，
+                #   否则 `tags[0].triggers` 这种路径会停在 `opt<LiveTag>` 上（踩过）。
+                parts.insert(0, want)
                 t = t.a
                 continue
             if kind in ('tuple', 'fields'):

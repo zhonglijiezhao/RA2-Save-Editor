@@ -28,6 +28,7 @@ import vera_edit
 import vera_occupancy
 import vera_read
 import vera_snapshot
+import vera_trigger
 from tkinter import filedialog
 from tkinter import messagebox
 from tkinter import ttk
@@ -271,7 +272,9 @@ class VeraSaveWindow(tk.Toplevel):
                                       command=lambda: self._set_trig_enabled(False),
                                       state='disabled')
         self.btn_trig_off.pack(side='left', padx=6)
-        tk.Label(bar, text='定义期 + 运行期两个启用位一起改（引擎派发查运行期，重绑查定义期）',
+        tk.Button(bar, text='复刻选中', width=9,
+                  command=self._clone_trigger).pack(side='left', padx=6)
+        tk.Label(bar, text='定义期 + 运行期两个启用位一起改；复刻=复制事件/动作并挂回原标签（默认禁用）',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left', padx=6)
 
     # ---------------- 解析（后台） ----------------
@@ -609,6 +612,25 @@ class VeraSaveWindow(tk.Toplevel):
             ev, ac, tm, t['completed']))
         self.lbl_status.config(text='%s → %s；还没写盘' % (t['id'], '启用' if on else '禁用'),
                                fg='#1d4ed8')
+
+    def _clone_trigger(self):
+        """复刻选中触发：定义/状态/顺序/标签挂接 五处一起补，默认禁用。"""
+        if not self.sess:
+            return
+        sel = self.tree_trig.selection()
+        if not sel:
+            self.lbl_status.config(text='先在触发表里选一条', fg='#b45309')
+            return
+        t = self.triggers[int(sel[0])]
+        try:
+            idx, nid = vera_trigger.clone_trigger(self.sess, t['id'])
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='复刻不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_all()
+        self.lbl_status.config(text='已复刻 %s → %s（下标 %d，禁用）；还没写盘'
+                               % (t['id'], nid, idx), fg='#1d4ed8')
 
     # ---------------- 阵营改值 ----------------
     def _on_pick(self, _ev=None):

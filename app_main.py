@@ -42,6 +42,8 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
     RA2存档编辑器.exe --vera-move <存档> <输出> <实体ID> <rx> <ry>   # ★把 1×1 载具挪到空格
     RA2存档编辑器.exe --vera-clone <存档> <输出> <实体ID> <rx> <ry>  # ★复制对象到空格
     RA2存档编辑器.exe --vera-delete <存档> <输出> <实体ID>          # ★删除对象（拆干净引用）
+    RA2存档编辑器.exe --vera-trigger-clone <存档> <输出> <触发ID> [--id 新ID] [--tag N] [--enable]
+                                            # ★复刻触发器（事件/动作原样、默认禁用、挂原标签）
     RA2存档编辑器.exe --vera-trigger <存档> <输出> <触发ID> [--event N --ekind K --evalue V]
                                             [--action N --akind K --params a,b]   # ★改触发的事件/动作
     RA2存档编辑器.exe --vera-setstr <存档> <输出> <路径> <文本>   # ★改字符串（长度可变）
@@ -726,6 +728,70 @@ def vera_delete_cmd(args):
                   '校验        重走恰好到尾 ✅'
                   % (out, obj['id'], obj['type'], obj['rx'], obj['ry'],
                      len(objs), st['objects']))
+    return 0
+
+
+def vera_trigger_clone_cmd(args):
+    """`--vera-trigger-clone <存档> <输出> <触发ID> [--id 新ID] [--tag N] [--enable]`
+
+    复制一条触发（事件/动作原样、默认禁用）并挂到它原来的标签上。
+    五处账一起补：trigger_types / triggers / trigger_order / 标签挂接 / 标签主触发。
+    """
+    import vera_edit
+    import vera_read
+    import vera_trigger as vt
+    if len(args) < 3:
+        _write_report('用法: --vera-trigger-clone <存档> <输出> <触发ID> '
+                      '[--id 新ID] [--tag N] [--enable]')
+        return 2
+    src, out, tid = args[0], args[1], args[2]
+    new_id = None
+    tag = None
+    enable = False
+    i = 3
+    while i < len(args):
+        a = args[i]
+        if a == '--id' and i + 1 < len(args):
+            new_id = args[i + 1]
+            i += 2
+        elif a == '--tag' and i + 1 < len(args):
+            tag = int(args[i + 1])
+            i += 2
+        elif a == '--enable':
+            enable = True
+            i += 1
+        else:
+            i += 1
+    try:
+        sess = vera_edit.load(src)
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    before = len(vera_read.triggers(sess))
+    try:
+        idx, nid = vt.clone_trigger(sess, tid, new_id=new_id, tag_index=tag, enable=enable)
+    except Exception as e:
+        _write_report('× 复刻不了：%s' % e)
+        return 1
+    trs = vera_read.triggers(sess)
+    tags = vt._tag_rows(sess)
+    try:
+        vera_edit.save_atomic(out, sess.buf,
+                              backup=(os.path.abspath(out) == os.path.abspath(src)))
+    except OSError as e:
+        _write_report('× 写盘失败：%s' % e)
+        return 1
+    lines = ['已写入      %s' % out,
+             '模板        %s（下标 %d，事件 %d / 动作 %d）'
+             % (tid, next(t['index'] for t in trs if t['id'] == tid),
+                len(trs[0]['events']), len(trs[0]['actions'])),
+             '复刻        %s（下标 %d，%s）' % (nid, idx, '启用' if enable else '禁用'),
+             '触发数      %d → %d' % (before, len(trs)),
+             '标签        ' + '、'.join('%s(%s) 挂 %s'
+                                       % (t[1], t[2], vt._live_tag_triggers(sess, t[0]))
+                                       for t in tags),
+             '校验        重走恰好到尾 ✅']
+    _write_report('\n'.join(lines))
     return 0
 
 
@@ -3117,6 +3183,9 @@ def main():
     if '--vera-move' in sys.argv:
         i = sys.argv.index('--vera-move')
         return vera_move_cmd(sys.argv[i + 1:])
+    if '--vera-trigger-clone' in sys.argv:
+        i = sys.argv.index('--vera-trigger-clone')
+        return vera_trigger_clone_cmd(sys.argv[i + 1:])
     if '--vera-trigger' in sys.argv:
         i = sys.argv.index('--vera-trigger')
         return vera_trigger_cmd(sys.argv[i + 1:])
