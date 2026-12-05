@@ -64,7 +64,8 @@ a = Analysis(
                    #   静态分析追不到，不列就会被裁掉 —— 打出来的 exe 一开 VERA 档就
                    #   ModuleNotFoundError。
                    'vera_snapshot', 'vera_schema', 'vera_layout', 'vera_walk',
-                   'vera_edit', 'vera_read', 'ui.vera_editor',
+                   'vera_edit', 'vera_read', 'vera_trigger', 'vera_check',
+                   'vera_occupancy', 'ui.vera_editor', 'ui.trigger_ve',
                    'errormsg'],  # ★2026-11-06 坏档人话提示（ui/page_search 顶部 import；
                                  #   现在静态可被追到，列出防以后改成函数内 import 时被裁掉）
     hookspath=[],

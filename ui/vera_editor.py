@@ -273,8 +273,12 @@ class VeraSaveWindow(tk.Toplevel):
                                       command=lambda: self._set_trig_enabled(False),
                                       state='disabled')
         self.btn_trig_off.pack(side='left', padx=6)
+        tk.Button(bar, text='编辑选中…', width=10,
+                  command=self._edit_trigger).pack(side='left', padx=6)
         tk.Button(bar, text='复刻选中', width=9,
-                  command=self._clone_trigger).pack(side='left', padx=6)
+                  command=self._clone_trigger).pack(side='left')
+        tk.Button(bar, text='删除触发', width=9,
+                  command=self._delete_trigger).pack(side='left', padx=6)
         tk.Label(bar, text='定义期 + 运行期两个启用位一起改；复刻=复制事件/动作并挂回原标签（默认禁用）',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left', padx=6)
 
@@ -632,6 +636,55 @@ class VeraSaveWindow(tk.Toplevel):
         self._refresh_all()
         self.lbl_status.config(text='已复刻 %s → %s（下标 %d，禁用）；还没写盘'
                                % (t['id'], nid, idx), fg='#1d4ed8')
+
+    def _edit_trigger(self):
+        """打开触发器编辑窗（事件/动作的增删改）。"""
+        if not self.sess:
+            return
+        sel = self.tree_trig.selection()
+        if not sel:
+            self.lbl_status.config(text='先在触发表里选一条', fg='#b45309')
+            return
+        t = self.triggers[int(sel[0])]
+        try:
+            from ui.trigger_ve import VeraTriggerWindow
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='编辑器打不开：%s' % e, fg='#b91c1c')
+            return
+
+        def done(changed):
+            if changed:
+                self.dirty = True
+                self._refresh_all()
+                self.lbl_status.config(text='触发已改动；还没写盘', fg='#1d4ed8')
+        win = VeraTriggerWindow(self, self.sess, t['id'], on_close=done)
+        try:
+            win.geometry('+%d+%d' % (self.winfo_rootx() + 80, self.winfo_rooty() + 60))
+        except Exception:
+            pass
+
+    def _delete_trigger(self):
+        """删除选中触发（定义/状态/顺序/挂接/链指针全收拾）。"""
+        if not self.sess:
+            return
+        sel = self.tree_trig.selection()
+        if not sel:
+            self.lbl_status.config(text='先在触发表里选一条', fg='#b45309')
+            return
+        t = self.triggers[int(sel[0])]
+        if not messagebox.askyesno(
+                '删除触发',
+                '删掉触发 %s？\n\n会同时收拾：定义表、状态表、遍历顺序、标签挂接、linked 链。'
+                % t['id'], parent=self):
+            return
+        try:
+            vera_trigger.delete_trigger(self.sess, t['index'])
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='删不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_all()
+        self.lbl_status.config(text='已删除触发 %s；还没写盘' % t['id'], fg='#1d4ed8')
 
     # ---------------- 阵营改值 ----------------
     def _on_pick(self, _ev=None):

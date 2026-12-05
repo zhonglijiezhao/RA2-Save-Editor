@@ -946,6 +946,63 @@ def t_clone_trigger():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_trigger_edit_parts():
+    """事件的增删、动作的增删（都是变长拼接）。"""
+    import vera_edit
+    import vera_read
+    import vera_trigger as vt
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    t = vera_read.triggers(sess)[0]
+    n_ev, n_ac = len(t['events']), len(t['actions'])
+    vt.add_event(sess, t, 9, 123)
+    t = vera_read.triggers(sess)[0]
+    assert len(t['events']) == n_ev + 1 and t['events'][-1]['kind'] == 9
+    assert t['events'][-1]['value'] == 123
+    vt.add_action(sess, t, 53, ['A'], 7)
+    t = vera_read.triggers(sess)[0]
+    assert len(t['actions']) == n_ac + 1
+    assert t['actions'][-1]['kind'] == 53 and t['actions'][-1]['params'] == ['A']
+    assert t['actions'][-1]['waypoint'] == 7
+    vt.remove_event(sess, t, n_ev)
+    vt.remove_action(sess, t, n_ac)
+    t = vera_read.triggers(sess)[0]
+    assert len(t['events']) == n_ev and len(t['actions']) == n_ac
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
+def t_trigger_delete():
+    """删除触发：下标移位后 linked/标签/顺序 全部要对。"""
+    import vera_edit
+    import vera_read
+    import vera_trigger as vt
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    if not vt.trigger_ids(sess):
+        raise SkipTest('没有触发')
+    src = vt.trigger_ids(sess)[0][1]
+    vt.clone_trigger(sess, src)
+    assert len(vera_read.triggers(sess)) == 2
+    vt.delete_trigger(sess, 0)                 # 删链头（原触发）
+    trs = vera_read.triggers(sess)
+    assert len(trs) == 1 and trs[0]['id'] == src + '-2', [t['id'] for t in trs]
+    assert not vt.validate(sess), vt.validate(sess)
+    vt.delete_trigger(sess, 0)                 # 再删剩下的
+    assert len(vera_read.triggers(sess)) == 0
+    assert not vt.validate(sess), vt.validate(sess)
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -986,6 +1043,8 @@ def run():
         ('建筑挪位（可选）', t_move_building),
         ('克隆步兵（可选）', t_clone_infantry),
         ('删除对象（可选）', t_delete_object),
+        ('事件/动作增删（可选）', t_trigger_edit_parts),
+        ('删除触发（可选）', t_trigger_delete),
     ]
     for name, fn in tests:
         check(name, fn)

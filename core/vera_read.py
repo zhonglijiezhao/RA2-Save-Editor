@@ -148,10 +148,14 @@ def triggers(sess):
             for _j in range(p_cnt):
                 sv, po = w.read_at(Type('leaf', 'str'), po)
                 params.append(sv)
+            # ★以前这里把 Option 的**存在标记**当成路径点值返回了（永远显示 1），
+            #   真正的是紧跟其后的 u32。
+            w_off = em['waypoint_index'][0]
+            waypoint = (struct.unpack_from('<I', sess.buf, w_off + 1)[0]
+                        if sess.buf[w_off] else None)
             acs.append({'kind': kind, 'name': action_name(kind), 'params': params,
                         'kind_off': em['kind'][0], 'params_off': p_off,
-                        'waypoint_off': em['waypoint_index'][0],
-                        'waypoint': (sess.buf[em['waypoint_index'][0]] or None)})
+                        'waypoint_off': w_off, 'waypoint': waypoint})
         defs.append({'id': tid, 'owner': owner, 'enabled': enabled,
                      'events': evs, 'actions': acs,
                      'enabled_off': m['enabled'][0]})
