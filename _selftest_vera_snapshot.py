@@ -783,6 +783,10 @@ def t_clone_building():
     clone = next(o for o in got if o['id'] == new_id)
     assert clone['cat'] == 'Structure' and clone['type'] == b['type'], clone
     assert len(oc._cells_of(sess, new_id)) == len(cells), '地基格数对不上'
+    # ★克隆体不能继承模板的动画槽引用：引擎载入时"一个动画只能属于一座建筑"，
+    #   照抄引用会直接拒载（实测日志：animation 154 belongs to both ...）
+    refs = {k: v for k, v in oc.building_anim_refs(sess).items() if k[0] == new_id}
+    assert not refs, '克隆体还挂着动画：%r' % (refs,)
     prob, _st = oc.check(sess)
     assert not prob, prob[:3]
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)

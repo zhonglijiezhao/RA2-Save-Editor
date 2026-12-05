@@ -219,6 +219,26 @@ def check(sess, objects=None):
         if o['id'] not in refs:
             problems.append('对象 %d（%s）在占用格里没有登记' % (o['id'], o['type']))
 
+    # ⑤ 建筑动画槽：同一个动画不能挂两座建筑（引擎 DuplicateBuildingSlotAnim 直接拒载）
+    try:
+        anims_in_store = set()
+        aoff, _ae, at = sess.walker.resolve(['sim', 'substrate', 'anims'])
+        ao = aoff + 8
+        for _k in range(struct.unpack_from('<Q', sess.buf, aoff)[0]):
+            anims_in_store.add(struct.unpack_from('<Q', sess.buf, ao)[0])
+            ao = sess.walker._value(at.b, ao + 8, 1)
+        seen = {}
+        for (bid, slot), aid in building_anim_refs(sess).items():
+            if aid not in anims_in_store:
+                problems.append('建筑 %d 槽 %d 指向不存在的动画 %d（载入会被拒）'
+                                % (bid, slot, aid))
+            if aid in seen:
+                problems.append('动画 %d 同时属于 建筑%d槽%d 和 建筑%d槽%d（载入会被拒）'
+                                % (aid, seen[aid][0], seen[aid][1], bid, slot))
+            seen[aid] = (bid, slot)
+    except Exception as e:
+        problems.append('动画槽检查失败：%s' % e)
+
     stats = {'occupancy_cells': n_occ, 'raw_cells': n_raw, 'hidden_cells': n_hid,
              'air_cells': n_air, 'base_cells': n_base, 'objects': len(objects),
              'problems': len(problems)}
@@ -475,6 +495,9 @@ def clone_unit(sess, obj, rx, ry):
     new_id = max(max_id, cursor) + 1
 
     # 就地改副本：stable_id（第一个字段）+ 坐标。相对偏移现场算，不用缓存
+    # ★先把副本里的建筑动画槽清空，否则会和原建筑抢同一个动画 → 载入被拒
+    raw = bytearray(_strip_building_anims(sess, obj['id'], bytes(raw), e_start))
+
     fo = entity_field_offsets(sess, obj['id'])
     struct.pack_into('<Q', raw, 0, new_id)
     struct.pack_into('<H', raw, fo['rx'], rx)
@@ -598,6 +621,9 @@ def clone_building(sess, obj, rx, ry, copy_extras=True):
     cursor = int.from_bytes(sess.buf[cursor_off:cursor_off + 8], 'little')
     new_id = max(max(o2['id'] for o2 in _all_ids(sess)), cursor) + 1
 
+    # ★先把副本里的建筑动画槽清空，否则会和原建筑抢同一个动画 → 载入被拒
+    raw = bytearray(_strip_building_anims(sess, obj['id'], bytes(raw), e_start))
+
     fo = entity_field_offsets(sess, obj['id'])
     struct.pack_into('<Q', raw, 0, new_id)
     struct.pack_into('<H', raw, fo['rx'], rx)
@@ -642,3 +668,82 @@ def clone_object(sess, obj, rx, ry):
     if obj['cat'] == 'Structure':
         return clone_building(sess, obj, rx, ry)
     raise ValueError('%s 还不支持克隆（现在支持载具与建筑）' % obj['cat'])
+
+
+def _strip_building_anims(sess, eid, raw, e_start):
+    """把副本里的建筑动画槽**全部清空**（Some→None），返回新的实体字节。
+
+    ★为什么：`BuildingArt.anim_slots` 是 21 个 `opt<u64>`，指着 `AnimStore` 里的动画；
+      引擎载入时校验"一个动画只能属于一座建筑的某一个槽"（`DuplicateBuildingSlotAnim`），
+      照抄引用会让原建筑和克隆体抢同一个动画，直接拒载（实测日志：
+      `animation 154 belongs to both Building 153 slot 3 and Building 171 slot 3`）。
+      完整做法是连动画一起复制（改 stable_id / owner_entity / world_coord，
+      再加进 display[2]）；那需要把 AnimObject 的坐标与反向引用都搬对，
+      风险比"先没有动画"大得多，所以这一版先清空 —— 建筑本体、地基、发电都正常，
+      只是少了那些动态装饰动画。
+    """
+    w = sess.walker
+    fields, _e = w.struct_fields('GameEntity', e_start)
+    m = {n: (a, b, t) for n, a, b, t in fields}
+    art_off = m['building_art'][0]
+    art, _e2 = w.struct_fields('BuildingArt', art_off)
+    am = {n: (a, b, t) for n, a, b, t in art}
+    slots_a, _s1, slots_t = am['anim_slots']
+    replay_a, _s2, replay_t = am['anim_effect_replay']
+
+    drop = []          # [(相对起, 相对止)] 要整段删掉的
+    nulls = []         # [相对偏移] 只要把 tag 置 0 的
+    o = slots_a
+    for ft in slots_t.a:                     # 21 个 opt<u64>
+        if sess.buf[o]:
+            drop.append((o - e_start, o - e_start + 9))   # tag + u64 一起删
+            nulls.append((o - e_start,))
+        o = w._value(ft, o, 1)
+    o = replay_a
+    for _ in range(len(replay_t.a)):         # 21 个 bool
+        nulls.append((o - e_start,))
+        o = w._value(Type('leaf', 'bool'), o, 1)
+
+    out = bytearray()
+    i = 0
+    drops = dict(drop)
+    n = len(raw)
+    while i < n:
+        if i in drops:
+            out.append(0)                    # Some → None：留一个 tag=0
+            i = drops[i]
+            continue
+        out.append(raw[i])
+        i += 1
+    for (off,) in nulls:                     # bool 清 0
+        if off < len(out):
+            out[off] = 0
+    return bytes(out)
+
+
+def building_anim_refs(sess):
+    """→ {(建筑id, 槽号): 动画id}；用来查"一个动画被两座建筑抢"（引擎会拒载）。"""
+    w = sess.walker
+    info = w.locate(['sim', 'substrate', 'entities'])
+    ot = info['type']
+    o = info['start'] + 8
+    out = {}
+    for _ in range(info['count']):
+        bid = struct.unpack_from('<Q', sess.buf, o)[0]
+        start = o + 8
+        o = w._value(ot.b, start, 1)
+        fields, _e = w.struct_fields('GameEntity', start)
+        m = {n: (a, b, t) for n, a, b, t in fields}
+        cat_idx = struct.unpack_from('<I', sess.buf, m['category'][0])[0]
+        if cat_idx != 2:                      # 0 载具 / 1 步兵 / 2 建筑 / 3 飞机
+            continue
+        art, _e2 = w.struct_fields('BuildingArt', m['building_art'][0])
+        am = {n: (a, b, t) for n, a, b, t in art}
+        slots_a, _s1, slots_t = am['anim_slots']
+        p = slots_a
+        for slot, ft in enumerate(slots_t.a):
+            if sess.buf[p]:
+                aid = struct.unpack_from('<Q', sess.buf, p + 1)[0]
+                out[(bid, slot)] = aid
+            p = w._value(ft, p, 1)
+    return out
