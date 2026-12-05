@@ -201,6 +201,19 @@ def check(sess, objects=None):
                 problems.append('格子 %s %s 多了位 0x%02X（没有对应对象却置了位）'
                                 % (cell, plane, extra))
 
+    # ④ 坐标与占位格是否一致（1×1 才成立；建筑占多格，跳过）
+    where = {}
+    for cell, items in occ.items():
+        for eid, _l in items:
+            where.setdefault(eid, []).append(cell)
+    for o in objects:
+        if o['cat'] not in ('Unit', 'Infantry', 'Aircraft'):
+            continue
+        cells = where.get(o['id'], [])
+        if len(cells) == 1 and cells[0] != (o['rx'], o['ry']):
+            problems.append('对象 %d（%s）坐标 (%d,%d) 与占位格 %s 不一致'
+                            % (o['id'], o['type'], o['rx'], o['ry'], cells[0]))
+
     # 反向：有对象但在格网里没有登记
     for o in objects:
         if o['id'] not in refs:
@@ -361,10 +374,11 @@ def move_unit(sess, obj, rx, ry):
     _set_raw_bit(sess, (obj['rx'], obj['ry']), plane, BIT_VEHICLE, still)
     _set_raw_bit(sess, (rx, ry), plane, BIT_VEHICLE, True)
 
-    # 实体坐标（Position.rx / ry 都是 u16）
+    # 实体坐标（Position.rx / ry 都是 u16）—— ★偏移必须现场重算，拼接已经让旧偏移失效
+    fo = entity_field_offsets(sess, obj['id'])
     buf = bytearray(sess.buf)
-    buf[obj['rx_off']:obj['rx_off'] + 2] = struct.pack('<H', rx)
-    buf[obj['ry_off']:obj['ry_off'] + 2] = struct.pack('<H', ry)
+    buf[fo['start'] + fo['rx']:fo['start'] + fo['rx'] + 2] = struct.pack('<H', rx)
+    buf[fo['start'] + fo['ry']:fo['start'] + fo['ry'] + 2] = struct.pack('<H', ry)
     sess.buf = bytes(buf)
     sess.walker = vera_walk.Walker(sess.schema, sess.buf)
 
@@ -373,3 +387,136 @@ def move_unit(sess, obj, rx, ry):
         raise vera_walk.Desync(end, '挪位后长度对不上（%d / %d）' % (end, len(sess.buf)))
     obj['rx'], obj['ry'] = rx, ry
     return rx, ry
+
+
+def entity_field_offsets(sess, eid):
+    """按 id 现场走一遍，返回实体在**当前缓冲区**里的字段偏移（相对实体起点）。
+
+    ★为什么必须现场算：挪位/克隆会插入/删除字节，`vera_read.objects()` 里记下的绝对
+    偏移立刻过期。拿过期偏移去写，就是把数据写到别人身上（还不会被任何校验发现）。
+    """
+    info = sess.walker.locate(['sim', 'substrate', 'entities'])
+    ot = info['type']
+    o = info['start'] + 8
+    w = sess.walker
+    for _ in range(info['count']):
+        key = struct.unpack_from('<Q', sess.buf, o)[0]
+        start = o + 8
+        if key == eid:
+            fields, _e = w.struct_fields('GameEntity', start)
+            m = {n: (a, b, t) for n, a, b, t in fields}
+            pos, _pe = w.struct_fields('Position', m['position'][0])
+            pm = {n: (a, b, t) for n, a, b, t in pos}
+            hp, _he = w.struct_fields('Health', m['health'][0])
+            hm = {n: (a, b, t) for n, a, b, t in hp}
+            return {
+                'start': start,
+                'stable_id': 0,
+                'rx': pm['rx'][0] - start, 'ry': pm['ry'][0] - start,
+                'health': hm['current'][0] - start,
+                'owner': m['owner'][0] - start,
+            }
+        o = w._value(ot.a, o, 1)
+        o = w._value(ot.b, o, 1)
+    raise ValueError('在 entities 里找不到对象 %d' % eid)
+
+
+def _entity_index(sess, eid):
+    """在 `substrate.entities`（map<u64, GameEntity>）里找这个 id 是第几条。"""
+    info = sess.walker.locate(['sim', 'substrate', 'entities'])
+    ot = info['type']
+    o = info['start'] + 8
+    w = sess.walker
+    for i in range(info['count']):
+        key = struct.unpack_from('<Q', sess.buf, o)[0]
+        start = o + 8
+        if key == eid:
+            return i, start
+        o = w._value(ot.b, start, 1)
+    return None, None
+
+
+def clone_unit(sess, obj, rx, ry):
+    """把 1×1 载具复制一份到 (rx, ry)。返回新实体 id。
+
+    ★要同时补的四处账（少一处就"有对象但没登记"或"不显示"）：
+      1. `entities` map 追加一条（id 换新、坐标换新）；
+      2. `logic`（LogicClass 活动顺序，引擎的 AI 访问顺序）尾部追加；
+      3. `display` 第 2 层（GROUND，地面显示层）追加 —— 这一层**不会**从 logic 重建；
+      4. 占位列表 + 位掩码（跟挪位同一套）。
+    另外把 `next_stable_object_id` 抬到 新id+1，否则引擎之后自己发号会撞车。
+    """
+    import vera_edit
+    if obj['cat'] != 'Unit':
+        raise ValueError('现在只支持克隆载具（这个对象是 %s）' % obj['cat'])
+    occ, _n = occupancy(sess)
+    if occ.get((rx, ry)):
+        raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象' % (rx, ry, len(occ[(rx, ry)])))
+    idx, estart = _entity_index(sess, obj['id'])
+    if idx is None:
+        raise ValueError('在 entities 里找不到对象 %d' % obj['id'])
+    info = sess.walker.locate(['sim', 'substrate', 'entities'])
+    key_t, val_t = info['type'].a, info['type'].b
+    # 原实体的原始字节
+    o = info['start'] + 8
+    w = sess.walker
+    for _ in range(idx):
+        o = w._value(key_t, o, 1)
+        o = w._value(val_t, o, 1)
+    o = w._value(key_t, o, 1)                     # 跳过 key
+    e_start = o
+    e_end = w._value(val_t, o, 1)
+    raw = bytearray(sess.buf[e_start:e_end])
+
+    # 新 id = 当前最大 + 1（同时抬计数器）
+    cursor_off, _ce, _ct = sess.walker.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    cursor = int.from_bytes(sess.buf[cursor_off:cursor_off + 8], 'little')
+    max_id = max(o2['id'] for o2 in _all_ids(sess))
+    new_id = max(max_id, cursor) + 1
+
+    # 就地改副本：stable_id（第一个字段）+ 坐标。相对偏移现场算，不用缓存
+    fo = entity_field_offsets(sess, obj['id'])
+    struct.pack_into('<Q', raw, 0, new_id)
+    struct.pack_into('<H', raw, fo['rx'], rx)
+    struct.pack_into('<H', raw, fo['ry'], ry)
+
+    path_ent = ['sim', 'substrate', 'entities']
+    n_ent = sess.walker.locate(path_ent)['count']
+    vera_edit.insert_element(sess, path_ent, n_ent,
+                             struct.pack('<Q', new_id) + bytes(raw), check=False)
+
+    n_logic = sess.walker.locate(['sim', 'substrate', 'logic'])['count']
+    vera_edit.insert_element(sess, ['sim', 'substrate', 'logic'], n_logic,
+                             struct.pack('<Q', new_id), check=False)
+
+    n_disp = sess.walker.locate(['sim', 'substrate', 'display', 2])['count']
+    vera_edit.insert_element(sess, ['sim', 'substrate', 'display', 2], n_disp,
+                             struct.pack('<Q', new_id), check=False)
+
+    _add_membership(sess, (rx, ry), new_id, 0)
+    _set_raw_bit(sess, (rx, ry), 'Ground', BIT_VEHICLE, True)
+
+    # 计数器抬到 new_id + 1（写的是绝对偏移，但上面的插入都在它之前 —— 重新定位）
+    off2, _e2, _t2 = sess.walker.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    buf = bytearray(sess.buf)
+    buf[off2:off2 + 8] = struct.pack('<Q', new_id + 1)
+    sess.buf = bytes(buf)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+
+    end = vera_edit.verify(sess.schema, sess.buf)
+    if end != len(sess.buf):
+        raise vera_walk.Desync(end, '克隆后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    return new_id
+
+
+def _all_ids(sess):
+    info = sess.walker.locate(['sim', 'substrate', 'entities'])
+    o = info['start'] + 8
+    w = sess.walker
+    out = []
+    for _ in range(info['count']):
+        key = struct.unpack_from('<Q', sess.buf, o)[0]
+        out.append({'id': key})
+        o = w._value(info['type'].a, o, 1)
+        o = w._value(info['type'].b, o, 1)
+    return out

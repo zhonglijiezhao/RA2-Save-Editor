@@ -231,6 +231,8 @@ class VeraSaveWindow(tk.Toplevel):
                  font=('Consolas', 10)).pack(side='left')
         tk.Button(bar2, text='挪位', width=8,
                   command=self._move_obj).pack(side='left', padx=6)
+        tk.Button(bar2, text='克隆到这', width=9,
+                  command=self._clone_obj).pack(side='left')
         tk.Label(bar2, text='只支持 1×1 载具、目标是空格；占用格会同步改（建筑/步兵/飞机下一步）',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left')
 
@@ -360,6 +362,20 @@ class VeraSaveWindow(tk.Toplevel):
             text='共 %d 条触发定义（只读；事件/动作名按地编编号对应，'
                  '计时 = 起始帧+时长）' % len(self.triggers))
 
+    def _refresh_all(self):
+        """拼接类操作（挪位/克隆/改名）之后，**所有缓存的绝对偏移都失效** —— 整组重读。
+
+        都从当前 `sess.buf` 走，不碰磁盘：houses 0.3s / objects 0.2s / triggers 0.3s。
+        不做这一步，接着"改血量"就会按过期偏移写，把数据写到别人身上。
+        """
+        self.items = vera_edit.houses(self.sess)
+        self.objects, cats = vera_read.objects(self.sess)
+        self.triggers = vera_read.triggers(self.sess)
+        self._fill_tree()
+        self._fill_objects(cats)
+        self._fill_triggers()
+        self.cmb_owner['values'] = [it['name'] for it in self.items]
+
     # ---------------- 存档名 ----------------
     def _rename(self):
         if not self.sess:
@@ -376,6 +392,7 @@ class VeraSaveWindow(tk.Toplevel):
         self.env['description'] = text
         self.env['size'] = len(self.sess.buf)      # 元信息里的"大小"跟着当前字节数走
         self.dirty = True
+        self._refresh_all()                        # 改名是变长操作，偏移全变
         self.txt.config(state='normal')
         self.txt.delete('1.0', 'end')
         self.txt.insert('1.0', self._meta_text())
@@ -510,9 +527,32 @@ class VeraSaveWindow(tk.Toplevel):
             self.lbl_status.config(text='挪不了：%s' % e, fg='#b91c1c')
             return
         self.dirty = True
-        self._refresh_obj_row(self.objects.index(o))
+        self._refresh_all()
         self.lbl_status.config(text='%s (%d,%d) → (%d,%d)；占用格已同步，还没写盘'
                                % (o['type'], old[0], old[1], rx, ry), fg='#1d4ed8')
+
+    def _clone_obj(self):
+        """把选中的载具复制一份到 (X,Y)。entities/logic/display/占位 四处一起补。"""
+        if not self.sess:
+            return
+        o = self._obj_at()
+        if o is None:
+            return
+        try:
+            rx = int(self.var_rx.get().strip())
+            ry = int(self.var_ry.get().strip())
+        except ValueError:
+            self.lbl_status.config(text='X / Y 要写整数格子坐标', fg='#b45309')
+            return
+        try:
+            new_id = vera_occupancy.clone_unit(self.sess, o, rx, ry)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='克隆不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_all()
+        self.lbl_status.config(text='已克隆 %s → 新实体 %d @(%d,%d)；还没写盘'
+                               % (o['type'], new_id, rx, ry), fg='#1d4ed8')
 
     # ---------------- 触发改值 ----------------
     def _on_trig_pick(self, _ev=None):

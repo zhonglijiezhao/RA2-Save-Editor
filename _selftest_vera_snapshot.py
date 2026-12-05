@@ -707,6 +707,47 @@ def t_move_unit():
     assert any(eid == unit['id'] for eid, _l in occ2.get(free, [])), occ2.get(free)
 
 
+def t_clone_unit():
+    """克隆 1×1 载具：对象数 +1、新格登记、体检自洽、克隆出来还能再挪。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    unit = next((o for o in objs if o['cat'] == 'Unit'), None)
+    if unit is None:
+        raise SkipTest('没有载具')
+    occ, _n = oc.occupancy(sess)
+    free = next(((x, y) for x, y in ((106, 115), (10, 10), (200, 200), (120, 120))
+                 if (x, y) not in occ), None)
+    if free is None:
+        raise SkipTest('找不到空格')
+    new_id = oc.clone_unit(sess, unit, free[0], free[1])
+    objs2, _c2 = vera_read.objects(sess)
+    assert len(objs2) == len(objs) + 1, (len(objs), len(objs2))
+    clone = next((o for o in objs2 if o['id'] == new_id), None)
+    assert clone is not None, '没找到克隆出来的实体'
+    assert (clone['rx'], clone['ry']) == free, clone
+    assert clone['type'] == unit['type'] and clone['owner'] == unit['owner']
+    prob, _st = oc.check(sess)
+    assert not prob, prob[:3]
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+    # 克隆出来的应当和普通对象一样能挪
+    occ2, _n2 = oc.occupancy(sess)
+    near = next(((x, y) for x, y in ((free[0] + 2, free[1] + 1), (free[0] + 1, free[1]))
+                 if (x, y) not in occ2), None)
+    if near:
+        oc.move_unit(sess, clone, near[0], near[1])
+        prob2, _s2 = oc.check(sess)
+        assert not prob2, prob2[:3]
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -741,6 +782,7 @@ def run():
         ('触发事件/动作改造（可选）', t_edit_trigger_parts),
         ('占用格体检（可选）', t_occupancy_check),
         ('挪动载具（可选）', t_move_unit),
+        ('克隆载具（可选）', t_clone_unit),
     ]
     for name, fn in tests:
         check(name, fn)
