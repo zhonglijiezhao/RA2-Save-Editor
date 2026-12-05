@@ -233,6 +233,8 @@ class VeraSaveWindow(tk.Toplevel):
                   command=self._move_obj).pack(side='left', padx=6)
         tk.Button(bar2, text='克隆到这', width=9,
                   command=self._clone_obj).pack(side='left')
+        tk.Button(bar2, text='删除选中', width=9,
+                  command=self._delete_obj).pack(side='left', padx=6)
         tk.Label(bar2, text='载具 1×1、建筑按地基多格；目标是空格。步兵/飞机与删除下一步',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left')
 
@@ -553,6 +555,33 @@ class VeraSaveWindow(tk.Toplevel):
         self._refresh_all()
         self.lbl_status.config(text='已克隆 %s → 新实体 %d @(%d,%d)；还没写盘'
                                % (o['type'], new_id, rx, ry), fg='#1d4ed8')
+
+    def _delete_obj(self):
+        """删除选中的对象：占位/位掩码/业主槽/logic/display/本体 全拆。
+
+        ⚠ 如果它还挂在作战小队、进驻、武器目标里，本工具查不到 —— 载入时引擎可能报
+        "引用缺失"。所以默认要确认，并且**先另存为**再进游戏试。
+        """
+        if not self.sess:
+            return
+        o = self._obj_at()
+        if o is None:
+            return
+        if not messagebox.askyesno(
+                '删除对象',
+                '删掉 %s（实体 %d）@(%d,%d)？\n\n会拆掉占位登记、位掩码、logic、display 与本体。\n'
+                '如果它属于某个作战小队/正在进驻，引擎载入可能报"引用缺失"。'
+                % (o['type'], o['id'], o['rx'], o['ry']), parent=self):
+            return
+        try:
+            vera_occupancy.delete_object(self.sess, o)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='删不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_all()
+        self.lbl_status.config(text='已删除 %s（实体 %d）；还没写盘'
+                               % (o['type'], o['id']), fg='#1d4ed8')
 
     # ---------------- 触发改值 ----------------
     def _on_trig_pick(self, _ev=None):

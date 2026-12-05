@@ -667,7 +667,9 @@ def clone_object(sess, obj, rx, ry):
         return clone_unit(sess, obj, rx, ry)
     if obj['cat'] == 'Structure':
         return clone_building(sess, obj, rx, ry)
-    raise ValueError('%s 还不支持克隆（现在支持载具与建筑）' % obj['cat'])
+    if obj['cat'] == 'Infantry':
+        return clone_infantry(sess, obj, rx, ry)
+    raise ValueError('%s 还不支持克隆（现在支持载具/建筑/步兵）' % obj['cat'])
 
 
 def _strip_building_anims(sess, eid, raw, e_start):
@@ -747,3 +749,191 @@ def building_anim_refs(sess):
                 out[(bid, slot)] = aid
             p = w._value(ft, p, 1)
     return out
+
+
+def clone_infantry(sess, obj, rx, ry):
+    """克隆一名步兵到 (rx, ry)。返回新实体 id。
+
+    步兵和载具的区别（`sim/movement/walk_head.rs::raw_at`）：
+      · **不置 0x20/0x40/0x80**，而是在位面字节里写"子格掩码" `1 << 子格`（bit0..3 =
+        一个格子的四个象限，`infantry_raw_occupation_mask`），外加该位面的 `*_infantry_owner`；
+      · 占位列表同样要登记 (id, layer)；
+      · 子格位置来自 `Position.sub_x/sub_y`（格内坐标），克隆时原样保留即可。
+    这里要求目标格**完全干净**（既没占位登记、也没原始位记录），省掉"往别人的字节里
+    OR 进去还得给业主槽扩容"的复杂度。
+    """
+    import vera_edit
+    if obj['cat'] != 'Infantry':
+        raise ValueError('这不是步兵（%s）' % obj['cat'])
+    occ, _n = occupancy(sess)
+    if occ.get((rx, ry)):
+        raise ValueError('目标格 (%d,%d) 已经有对象' % (rx, ry))
+    rawg, _rn = raw(sess)
+    if (rx, ry) in rawg:
+        raise ValueError('目标格 (%d,%d) 已有原始位记录（挑个干净的格子）' % (rx, ry))
+
+    cells = _cells_of(sess, obj['id'])
+    if not cells:
+        raise ValueError('步兵 %d 在占位格里没有登记' % obj['id'])
+    src_cell, layer = cells[0]
+    plane = 'Ground' if layer == 0 else 'Bridge'
+    template = rawg.get(src_cell, {})
+    bits = (template.get('ground' if layer == 0 else 'deck', 0) & 0x0F) or 0x01
+    owner = template.get('ground_owner' if layer == 0 else 'deck_owner')
+    if owner is None:
+        owner = obj['owner_id']
+
+    idx, _es = _entity_index(sess, obj['id'])
+    info = sess.walker.locate(['sim', 'substrate', 'entities'])
+    ot = info['type']
+    w = sess.walker
+    o = info['start'] + 8
+    for _ in range(idx):
+        o = w._value(ot.a, o, 1)
+        o = w._value(ot.b, o, 1)
+    e_start = w._value(ot.a, o, 1)
+    e_end = w._value(ot.b, e_start, 1)
+    raw_bytes = bytearray(sess.buf[e_start:e_end])
+
+    cursor_off, _c1, _c2 = w.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    cursor = int.from_bytes(sess.buf[cursor_off:cursor_off + 8], 'little')
+    new_id = max(max(o2['id'] for o2 in _all_ids(sess)), cursor) + 1
+    fo = entity_field_offsets(sess, obj['id'])
+    struct.pack_into('<Q', raw_bytes, 0, new_id)
+    struct.pack_into('<H', raw_bytes, fo['rx'], rx)
+    struct.pack_into('<H', raw_bytes, fo['ry'], ry)
+
+    path_ent = ['sim', 'substrate', 'entities']
+    n_ent = sess.walker.locate(path_ent)['count']
+    vera_edit.insert_element(sess, path_ent, n_ent,
+                             struct.pack('<Q', new_id) + bytes(raw_bytes), check=False)
+    n_logic = sess.walker.locate(['sim', 'substrate', 'logic'])['count']
+    vera_edit.insert_element(sess, ['sim', 'substrate', 'logic'], n_logic,
+                             struct.pack('<Q', new_id), check=False)
+    n_disp = sess.walker.locate(['sim', 'substrate', 'display', 2])['count']
+    vera_edit.insert_element(sess, ['sim', 'substrate', 'display', 2], n_disp,
+                             struct.pack('<Q', new_id), check=False)
+    _add_membership(sess, (rx, ry), new_id, layer)
+
+    # 原始位记录：地面/桥面各 1 字节 + 两位面业主（Option<InternedId>）
+    g = bits if layer == 0 else 0
+    d = bits if layer == 1 else 0
+    go = struct.pack('<BI', 1, owner) if layer == 0 else b'\x00'
+    do = struct.pack('<BI', 1, owner) if layer == 1 else b'\x00'
+    val = bytes([g, d]) + go + do
+    key_b = struct.pack('<HH', rx, ry)
+    info2 = sess.walker.locate(['sim', 'substrate', 'raw_cell_occupation', 'cells'])
+    vera_edit.insert_element(sess, ['sim', 'substrate', 'raw_cell_occupation', 'cells'],
+                             info2['count'], key_b + val, check=False)
+
+    off2, _e2, _t2 = sess.walker.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    buf = bytearray(sess.buf)
+    buf[off2:off2 + 8] = struct.pack('<Q', new_id + 1)
+    sess.buf = bytes(buf)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+
+    end = vera_edit.verify(sess.schema, sess.buf)
+    if end != len(sess.buf):
+        raise vera_walk.Desync(end, '克隆步兵后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    return new_id
+
+
+def _seq_values(sess, path):
+    info = sess.walker.locate(path)
+    if info['type'].kind != 'seq':
+        raise ValueError('%r 不是 seq' % (path,))
+    o = info['start'] + 8
+    out = []
+    for _ in range(info['count']):
+        v, o = sess.walker.read_at(info['type'].a, o)
+        out.append(v)
+    return out
+
+
+def _remove_value(sess, path, value, check=False):
+    """从 seq<u64> 里删掉第一个等于 value 的元素；返回是否删到。"""
+    import vera_edit
+    vals = _seq_values(sess, path)
+    for i, v in enumerate(vals):
+        if v == value:
+            vera_edit.remove_element(sess, path, i, check=check)
+            return True
+    return False
+
+
+def delete_object(sess, obj):
+    """删掉一个对象（载具/步兵；建筑多格也能删，但先只让载具与步兵走这条路）。
+
+    ★删除是"拆引用"，比克隆危险得多。载入时 `OccupancyGrid::validate_memberships()`
+      会抓"格子引用了不存在的对象"，所以必须清：
+        ① 每个格子的占位登记（空了连格子删）；
+        ② 该格位掩码里这个类别位（只有这一格**没有同类对象**了才清）；
+        ③ 步兵还要清位面业主槽（没有步兵了才清）；
+        ④ `logic`（活动顺序）与 `display[2]`（显示层）里的 id；
+        ⑤ 最后才从 `entities` map 里删本体。
+    其它子系统（作战小队、进驻、武器目标）里如果还留着这个 id，本工具没法全查，
+    所以删完再做一次 `check()`，并且**只删没有任何依附关系的对象**（调用方负责挑）。
+    """
+    import vera_edit
+    eid = obj['id']
+    cat = obj['cat']
+    bit = {'Unit': BIT_VEHICLE, 'Structure': BIT_BUILDING,
+           'Aircraft': BIT_OBJECT}.get(cat)
+    cells = _cells_of(sess, eid)
+    if not cells:
+        raise ValueError('对象 %d 在占位格里没有登记' % eid)
+
+    # ① 占位登记
+    for cell, layer in cells:
+        _drop_membership(sess, cell, eid, layer)
+
+    # ②③ 位掩码与步兵业主
+    occ2, _n = occupancy(sess)
+    for cell, layer in cells:
+        plane = 'Ground' if layer == 0 else 'Bridge'
+        remain = [i2 for i2, l2 in occ2.get(cell, []) if l2 == layer]
+        if bit is not None:
+            still = False
+            for i2 in remain:
+                o2 = next((x for x in _objects_cache(sess) if x['id'] == i2), None)
+                if o2 is not None and o2['cat'] == cat:
+                    still = True
+                    break
+            _set_raw_bit(sess, cell, plane, bit, still)
+        else:                                   # 步兵：没有同类了就清子格位与业主
+            others = [i2 for i2 in remain]
+            if not others:
+                _clear_infantry_marks(sess, cell, plane)
+
+    # ④ logic / display
+    _remove_value(sess, ['sim', 'substrate', 'logic'], eid)
+    _remove_value(sess, ['sim', 'substrate', 'display', 2], eid)
+
+    # ⑤ 本体
+    idx, _st = _entity_index(sess, eid)
+    if idx is None:
+        raise ValueError('entities 里找不到 %d' % eid)
+    vera_edit.remove_element(sess, ['sim', 'substrate', 'entities'], idx)
+
+    end = vera_edit.verify(sess.schema, sess.buf)
+    if end != len(sess.buf):
+        raise vera_walk.Desync(end, '删除后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    return eid
+
+
+def _objects_cache(sess):
+    import vera_read
+    return vera_read.objects(sess)[0]
+
+
+def _clear_infantry_marks(sess, cell, plane):
+    """把某格某位面的步兵子格位与业主槽清掉（该格已经没有步兵了）。"""
+    grid, _n = raw(sess)
+    item = grid.get(cell)
+    if item is None:
+        return
+    buf = bytearray(sess.buf)
+    off = item['ground_off'] if plane == 'Ground' else item['deck_off']
+    buf[off] = buf[off] & 0xF0
+    sess.buf = bytes(buf)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)

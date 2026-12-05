@@ -40,7 +40,8 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
     RA2存档编辑器.exe --vera-set <存档> <输出> <路径> <值>  # 改定长整数（原地长度不变，写完重走校验）
     RA2存档编辑器.exe --vera-occupancy <存档>          # ★占用格体检（对象 ↔ 五个格网对账）
     RA2存档编辑器.exe --vera-move <存档> <输出> <实体ID> <rx> <ry>   # ★把 1×1 载具挪到空格
-    RA2存档编辑器.exe --vera-clone <存档> <输出> <实体ID> <rx> <ry>  # ★复制一份 1×1 载具到空格
+    RA2存档编辑器.exe --vera-clone <存档> <输出> <实体ID> <rx> <ry>  # ★复制对象到空格
+    RA2存档编辑器.exe --vera-delete <存档> <输出> <实体ID>          # ★删除对象（拆干净引用）
     RA2存档编辑器.exe --vera-trigger <存档> <输出> <触发ID> [--event N --ekind K --evalue V]
                                             [--action N --akind K --params a,b]   # ★改触发的事件/动作
     RA2存档编辑器.exe --vera-setstr <存档> <输出> <路径> <文本>   # ★改字符串（长度可变）
@@ -682,6 +683,49 @@ def vera_clone_cmd(args):
                   '对象数      %d → %d\n体检        账目自洽 ✅\n校验        重走恰好到尾 ✅'
                   % (out, obj['id'], obj['type'], obj['rx'], obj['ry'],
                      new_id, rx, ry, len(objs), st['objects']))
+    return 0
+
+
+def vera_delete_cmd(args):
+    """`--vera-delete <存档> <输出> <实体ID>`：删掉一个对象（拆干净所有引用）。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    if len(args) < 3:
+        _write_report('用法: --vera-delete <存档> <输出> <实体ID>')
+        return 2
+    src, out, eid_s = args[0], args[1], args[2]
+    try:
+        sess = vera_edit.load(src)
+    except Exception as e:
+        _write_report('× %s' % e)
+        return 2
+    objs, _c = vera_read.objects(sess)
+    obj = next((o for o in objs if str(o['id']) == str(eid_s)), None)
+    if obj is None:
+        _write_report('× 没有实体 %r' % eid_s)
+        return 2
+    try:
+        oc.delete_object(sess, obj)
+    except Exception as e:
+        _write_report('× 删不了：%s' % e)
+        return 1
+    prob, st = oc.check(sess)
+    if prob:
+        _write_report('× 删完体检有 %d 处不一致，已放弃：\n  %s'
+                      % (len(prob), '\n  '.join(prob[:5])))
+        return 1
+    try:
+        vera_edit.save_atomic(out, sess.buf,
+                              backup=(os.path.abspath(out) == os.path.abspath(src)))
+    except OSError as e:
+        _write_report('× 写盘失败：%s' % e)
+        return 1
+    _write_report('已写入      %s\n删除        %d（%s）@(%d,%d)\n对象数      %d → %d\n'
+                  '体检        账目自洽 ✅（格网/logic/display 都不再引用它）\n'
+                  '校验        重走恰好到尾 ✅'
+                  % (out, obj['id'], obj['type'], obj['rx'], obj['ry'],
+                     len(objs), st['objects']))
     return 0
 
 
@@ -3064,6 +3108,9 @@ def main():
     if '--vera-occupancy' in sys.argv:
         i = sys.argv.index('--vera-occupancy')
         return vera_occupancy_cmd([a for a in sys.argv[i + 1:] if not a.startswith('-')])
+    if '--vera-delete' in sys.argv:
+        i = sys.argv.index('--vera-delete')
+        return vera_delete_cmd(sys.argv[i + 1:])
     if '--vera-clone' in sys.argv:
         i = sys.argv.index('--vera-clone')
         return vera_clone_cmd(sys.argv[i + 1:])

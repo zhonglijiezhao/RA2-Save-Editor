@@ -792,6 +792,73 @@ def t_clone_building():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_clone_infantry():
+    """克隆步兵：位面里写子格掩码 + 业主，不占 0x20。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    inf = next((o for o in objs if o['cat'] == 'Infantry'), None)
+    if inf is None:
+        raise SkipTest('这份档没有步兵')
+    occ, _n = oc.occupancy(sess)
+    rawg, _r = oc.raw(sess)
+    spot = next(((x, y) for y in range(90, 121) for x in range(100, 131)
+                 if (x, y) not in occ and (x, y) not in rawg), None)
+    if spot is None:
+        raise SkipTest('找不到干净格子')
+    new_id = oc.clone_object(sess, inf, spot[0], spot[1])
+    got, _c2 = vera_read.objects(sess)
+    clone = next(o for o in got if o['id'] == new_id)
+    assert clone['cat'] == 'Infantry' and (clone['rx'], clone['ry']) == spot, clone
+    raw2, _r2 = oc.raw(sess)
+    cell = raw2.get(spot)
+    assert cell is not None, '没写原始位记录'
+    plane = cell['ground'] if cell['ground'] else cell['deck']
+    assert plane & 0x0F, '没写步兵子格掩码'
+    assert not (plane & 0xE0), '步兵不该占类别位'
+    assert (cell['ground_owner'] if cell['ground'] else cell['deck_owner']) is not None, '没写业主'
+    prob, _st = oc.check(sess)
+    assert not prob, prob[:3]
+
+
+def t_delete_object():
+    """删对象：实体/占位/logic/display 都不再引用它，体检仍自洽。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    victim = next((o for o in objs if o['cat'] == 'Unit'), None)
+    if victim is None:
+        raise SkipTest('没有可删的载具')
+    eid = victim['id']
+    oc.delete_object(sess, victim)
+    after, _c2 = vera_read.objects(sess)
+    assert len(after) == len(objs) - 1, (len(objs), len(after))
+    assert all(o['id'] != eid for o in after)
+    assert eid not in oc._seq_values(sess, ['sim', 'substrate', 'logic']), 'logic 还留着它'
+    assert eid not in oc._seq_values(sess, ['sim', 'substrate', 'display', 2]), 'display 还留着它'
+    occ, _n = oc.occupancy(sess)
+    assert not any(eid == i for items in occ.values() for i, _l in items), '占位格还留着它'
+    prob, _st = oc.check(sess)
+    assert not prob, prob[:3]
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -828,6 +895,8 @@ def run():
         ('挪动载具（可选）', t_move_unit),
         ('克隆载具（可选）', t_clone_unit),
         ('克隆建筑（可选）', t_clone_building),
+        ('克隆步兵（可选）', t_clone_infantry),
+        ('删除对象（可选）', t_delete_object),
     ]
     for name, fn in tests:
         check(name, fn)
