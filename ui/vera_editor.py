@@ -233,7 +233,7 @@ class VeraSaveWindow(tk.Toplevel):
                   command=self._move_obj).pack(side='left', padx=6)
         tk.Button(bar2, text='克隆到这', width=9,
                   command=self._clone_obj).pack(side='left')
-        tk.Label(bar2, text='只支持 1×1 载具、目标是空格；占用格会同步改（建筑/步兵/飞机下一步）',
+        tk.Label(bar2, text='载具 1×1、建筑按地基多格；目标是空格。步兵/飞机与删除下一步',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left')
 
     # ---- 页签 3：触发 ----
@@ -545,7 +545,7 @@ class VeraSaveWindow(tk.Toplevel):
             self.lbl_status.config(text='X / Y 要写整数格子坐标', fg='#b45309')
             return
         try:
-            new_id = vera_occupancy.clone_unit(self.sess, o, rx, ry)
+            new_id = vera_occupancy.clone_object(self.sess, o, rx, ry)
         except Exception as e:                            # noqa: BLE001
             self.lbl_status.config(text='克隆不了：%s' % e, fg='#b91c1c')
             return

@@ -748,6 +748,46 @@ def t_clone_unit():
         assert not prob2, prob2[:3]
 
 
+def t_clone_building():
+    """克隆建筑：按模板地基占多格、每格置 0x80、体检自洽。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    b = next((o for o in objs if o['cat'] == 'Structure'), None)
+    if b is None:
+        raise SkipTest('没有建筑')
+    cells = oc._cells_of(sess, b['id'])
+    rel = [(c[0] - b['rx'], c[1] - b['ry']) for c, _l in cells]
+    occ, _n = oc.occupancy(sess)
+    spot = None
+    for y in range(70, 140):
+        for x in range(70, 140):
+            if all((x + dx, y + dy) not in occ for dx, dy in rel):
+                spot = (x, y)
+                break
+        if spot:
+            break
+    if spot is None:
+        raise SkipTest('找不到能放整块地基的空地')
+    new_id = oc.clone_object(sess, b, spot[0], spot[1])
+    got, _c2 = vera_read.objects(sess)
+    assert len(got) == len(objs) + 1, (len(objs), len(got))
+    clone = next(o for o in got if o['id'] == new_id)
+    assert clone['cat'] == 'Structure' and clone['type'] == b['type'], clone
+    assert len(oc._cells_of(sess, new_id)) == len(cells), '地基格数对不上'
+    prob, _st = oc.check(sess)
+    assert not prob, prob[:3]
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -783,6 +823,7 @@ def run():
         ('占用格体检（可选）', t_occupancy_check),
         ('挪动载具（可选）', t_move_unit),
         ('克隆载具（可选）', t_clone_unit),
+        ('克隆建筑（可选）', t_clone_building),
     ]
     for name, fn in tests:
         check(name, fn)

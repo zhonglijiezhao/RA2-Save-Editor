@@ -520,3 +520,125 @@ def _all_ids(sess):
         o = w._value(info['type'].a, o, 1)
         o = w._value(info['type'].b, o, 1)
     return out
+
+
+def _cells_of(sess, eid):
+    """这个对象在占位格里登记的所有 (格子, 层)。"""
+    occ, _n = occupancy(sess)
+    return [(cell, lay) for cell, items in occ.items() for (i, lay) in items if i == eid]
+
+
+def _copy_grid_entry(sess, grid, field, src_cell, dst_cell, size):
+    """把 src 格在某个格网里的值**原样抄**到 dst 格（不存在就新建）。
+
+    建筑那几本账（hidden / base_reservations）的语义是"进入即累计、退出只抵消一次"，
+    从位置和类型重构不出来；克隆同类型、同业主的建筑时，把模板格的掩码抄过去
+    是最省事也最一致的做法。
+    """
+    import vera_edit
+    src_val = None
+    for key, start, _end, _i in _ordered_cells(sess, grid, field):
+        if key == src_cell:
+            src_val = sess.buf[start:start + size]
+            break
+    if src_val is None:
+        return False
+    for key, start, _end, _i in _ordered_cells(sess, grid, field):
+        if key == dst_cell:
+            buf = bytearray(sess.buf)
+            buf[start:start + size] = src_val
+            sess.buf = bytes(buf)
+            sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+            return True
+    info = sess.walker.locate(['sim', 'substrate', grid, field])
+    key_b = struct.pack('<HH', dst_cell[0], dst_cell[1])
+    vera_edit.insert_element(sess, ['sim', 'substrate', grid, field],
+                             info['count'], key_b + src_val, check=False)
+    return True
+
+
+def clone_building(sess, obj, rx, ry, copy_extras=True):
+    """把一座建筑按**同样的地基形状**复制到 (rx,ry)（rx/ry = 新锚点，通常是左下角）。
+
+    建筑跟载具的差别：
+      · 占 **多格**（地基），每格都要登记 + 置 0x80；
+      · 还有两本额外账：`hidden_occupation`（进入即累计）与 `base_reservations`
+        （基地预留掩码）。它们从位置/类型重构不出来，所以这里**照抄模板格的值**；
+      · 形状取自模板自己：把模板的每个占位格减去模板锚点，就是相对偏移。
+    """
+    import vera_edit
+    if obj['cat'] != 'Structure':
+        raise ValueError('这不是建筑（%s）' % obj['cat'])
+    cells = _cells_of(sess, obj['id'])
+    if not cells:
+        raise ValueError('建筑 %d 在占位格里没有登记，无法确定地基' % obj['id'])
+    base = (obj['rx'], obj['ry'])
+    rel = [(c[0] - base[0], c[1] - base[1], lay) for c, lay in cells]
+    occ, _n = occupancy(sess)
+    targets = []
+    for dx, dy, lay in rel:
+        t = (rx + dx, ry + dy)
+        if occ.get(t):
+            raise ValueError('目标格 %s 已经有对象（地基放不下）' % (t,))
+        targets.append((t, lay))
+
+    idx, estart = _entity_index(sess, obj['id'])
+    info = sess.walker.locate(['sim', 'substrate', 'entities'])
+    ot = info['type']
+    w = sess.walker
+    o = info['start'] + 8
+    for _ in range(idx):
+        o = w._value(ot.a, o, 1)
+        o = w._value(ot.b, o, 1)
+    e_start = w._value(ot.a, o, 1)
+    e_end = w._value(ot.b, e_start, 1)
+    raw = bytearray(sess.buf[e_start:e_end])
+
+    cursor_off, _c1, _c2 = w.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    cursor = int.from_bytes(sess.buf[cursor_off:cursor_off + 8], 'little')
+    new_id = max(max(o2['id'] for o2 in _all_ids(sess)), cursor) + 1
+
+    fo = entity_field_offsets(sess, obj['id'])
+    struct.pack_into('<Q', raw, 0, new_id)
+    struct.pack_into('<H', raw, fo['rx'], rx)
+    struct.pack_into('<H', raw, fo['ry'], ry)
+
+    path_ent = ['sim', 'substrate', 'entities']
+    n_ent = sess.walker.locate(path_ent)['count']
+    vera_edit.insert_element(sess, path_ent, n_ent,
+                             struct.pack('<Q', new_id) + bytes(raw), check=False)
+    n_logic = sess.walker.locate(['sim', 'substrate', 'logic'])['count']
+    vera_edit.insert_element(sess, ['sim', 'substrate', 'logic'], n_logic,
+                             struct.pack('<Q', new_id), check=False)
+    n_disp = sess.walker.locate(['sim', 'substrate', 'display', 2])['count']
+    vera_edit.insert_element(sess, ['sim', 'substrate', 'display', 2], n_disp,
+                             struct.pack('<Q', new_id), check=False)
+
+    for (dx, dy, lay), (t, _l2) in zip(rel, targets):
+        _add_membership(sess, t, new_id, lay)
+        _set_raw_bit(sess, t, 'Ground' if lay == 0 else 'Bridge', BIT_BUILDING, True)
+        if copy_extras:
+            _copy_grid_entry(sess, 'hidden_occupation', 'cells',
+                             (base[0] + dx, base[1] + dy), t, 4)
+            _copy_grid_entry(sess, 'base_reservations', 'masks',
+                             (base[0] + dx, base[1] + dy), t, 4)
+
+    off2, _e2, _t2 = sess.walker.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    buf = bytearray(sess.buf)
+    buf[off2:off2 + 8] = struct.pack('<Q', new_id + 1)
+    sess.buf = bytes(buf)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+
+    end = vera_edit.verify(sess.schema, sess.buf)
+    if end != len(sess.buf):
+        raise vera_walk.Desync(end, '克隆建筑后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    return new_id
+
+
+def clone_object(sess, obj, rx, ry):
+    """按类别分派：载具 → clone_unit；建筑 → clone_building（多格 + 两本额外账）。"""
+    if obj['cat'] == 'Unit':
+        return clone_unit(sess, obj, rx, ry)
+    if obj['cat'] == 'Structure':
+        return clone_building(sess, obj, rx, ry)
+    raise ValueError('%s 还不支持克隆（现在支持载具与建筑）' % obj['cat'])

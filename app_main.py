@@ -633,10 +633,11 @@ def vera_move_cmd(args):
 
 
 def vera_clone_cmd(args):
-    """`--vera-clone <存档> <输出> <实体ID> <rx> <ry>`：复制一份 1×1 载具到空格。
+    """`--vera-clone <存档> <输出> <实体ID> <rx> <ry>`：复制一份对象到空格。
 
-    补的四处账见 `vera_occupancy.clone_unit`：entities / logic / display(第2层) / 占位+位掩码，
-    另把 next_stable_object_id 抬到新 id+1。
+    载具（1×1）：`clone_unit`；建筑（多格）：`clone_building`（按模板地基形状，
+    外加 hidden_occupation / base_reservations 照抄）。
+    共同要补：entities / logic / display(第2层) / 占位+位掩码 / next_stable_object_id。
     """
     import vera_edit
     import vera_read
@@ -662,7 +663,7 @@ def vera_clone_cmd(args):
         _write_report('× 坐标要写整数')
         return 2
     try:
-        new_id = oc.clone_unit(sess, obj, rx, ry)
+        new_id = oc.clone_object(sess, obj, rx, ry)
     except Exception as e:
         _write_report('× 克隆不了：%s' % e)
         return 1
