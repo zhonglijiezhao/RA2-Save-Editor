@@ -63,29 +63,25 @@ def _read(w, t, off):
 
 
 def _grid(sess, name, field):
-    """→ {格子: {'start','end','value_t','raw'}}。raw 是该值在文件里的起止。"""
-    path = ['sim', 'substrate', name, field]
-    w = sess.walker
-    info = w.locate(path)
-    if info['type'].kind != 'map':
-        raise vera_walk.Desync(info['start'], '%s.%s 不是 map' % (name, field))
-    ot = info['type']
-    key_t, val_t = ot.a, ot.b
-    o = info['start'] + 8
-    out = {}
-    meta = {}
-    for _ in range(info['count']):
-        key, o = _read(w, key_t, o)
-        start = o
-        o = w._value(val_t, o, 1)
-        out[key] = (start, o)
-        meta[key] = val_t
-    return out, info['count']
+    """→ {格子: (值起, 值止)}，与 `_ordered_cells` 共用同一份缓存。"""
+    rows = _ordered_cells(sess, name, field)
+    return {k: (a, b) for k, a, b, _i in rows}, len(rows)
 
 
 # ---------------- 三套主要网格的解析 ----------------
+_PARSE_CACHE = {}
+
+
 def occupancy(sess):
-    """格子 → [(entity_id, layer)]，顺序就是存档里的顺序（= 原版链表序）。"""
+    """格子 → [(entity_id, layer)]，顺序就是存档里的顺序（= 原版链表序）。
+
+    ★按 walker 缓存解析结果：一次操作里 `occupancy()` 通常被调 3 次以上，
+      每次都重新解 1.1 万格（80MB 档约 8 秒）纯属浪费。
+    """
+    ck = (id(sess.walker), 'occupancy')
+    hit = _PARSE_CACHE.get(ck)
+    if hit is not None:
+        return hit[1], hit[2]
     cells, n = _grid(sess, 'occupancy', 'cells')
     w = sess.walker
     out = {}
@@ -102,11 +98,18 @@ def occupancy(sess):
             layer = struct.unpack_from('<I', sess.buf, m['layer'][0])[0]
             items.append((eid, layer))
         out[key] = items
+    if len(_PARSE_CACHE) > 8:
+        _PARSE_CACHE.clear()
+    _PARSE_CACHE[ck] = (sess.walker, out, n)
     return out, n
 
 
 def raw(sess):
-    """格子 → {'ground','deck','ground_owner','deck_owner',...偏移}"""
+    """格子 → {'ground','deck','ground_owner','deck_owner',...偏移}（同样带缓存）"""
+    ck = (id(sess.walker), 'raw')
+    hit = _PARSE_CACHE.get(ck)
+    if hit is not None:
+        return hit[1], hit[2]
     cells, n = _grid(sess, 'raw_cell_occupation', 'cells')
     w = sess.walker
     out = {}
@@ -124,6 +127,9 @@ def raw(sess):
             if t.kind == 'opt' and sess.buf[o]:
                 item[slot] = struct.unpack_from('<I', sess.buf, o + 1)[0]
         out[key] = item
+    if len(_PARSE_CACHE) > 8:
+        _PARSE_CACHE.clear()
+    _PARSE_CACHE[ck] = (sess.walker, out, n)
     return out, n
 
 
@@ -133,8 +139,16 @@ def hidden(sess):
 
 
 def air(sess):
+    ck = (id(sess.walker), 'air')
+    hit = _PARSE_CACHE.get(ck)
+    if hit is not None:
+        return hit[1], hit[2]
     cells, n = _grid(sess, 'air_slots', 'cells')
-    return {k: struct.unpack_from('<Q', sess.buf, a)[0] for k, (a, b) in cells.items()}, n
+    out = {k: struct.unpack_from('<Q', sess.buf, a)[0] for k, (a, b) in cells.items()}
+    if len(_PARSE_CACHE) > 8:
+        _PARSE_CACHE.clear()
+    _PARSE_CACHE[ck] = (sess.walker, out, n)
+    return out, n
 
 
 def base(sess):
@@ -157,7 +171,9 @@ def check(sess, objects=None):
 
     problems = []
     warnings = []
+    bit_issues = []
     layer_map = {}
+    unknown_ids = set()
     if objects is None:
         objects, _cats = vera_read.objects(sess)
     by_id = {o['id']: o for o in objects}
@@ -196,12 +212,16 @@ def check(sess, objects=None):
             have = item[idx_field]
             miss = want[plane] & ~have
             extra = have & ~want[plane] & (BIT_VEHICLE | BIT_OBJECT | BIT_BUILDING)
+            # ★位掩码与占位列表不一致 ⇒ **只记提示**，不算载入错误：
+            #   引擎从不校验这两位（它只校验"格子→对象"的引用完整性），
+            #   实测玩家正式存档里就有 18 格"多了位"、1 格"少了位"，游戏照进。
+            #   位错了会影响寻路/建造的观感，但不拦载入。
             if miss:
-                problems.append('格子 %s %s 少了位 0x%02X（有对象但没置位）'
-                                % (cell, plane, miss))
+                bit_issues.append('格子 %s %s 少了位 0x%02X（有对象但没置位）'
+                                  % (cell, plane, miss))
             if extra:
-                problems.append('格子 %s %s 多了位 0x%02X（没有对应对象却置了位）'
-                                % (cell, plane, extra))
+                bit_issues.append('格子 %s %s 多了位 0x%02X（没有对应对象却置了位）'
+                                  % (cell, plane, extra))
 
     # ④ 坐标与占位格是否一致（1×1 才成立；建筑占多格，跳过）
     where = {}
@@ -221,6 +241,19 @@ def check(sess, objects=None):
     #   `air_slots` 的 AltObject，或者干脆只活在 logic 里；引擎的
     #   `validate_memberships` 只查"格子→对象"，不要求"对象→格子"。
     slot_ids = {v for v in airg.values()}
+    # ★只对**活动对象**（在 `logic` 表里）要求占位登记。
+    #   实测 80MB 正式包存档：1173 个"没登记"的对象**全部不在 logic 里** ——
+    #   墙（GAFWLL/GAWALL/NAWALL 上千个）、待命奴隶（SLAV）、飞行中的 V3 火箭，
+    #   都是静态/待命对象，引擎本来就不要求它们占格。不加这条，体检会误报上千条。
+    active = set()
+    try:
+        a0, cnt0, _elem = _sub_seq(sess, 'logic')
+        o = a0 + 8
+        for _k in range(cnt0):
+            active.add(struct.unpack_from('<Q', sess.buf, o)[0])
+            o += 8
+    except Exception:                                  # noqa: BLE001
+        active = None
     for o in objects:
         if o['id'] in refs:
             continue
@@ -229,6 +262,8 @@ def check(sess, objects=None):
         # `air_spatial_bucket` 有值 ⇒ 真的在天上，本来就不在占位列表里
         if o.get('airborne') or o.get('passenger') or o['cat'] == 'Aircraft':
             continue
+        if active is not None and o['id'] not in active:
+            continue                    # 非活动对象（墙/待命/飞行中），不要求占位
         problems.append('对象 %d（%s）在占用格里没有登记' % (o['id'], o['type']))
 
     # ⑤ 建筑动画槽：同一个动画不能挂两座建筑（引擎 DuplicateBuildingSlotAnim 直接拒载）
@@ -265,30 +300,28 @@ def check(sess, objects=None):
     #   （实测：某档 display[2] 里 194/196/200 全是 AnimStore 的动画）。
     import struct as _st
     known_ids = set(by_id)
-    for store in ('anims', 'voxel_anims', ('terrain_objects', 'objects'),
-                  ('terrain_objects', 'animations'), ('projectiles', 'projectiles'),
-                  ('waves', 'waves')):
+    #   只查动画库（实体 + 动画就覆盖了绝大多数显示对象）；地形/抛射体/波那些
+    #   定位一次要 8 秒，而认不出的 id 本来就只记"提示"，不值这个代价。
+    for store in ('anims', 'voxel_anims'):
         try:
-            path2 = (['sim', 'substrate', store[0], store[1]] if isinstance(store, tuple)
-                     else ['sim', 'substrate', store])
-            info2 = sess.walker.locate(path2)
-            if info2['type'].kind == 'map':
-                o2 = info2['start'] + 8
-                for _k in range(info2['count']):
-                    known_ids.add(_st.unpack_from('<Q', sess.buf, o2)[0])
-                    o2 = sess.walker._value(info2['type'].b, o2 + 8, 1)
+            a2, n2, _k2, v2 = _sub_map(sess, store)
+            o2 = a2 + 8
+            for _k in range(n2):
+                known_ids.add(_st.unpack_from('<Q', sess.buf, o2)[0])
+                o2 = sess.walker._value(v2, o2 + 8, 1)
         except Exception:                                  # noqa: BLE001
             pass
     for layer in range(5):
         try:
-            info = sess.walker.locate(['sim', 'substrate', 'display', layer])
+            d0, n, _et = _sub_tuple_seq(sess, 'display', layer)
         except Exception:                                  # noqa: BLE001
             continue
-        o = info['start'] + 8
-        n = _st.unpack_from('<Q', sess.buf, info['start'])[0]
+        o = d0 + 8
         for k in range(n):
             did = _st.unpack_from('<Q', sess.buf, o + 8 * k)[0]
             if did not in known_ids:
+                unknown_ids.add(did)
+            elif False:
                 # ★不当成硬错误：显示层放的是全局对象 id，我们只能枚举出
                 #   实体/动画/地形/抛射体/波这几类；引擎还会认别的注册表
                 #   （实测某档 display[2] 里的 186 就查不到，游戏却载得进）。
@@ -300,6 +333,12 @@ def check(sess, objects=None):
                 pass
             else:
                 layer_map[did].append(layer)
+    if bit_issues:
+        warnings.append('位掩码与占位列表有 %d 处不一致（引擎不校验，不影响载入）；前几条：%s'
+                        % (len(bit_issues), ' / '.join(bit_issues[:3])))
+    if unknown_ids:
+        warnings.append('显示层里有 %d 个本工具认不出的 id（地形/抛射体/波等），不作判断'
+                        % len(unknown_ids))
     for did, ls in layer_map.items():
         if len(ls) > 1:
             problems.append('对象 %d 同时出现在显示层 %r' % (did, ls))
@@ -311,20 +350,38 @@ def check(sess, objects=None):
 
 
 # ---------------- 单元格级写入（挪位的底座） ----------------
+_GRID_CACHE = {}
+
+
 def _ordered_cells(sess, grid, field):
-    """→ [(键, 值起, 值止, 索引)]，顺序 = 文件顺序（也就是 map 的插入序）。"""
-    path = ['sim', 'substrate', grid, field]
+    """→ [(键, 值起, 值止, 索引)]，顺序 = 文件顺序（map 的插入序）。
+
+    ★按 walker 缓存：同一个操作里要查好几次（旧格/新格/位掩码/实体坐标…），
+      每次都从根 locate 的话，80MB 档一次查 8 秒。缓存后只有第一次付钱。
+      任何拼接/改写都会重建 walker ⇒ 键变了 ⇒ 自动失效。
+    """
+    ck = (id(sess.walker), grid, field)
+    hit = _GRID_CACHE.get(ck)
+    if hit is not None:
+        return hit[1]
     w = sess.walker
-    info = w.locate(path)
-    ot = info['type']
+    a, _b, t = substrate_fields(sess)[grid]
+    if t.kind != 'name':
+        raise ValueError('%s 不是结构体' % grid)
+    fields, _e = w.struct_fields(t.a, a)
+    m = {n: (x, y, tt) for n, x, y, tt in fields}
+    off, _b2, ot = m[field]
     key_t, val_t = ot.a, ot.b
-    o = info['start'] + 8
+    o = off + 8
     out = []
-    for i in range(info['count']):
+    for i in range(struct.unpack_from('<Q', sess.buf, off)[0]):
         key, o = _read(w, key_t, o)
         start = o
         o = w._value(val_t, o, 1)
         out.append((key, start, o, i))
+    if len(_GRID_CACHE) > 8:
+        _GRID_CACHE.clear()
+    _GRID_CACHE[ck] = (w, out)
     return out
 
 
@@ -423,7 +480,7 @@ def _set_raw_bit(sess, cell, plane, bit, on):
     sess.walker = vera_walk.Walker(sess.schema, sess.buf)
 
 
-def move_unit(sess, obj, rx, ry):
+def move_unit(sess, obj, rx, ry, verify_after=True):
     """把 1×1 的**载具**挪到另一个空格（同层）。返回新的 (rx, ry)。
 
     ★只做载具：
@@ -443,7 +500,7 @@ def move_unit(sess, obj, rx, ry):
         raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象，先挑个空格'
                          % (rx, ry, len(occ[(rx, ry)])))
     if obj.get('airborne'):
-        return _move_airborne(sess, obj, rx, ry)
+        return _move_airborne(sess, obj, rx, ry, verify_after=verify_after)
     # 原来在哪一层
     layer = 0
     for l_cell, items in occ.items():
@@ -462,10 +519,13 @@ def move_unit(sess, obj, rx, ry):
 
     _drop_membership(sess, (obj['rx'], obj['ry']), obj['id'], layer)
     _add_membership(sess, (rx, ry), obj['id'], layer)
-    # 旧格的位：如果已经没有同层载具了就清掉
+    # 旧格的位：只有"这一格同层还有**同类**对象"时才保留位
+    #   ★踩过：只判断"那层还有人"是不够的 —— 同格留着一个步兵，0x20 就不会被清，
+    #     体检会报"多了位 0x20（没有对应对象却置了位）"。
     occ2, _n = occupancy(sess)
-    still = any(True for eid, lay in occ2.get((obj['rx'], obj['ry']), [])
-                if lay == layer)
+    others = [eid for eid, lay in occ2.get((obj['rx'], obj['ry']), []) if lay == layer]
+    cat_of = {x['id']: x['cat'] for x in _objects_cache(sess)}
+    still = any(cat_of.get(eid) == obj['cat'] for eid in others)
     _set_raw_bit(sess, (obj['rx'], obj['ry']), plane, bit, still)
     _set_raw_bit(sess, (rx, ry), plane, bit, True)
     if had_slot:
@@ -481,9 +541,12 @@ def move_unit(sess, obj, rx, ry):
     sess.buf = bytes(buf)
     sess.walker = vera_walk.Walker(sess.schema, sess.buf)
 
-    end = vera_edit.verify(sess.schema, sess.buf)
-    if end != len(sess.buf):
-        raise vera_walk.Desync(end, '挪位后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    # ★整份走查在 80MB 档要 10 秒；界面里一步一验就是"卡死"的观感。
+    #   保存前 `vera_check` 会统一走查 + 体检，这里按需跳过。
+    if verify_after:
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '挪位后长度对不上（%d / %d）' % (end, len(sess.buf)))
     obj['rx'], obj['ry'] = rx, ry
     return rx, ry
 
@@ -1113,7 +1176,7 @@ def _remove_grid_entry(sess, grid, field, cell):
     return False
 
 
-def move_building(sess, obj, rx, ry):
+def move_building(sess, obj, rx, ry, verify_after=True):
     """整座建筑挪到新锚点（rx,ry）：地基整体平移，位掩码与两本额外账跟着走。
 
     做法：先把旧格在 hidden / base_reservations 里的值抄下来，再把旧格的账全部拆掉
@@ -1178,22 +1241,24 @@ def move_building(sess, obj, rx, ry):
     sess.buf = bytes(buf)
     sess.walker = vera_walk.Walker(sess.schema, sess.buf)
 
-    end = vera_edit.verify(sess.schema, sess.buf)
-    if end != len(sess.buf):
-        raise vera_walk.Desync(end, '挪建筑后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    if verify_after:
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '挪建筑后长度对不上（%d / %d）'
+                                   % (end, len(sess.buf)))
     obj['rx'], obj['ry'] = rx, ry
     obj['anims_shifted'] = len(my_anims)
     return rx, ry
 
 
-def move_object(sess, obj, rx, ry):
+def move_object(sess, obj, rx, ry, verify_after=True):
     """按类别分派挪位：载具 → move_unit；建筑 → move_building。"""
     if obj['cat'] == 'Unit':
-        return move_unit(sess, obj, rx, ry)
+        return move_unit(sess, obj, rx, ry, verify_after=verify_after)
     if obj['cat'] == 'Structure':
-        return move_building(sess, obj, rx, ry)
+        return move_building(sess, obj, rx, ry, verify_after=verify_after)
     if obj['cat'] == 'Aircraft':
-        return move_unit(sess, obj, rx, ry)
+        return move_unit(sess, obj, rx, ry, verify_after=verify_after)
     raise ValueError('%s 还不支持挪位（现在支持载具/建筑/飞机；悬停步兵见 air_slots）'
                      % obj['cat'])
 
@@ -1241,7 +1306,7 @@ def shift_anims(sess, anim_ids, dx_cells, dy_cells):
     return done
 
 
-def _move_airborne(sess, obj, rx, ry):
+def _move_airborne(sess, obj, rx, ry, verify_after=True):
     """空中单位的挪位：**不碰占位列表与位掩码**，只改坐标 + 空中跟踪格 + 槽位。
 
     ★它本来就不在 CellClass 的地面列表里（`foot_air.air_spatial_bucket` 有值），
@@ -1273,9 +1338,11 @@ def _move_airborne(sess, obj, rx, ry):
         _remove_grid_entry(sess, 'air_slots', 'cells', (obj['rx'], obj['ry']))
         _write_grid_entry(sess, 'air_slots', 'cells', (rx, ry),
                           struct.pack('<Q', eid))
-    end = vera_edit.verify(sess.schema, sess.buf)
-    if end != len(sess.buf):
-        raise vera_walk.Desync(end, '挪空中单位后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    if verify_after:
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '挪空中单位后长度对不上（%d / %d）'
+                                   % (end, len(sess.buf)))
     obj['rx'], obj['ry'] = rx, ry
     return rx, ry
 
@@ -1379,3 +1446,55 @@ def _clone_anims(sess, src_bid, new_bid, slot_map, dx, dy):
     sess.buf = bytes(buf)
     sess.walker = vera_walk.Walker(sess.schema, sess.buf)
     return mapping
+
+
+# ---------------- 性能：substrate 字段偏移只解析一次 ----------------
+_SUB_CACHE = {}
+
+
+def substrate_fields(sess):
+    """→ {字段名: (起, 止, 类型)}，按当前缓冲区算，**同一个 walker 只解析一次**。
+
+    ★为什么：80MB 档上 `resolve(['sim','substrate',...])` 每次都要从根走一遍
+      前面那几个大字段（interner 上千串、terrain_objects 上千条…），实测**每次 8 秒**。
+      `check()` 里有 21 处定位 ⇒ 57 秒全花在重复走前缀上。
+      这里只走一次，其余全部从 `sim.substrate` 的偏移顺序读。
+    """
+    # ★Session 有 __slots__，挂不上属性 ⇒ 用"模块级小缓存"，键是 walker 的 id，
+    #   值里**同时存着 walker 本身**（防止对象被回收后 id 被复用，拿错偏移）。
+    key = id(sess.walker)
+    hit = _SUB_CACHE.get(key)
+    if hit is not None:
+        return hit[1]
+    off, _e, _t = sess.walker.resolve(['sim', 'substrate'])
+    f, _e2 = sess.walker.struct_fields('ObjectSubstrate', off)
+    d = {n: (a, b, t) for n, a, b, t in f}
+    if len(_SUB_CACHE) > 2:
+        _SUB_CACHE.clear()
+    _SUB_CACHE[key] = (sess.walker, d)
+    return d
+
+
+def _sub_seq(sess, name):
+    """substrate 里某个 `seq<T>` 字段的（计数偏移, 元素数, 元素类型）。"""
+    a, _b, t = substrate_fields(sess)[name]
+    n = struct.unpack_from('<Q', sess.buf, a)[0]
+    return a, n, t.a
+
+
+def _sub_tuple_seq(sess, name, index):
+    """substrate 里某个元组字段（如 `display` 的 5 个 seq）的第 index 个 seq。"""
+    a, _b, t = substrate_fields(sess)[name]
+    o = a
+    for i, ft in enumerate(t.a):
+        if i == index:
+            return o, struct.unpack_from('<Q', sess.buf, o)[0], ft.a
+        o = sess.walker._value(ft, o, 1)
+    raise ValueError('%s 没有第 %d 个元素' % (name, index))
+
+
+def _sub_map(sess, name):
+    """substrate 里某个 `map<K,V>` 字段的（计数偏移, 元素数, K, V）。"""
+    a, _b, t = substrate_fields(sess)[name]
+    n = struct.unpack_from('<Q', sess.buf, a)[0]
+    return a, n, t.a, t.b
