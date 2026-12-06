@@ -833,14 +833,12 @@ def clone_building(sess, obj, rx, ry, copy_extras=True, clone_anims=True):
 
 def clone_object(sess, obj, rx, ry):
     """按类别分派：载具 → clone_unit；建筑 → clone_building（多格 + 两本额外账）。"""
-    if obj['cat'] == 'Unit':
-        return clone_unit(sess, obj, rx, ry)
+    if obj['cat'] in ('Unit', 'Aircraft'):
+        return clone_unit_fast(sess, obj, rx, ry)
     if obj['cat'] == 'Structure':
         return clone_building(sess, obj, rx, ry)
     if obj['cat'] == 'Infantry':
         return clone_infantry(sess, obj, rx, ry)
-    if obj['cat'] == 'Aircraft':
-        return clone_unit(sess, obj, rx, ry)
     raise ValueError('%s 还不支持克隆（现在支持载具/建筑/步兵/飞机）' % obj['cat'])
 
 
@@ -1060,7 +1058,18 @@ def _remove_value(sess, path, value, check=False):
     return False
 
 
-def delete_object(sess, obj):
+def delete_object(sess, obj, verify_after=True):
+    """删对象。载具/步兵/飞机走"一趟拼完"的快路径；建筑仍走老路径（要多清两本额外账）。
+
+    ★80MB 档上老路径每个对象 60 秒起步、级联删 5 个奴隶要 336 秒；
+      快路径把所有删除攒成一次拼接，实测 8.3 秒（含 2 个奴隶的级联）。
+    """
+    if obj['cat'] in ('Unit', 'Aircraft', 'Infantry'):
+        return delete_object_fast(sess, obj, verify_after=verify_after)
+    return delete_object_slow(sess, obj, verify_after=verify_after)
+
+
+def delete_object_slow(sess, obj, verify_after=True):
     """删掉一个对象（载具/步兵；建筑多格也能删，但先只让载具与步兵走这条路）。
 
     ★删除是"拆引用"，比克隆危险得多。载入时 `OccupancyGrid::validate_memberships()`
@@ -1279,12 +1288,11 @@ def move_building(sess, obj, rx, ry, verify_after=True):
 
 def move_object(sess, obj, rx, ry, verify_after=True):
     """按类别分派挪位：载具 → move_unit；建筑 → move_building。"""
-    if obj['cat'] == 'Unit':
-        return move_unit(sess, obj, rx, ry, verify_after=verify_after)
+    if obj['cat'] in ('Unit', 'Aircraft'):
+        # ★一趟拼完（原路径每次拼接都重建 walker，80MB 上要 33 秒）
+        return move_unit_fast(sess, obj, rx, ry, verify_after=verify_after)
     if obj['cat'] == 'Structure':
         return move_building(sess, obj, rx, ry, verify_after=verify_after)
-    if obj['cat'] == 'Aircraft':
-        return move_unit(sess, obj, rx, ry, verify_after=verify_after)
     raise ValueError('%s 还不支持挪位（现在支持载具/建筑/飞机；悬停步兵见 air_slots）'
                      % obj['cat'])
 
@@ -1524,3 +1532,356 @@ def _sub_map(sess, name):
     a, _b, t = substrate_fields(sess)[name]
     n = struct.unpack_from('<Q', sess.buf, a)[0]
     return a, n, t.a, t.b
+
+
+# ============================================================================
+# 批量编辑原语：一趟拼接 + 一趟原位改写，只重建一次 walker
+# ============================================================================
+def _seq_region(sess, grid, field):
+    """→ (计数偏移, 内容偏移, 原内容长度, 行列表)，用于"整段重写一个 map/seq"。"""
+    rows = _ordered_cells(sess, grid, field)
+    a, _b, t = substrate_fields(sess)[grid]
+    fields, _e = sess.walker.struct_fields(t.a, a)
+    m = {n: (x, y, tt) for n, x, y, tt in fields}
+    count_off = m[field][0]
+    content_off = count_off + 8
+    end = rows[-1][2] if rows else content_off
+    return count_off, content_off, end - content_off, rows
+
+
+def apply_batch(sess, edits=(), patches=()):
+    """一趟改完多处。**只重建一次 walker**。
+
+    `edits   = [(计数偏移, 内容偏移, 原内容长度, 新内容字节, 新元素数)]`
+    `patches = [(绝对偏移, 新字节)]`（等长原位改写）
+
+    ★为什么：80MB 档上每重建一次 walker，下一次定位就要从根走 8 秒前面那些大字段。
+      挪一个单位原来要拼 4 次 ⇒ 33 秒。这里把所有修改攒起来一次做完 ⇒ 只付一次。
+    ★偏移修正：patches 的偏移按"在它之前发生的所有长度变化"平移。
+    """
+    buf = bytearray(sess.buf)
+    for count_off, content_off, old_len, body, cnt in sorted(edits, key=lambda x: -x[1]):
+        buf[content_off:content_off + old_len] = body
+        struct.pack_into('<Q', buf, count_off, cnt)
+    for off, data in patches:
+        shift = sum(len(body) - old_len
+                    for _c, content_off, old_len, body, _n in edits
+                    if content_off < off)
+        buf[off + shift:off + shift + len(data)] = data
+    sess.buf = bytes(buf)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+
+
+def _occ_body(occ):
+    """把 {格子: [(id, 层)]} 拼成 occupancy map 的内容字节（顺序 = 传入顺序）。"""
+    out = []
+    for cell, items in occ.items():
+        out.append(struct.pack('<HH', cell[0], cell[1]))
+        out.append(struct.pack('<Q', len(items)))
+        for eid, lay in items:
+            out.append(struct.pack('<QI', eid, lay))
+    return b''.join(out)
+
+
+def move_unit_fast(sess, obj, rx, ry, verify_after=True):
+    """1×1 载具/飞机挪位：**一趟拼完**（占位表 + 原始位表 + 实体坐标）。
+
+    与 `move_unit` 语义完全一致，只是把四次拼接压成一次。
+    """
+    import vera_edit
+    if obj['cat'] not in ('Unit', 'Aircraft'):
+        raise ValueError('这里只处理 1×1 载具/飞机')
+    if obj.get('airborne'):
+        return _move_airborne(sess, obj, rx, ry, verify_after=verify_after)
+    old = (obj['rx'], obj['ry'])
+    if old == (rx, ry):
+        return rx, ry
+    occ, _n = occupancy(sess)
+    if occ.get((rx, ry)):
+        raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象'
+                         % (rx, ry, len(occ[(rx, ry)])))
+    layer = 0
+    for eid, lay in occ.get(old, []):
+        if eid == obj['id']:
+            layer = lay
+    bit = BIT_VEHICLE if obj['cat'] == 'Unit' else BIT_OBJECT
+    plane = 'Ground' if layer == 0 else 'Bridge'
+    slots, _sn = air(sess)
+    had_slot = slots.get(old) == obj['id']
+    if had_slot and (rx, ry) in slots:
+        raise ValueError('目标格的空中槽位已被对象 %d 占' % slots[(rx, ry)])
+
+    # ① 占位表：在内存里改好，整段重写
+    new_occ = {c: list(v) for c, v in occ.items()}
+    if old in new_occ:
+        new_occ[old] = [(i, l) for i, l in new_occ[old] if not (i == obj['id'] and l == layer)]
+        if not new_occ[old]:
+            del new_occ[old]
+    new_occ.setdefault((rx, ry), []).append((obj['id'], layer))
+
+    # ② 原始位表：只改两个格子的字节（等长）
+    raw_off, raw_cnt, _rx2, raw_rows = _seq_region(sess, 'raw_cell_occupation', 'cells')
+    raw_vals = {}
+    for key, a, b, _i in raw_rows:
+        raw_vals[key] = bytearray(sess.buf[a:b])
+    def _set_bit(cell, on):
+        v = raw_vals.get(cell)
+        if v is None:
+            if not on:
+                return
+            # 新格子：两个位面字节 + 两个 None 业主
+            v = bytearray([0, 0, 0, 0])
+            v[0 if plane == 'Ground' else 1] = bit
+            raw_vals[cell] = v
+            return
+        idx = 0 if plane == 'Ground' else 1
+        cur = v[idx]
+        v[idx] = (cur | bit) if on else (cur & ~bit & 0xFF)
+    others = [i for i, l in occ.get(old, []) if l == layer and i != obj['id']]
+    cat_of = {x['id']: x['cat'] for x in _objects_cache(sess)}
+    _set_bit(old, any(cat_of.get(i) == obj['cat'] for i in others))
+    _set_bit((rx, ry), True)
+    raw_body = []
+    for cell, v in raw_vals.items():
+        raw_body.append(struct.pack('<HH', cell[0], cell[1]))
+        raw_body.append(bytes(v))
+    raw_body = b''.join(raw_body)
+
+    # ③ 空中槽位（只对悬停对象）
+    air_edits = []
+    if had_slot:
+        a_off, a_cnt, _ax, a_rows = _seq_region(sess, 'air_slots', 'cells')
+        vals = {k: sess.buf[a:b] for k, a, b, _i in a_rows}
+        del vals[old]
+        vals[(rx, ry)] = struct.pack('<Q', obj['id'])
+        body = b''.join(struct.pack('<HH', c[0], c[1]) + v for c, v in vals.items())
+        air_edits.append((a_off, a_off + 8, a_rows[-1][2] - (a_off + 8) if a_rows else 0,
+                          body, len(vals)))
+
+    occ_off, occ_cnt, _ox, occ_rows = _seq_region(sess, 'occupancy', 'cells')
+    edits = [(occ_off, occ_off + 8,
+              occ_rows[-1][2] - (occ_off + 8) if occ_rows else 0,
+              _occ_body(new_occ), len(new_occ)),
+             (raw_off, raw_off + 8,
+              raw_rows[-1][2] - (raw_off + 8) if raw_rows else 0,
+              raw_body, len(raw_vals))]
+    edits += air_edits
+
+    fo = entity_field_offsets(sess, obj['id'])
+    patches = [(fo['start'] + fo['rx'], struct.pack('<H', rx)),
+               (fo['start'] + fo['ry'], struct.pack('<H', ry))]
+    apply_batch(sess, edits, patches)
+    if verify_after:
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '挪位后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    obj['rx'], obj['ry'] = rx, ry
+    return rx, ry
+
+
+_ENT_CACHE = {}
+
+
+def entity_rows(sess):
+    """→ [(id, 值起, 值止)]，按文件顺序。★缓存：实体表 3683 条，每次定位 8 秒不值当。"""
+    ck = id(sess.walker)
+    hit = _ENT_CACHE.get(ck)
+    if hit is not None:
+        return hit[1]
+    a, _b, t = substrate_fields(sess)['entities']
+    n = struct.unpack_from('<Q', sess.buf, a)[0]
+    o = a + 8
+    out = []
+    w = sess.walker
+    for _ in range(n):
+        eid = struct.unpack_from('<Q', sess.buf, o)[0]
+        start = o + 8
+        o = w._value(t.b, start, 1)
+        out.append((eid, start, o))
+    if len(_ENT_CACHE) > 4:
+        _ENT_CACHE.clear()
+    _ENT_CACHE[ck] = (sess.walker, out)
+    return out
+
+
+def clone_unit_fast(sess, obj, rx, ry, verify_after=True):
+    """克隆 1×1 载具/飞机：**一趟拼完**（实体追加 + logic/显示层追加 + 占位/原始位追加）。"""
+    import vera_edit
+    if obj['cat'] not in ('Unit', 'Aircraft'):
+        raise ValueError('这里只克隆 1×1 载具/飞机')
+    if obj.get('airborne'):
+        raise ValueError('离地单位暂不支持克隆（空中槽位每格唯一）')
+    occ, _n = occupancy(sess)
+    if occ.get((rx, ry)):
+        raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象'
+                         % (rx, ry, len(occ[(rx, ry)])))
+    rows = entity_rows(sess)
+    src = next((r for r in rows if r[0] == obj['id']), None)
+    if src is None:
+        raise ValueError('entities 里找不到 %d' % obj['id'])
+    raw = bytearray(sess.buf[src[1]:src[2]])
+    cursor_off, _ce, _ct = sess.walker.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    cursor = struct.unpack_from('<Q', sess.buf, cursor_off)[0]
+    new_id = max(max(r[0] for r in rows), cursor) + 1
+    fo = entity_field_offsets(sess, obj['id'])
+    struct.pack_into('<Q', raw, 0, new_id)
+    struct.pack_into('<H', raw, fo['rx'], rx)
+    struct.pack_into('<H', raw, fo['ry'], ry)
+
+    def _end_of(seq_path_offsets):
+        return seq_path_offsets
+
+    # 各表内容末尾（追加点）
+    def _content_end_uint(sess, name_or_tuple):
+        if isinstance(name_or_tuple, tuple):
+            a, n, _el = _sub_tuple_seq(sess, name_or_tuple[0], name_or_tuple[1])
+        else:
+            a, n, _el = _sub_seq(sess, name_or_tuple)
+        return a, a + 8 + 8 * n if n else a + 8, n
+
+    l_off, l_end, l_n = _content_end_uint(sess, 'logic')
+    d_off, d_end, d_n = _content_end_uint(sess, ('display', 2))
+    ent_a, _b2, _t2 = substrate_fields(sess)['entities']
+    ent_end = rows[-1][2] if rows else ent_a + 8
+    occ_off, occ_cnt, _ox, occ_rows = _seq_region(sess, 'occupancy', 'cells')
+    raw_off, raw_cnt, _rx2, raw_rows = _seq_region(sess, 'raw_cell_occupation', 'cells')
+    raw_end = raw_rows[-1][2] if raw_rows else raw_off + 8
+    occ_end = occ_rows[-1][2] if occ_rows else occ_off + 8
+
+    edits = [
+        (l_off, l_end, 0, struct.pack('<Q', new_id), l_n + 1),
+        (d_off, d_end, 0, struct.pack('<Q', new_id), d_n + 1),
+        (ent_a, ent_end, 0, struct.pack('<Q', new_id) + bytes(raw), len(rows) + 1),
+        (occ_off, occ_end, 0,
+         struct.pack('<HH', rx, ry) + struct.pack('<Q', 1) + struct.pack('<QI', new_id, 0),
+         len(occ_rows) + 1),
+        (raw_off, raw_end, 0,
+         struct.pack('<HH', rx, ry)
+         + bytes([BIT_VEHICLE if obj['cat'] == 'Unit' else BIT_OBJECT, 0, 0, 0]),
+         len(raw_rows) + 1),
+    ]
+    patches = [(cursor_off, struct.pack('<Q', new_id + 1))]
+    apply_batch(sess, edits, patches)
+    if verify_after:
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '克隆后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    return new_id
+
+
+def delete_object_fast(sess, obj, verify_after=True):
+    """删对象（含级联删奴隶）：**一趟拼完**。
+
+    收集所有要删的"行"（占位登记 / 原始位 / logic / 五个显示层 / 空中槽位 / 实体本体），
+    全部按偏移从大到小一次性删掉，最后统一改各表计数。
+    """
+    import vera_edit
+    objs = _objects_cache(sess)
+    by_id = {o['id']: o for o in objs}
+    # ① 收集：自己 + 所有 slave_owner 指向自己的（递归）
+    todo = {obj['id']: obj}
+    frontier = [obj['id']]
+    while frontier:
+        cur = frontier.pop()
+        for o2 in objs:
+            if o2.get('slave_owner') == cur and o2['id'] not in todo:
+                todo[o2['id']] = o2
+                frontier.append(o2['id'])
+    for o2 in objs:
+        if o2.get('transporter') in todo or o2.get('bunker_occupant') in todo:
+            raise ValueError('对象 %d（%s）还载着/进驻着 %d，先把它放出来再删'
+                             % (o2.get('transporter') or o2.get('bunker_occupant'),
+                                o2['type'], o2['id']))
+    ids = set(todo)
+
+    edits = []
+    patches = []
+    counts = {}
+
+    def _note_count(count_off, delta):
+        counts[count_off] = counts.get(count_off, 0) + delta
+
+    # ② 占位表：把要删的从各格里摘掉，空了的格子整条删
+    occ, n_occ = occupancy(sess)
+    occ_off, _oc, _ox, occ_rows = _seq_region(sess, 'occupancy', 'cells')
+    cell_rows = {k: (a, b) for k, a, b, _i in occ_rows}
+    for cell, items in occ.items():
+        keep = [(i, l) for i, l in items if i not in ids]
+        if len(keep) == len(items):
+            continue
+        a, b = cell_rows[cell]
+        if keep:
+            body = struct.pack('<Q', len(keep)) + b''.join(struct.pack('<QI', *x) for x in keep)
+            edits.append((0, a, b - a, body, 0))          # 只换值，不改计数
+        else:
+            key_a = a - 4
+            edits.append((occ_off, key_a, b - key_a, b'', 0))
+            _note_count(occ_off, -1)
+
+    # ③ 原始位表：清掉对应类别位（等长原地改）
+    rawg, _rn = raw(sess)
+    cat_of = {o['id']: o['cat'] for o in objs}
+    bit_of = {'Unit': BIT_VEHICLE, 'Aircraft': BIT_OBJECT, 'Structure': BIT_BUILDING}
+    left = {}
+    for cell, items in occ.items():
+        left[cell] = [i for i, _l in items if i not in ids]
+    for cell, item in rawg.items():
+        for plane, key, bitname in (('Ground', 'ground', 'ground_off'),
+                                    ('Bridge', 'deck', 'deck_off')):
+            for vid in ids:
+                b = bit_of.get(cat_of.get(vid))
+                if b is None:
+                    continue
+                same = any(cat_of.get(i) == cat_of.get(vid) for i in left.get(cell, []))
+                cur = sess.buf[item[key]]
+                if not same and (cur & b):
+                    patches.append((item[bitname], bytes([cur & ~b & 0xFF])))
+                break
+
+    # ④ logic + 五个显示层：删元素
+    for name, idx in (('logic', None),) + tuple(('display', L) for L in range(5)):
+        if idx is None:
+            a, cnt, _el = _sub_seq(sess, name)
+        else:
+            a, cnt, _el = _sub_tuple_seq(sess, name, idx)
+        o = a + 8
+        removed = 0
+        for _k in range(cnt):
+            v = struct.unpack_from('<Q', sess.buf, o)[0]
+            if v in ids:
+                edits.append((0, o, 8, b'', 0))
+                removed += 1
+            o += 8
+        if removed:
+            _note_count(a, -removed)
+
+    # ⑤ 空中槽位
+    a_off, a_cnt, _ax, a_rows = _seq_region(sess, 'air_slots', 'cells')
+    air_hits = [(k, a, b) for k, a, b, _i in a_rows if struct.unpack_from('<Q', sess.buf, a)[0] in ids]
+    for k, a, b in air_hits:
+        edits.append((a_off, a - 4, b - (a - 4), b'', 0))
+        _note_count(a_off, -1)
+
+    # ⑥ 实体本体
+    ent_a, _eb, _et = substrate_fields(sess)['entities']
+    rows = entity_rows(sess)
+    ent_removed = 0
+    for eid, a, b in rows:
+        if eid in ids:
+            edits.append((ent_a, a - 8, b - (a - 8), b'', 0))
+            ent_removed += 1
+    if ent_removed:
+        _note_count(ent_a, -ent_removed)
+
+    # ⑦ 计数：从"原值"算，而不是累加
+    count_writes = []
+    for count_off, delta in counts.items():
+        cur = struct.unpack_from('<Q', sess.buf, count_off)[0]
+        count_writes.append((count_off, struct.pack('<Q', cur + delta)))
+
+    apply_batch(sess, edits, patches + count_writes)
+    if verify_after:
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '删除后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    return sorted(ids)
