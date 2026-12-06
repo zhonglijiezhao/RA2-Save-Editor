@@ -72,6 +72,60 @@ def objects(sess):
         pmap = {f: (a, b, ft) for f, a, b, ft in pf}
         rx, _ = w.read_at(pmap['rx'][2], pmap['rx'][0])
         ry, _ = w.read_at(pmap['ry'][2], pmap['ry'][0])
+        # ★实体之间的引用（删除/体检都要用）：都在 seldom 里或旁路字段
+        #   · seldom.slave.owner：奴隶指向主人
+        #   · seldom.slave_manager.nodes[].slave：主人登记着它的奴隶
+        #   · passenger_role.transporter：乘客指向运载工具
+        #   · bunker.occupant：进驻者
+        #   · seldom.spawn_owner_id：谁生成的（航母/单位释放）
+        refs = {}
+        try:
+            sf, _se = w.struct_fields('Seldom', fmap['seldom'][0])
+            sm = {n: (a, b_, tt) for n, a, b_, tt in sf}
+            so = sm['slave'][0]
+            refs['slave_owner'] = (struct.unpack_from('<Q', sess.buf, so + 1)[0]
+                                   if sess.buf[so] else None)
+            sp = sm.get('spawn_owner_id')
+            if sp is not None:
+                refs['spawn_owner'] = (struct.unpack_from('<Q', sess.buf, sp[0] + 1)[0]
+                                       if sess.buf[sp[0]] else None)
+            mgr = sm.get('slave_manager')
+            nodes = []
+            if mgr is not None and sess.buf[mgr[0]]:
+                mf, _me = w.struct_fields('SlaveManager', mgr[0] + 1)
+                mm = {n: (a, b_, tt) for n, a, b_, tt in mf}
+                ns_off, ns_cnt, ns_el = None, 0, None
+                for n, a, b_, tt in mf:
+                    if n == 'nodes':
+                        ns_off = a
+                        break
+                if ns_off is not None:
+                    ns_cnt = struct.unpack_from('<Q', sess.buf, ns_off)[0]
+                    o2 = ns_off + 8
+                    for _k in range(ns_cnt):
+                        nf, o2 = w.struct_fields('SlaveNode', o2)
+                        nm = {n: (a, b_, tt) for n, a, b_, tt in nf}
+                        no = nm['slave'][0]
+                        if sess.buf[no]:
+                            nodes.append(struct.unpack_from('<Q', sess.buf, no + 1)[0])
+            refs['slave_nodes'] = nodes
+            pr = fmap['passenger_role'][0]
+            if sess.buf[pr]:
+                pf, _pe = w.struct_fields('PassengerRole', pr + 1)
+                pm = {n: (a, b_, tt) for n, a, b_, tt in pf}
+                to = pm['transporter'][0]
+                refs['transporter'] = (struct.unpack_from('<Q', sess.buf, to + 1)[0]
+                                       if sess.buf[to] else None)
+            bk = fmap['bunker'][0]
+            bf, _be = w.struct_fields('BunkerLinks', bk)
+            bm = {n: (a, b_, tt) for n, a, b_, tt in bf}
+            oc_off = bm['occupant'][0]
+            refs['bunker_occupant'] = (struct.unpack_from('<Q', sess.buf, oc_off + 1)[0]
+                                       if sess.buf[oc_off] else None)
+        except Exception:                                  # noqa: BLE001
+            refs = {'slave_owner': None, 'slave_nodes': [], 'transporter': None,
+                    'bunker_occupant': None, 'spawn_owner': None}
+
         # ★离地判定：`FootAirState.air_spatial_bucket` 是 opt<u16>，有值 = 在空中
         #   （悬停步兵/飞艇/浮空盘都靠这个标记，而不是占位列表）
         fa_a, _fa_b, fa_t = fmap['foot_air']
@@ -90,7 +144,12 @@ def objects(sess):
                 'owner_off': fmap['owner'][0], 'health_off': hmap['current'][0],
                 'rx_off': pmap['rx'][0], 'ry_off': pmap['ry'][0],
                 'airborne': airborne, 'foot_air_off': fa_a,
-                'passenger': passenger}
+                'passenger': passenger,
+                'slave_owner': refs.get('slave_owner'),
+                'slave_nodes': refs.get('slave_nodes') or [],
+                'transporter': refs.get('transporter'),
+                'bunker_occupant': refs.get('bunker_occupant'),
+                'spawn_owner': refs.get('spawn_owner')}
         out.append(item)
         by_cat[cat] = by_cat.get(cat, 0) + 1
     return out, by_cat

@@ -343,6 +343,19 @@ def check(sess, objects=None):
         if len(ls) > 1:
             problems.append('对象 %d 同时出现在显示层 %r' % (did, ls))
 
+    # ⑧ 实体之间的引用不能悬空（引擎 `EntityStore` 校验，实测报
+    #    `object N field slave.owner references missing EntityStore object M`）
+    for o in objects:
+        for field in ('slave_owner', 'transporter', 'bunker_occupant', 'spawn_owner'):
+            v = o.get(field)
+            if v is not None and v not in by_id:
+                problems.append('对象 %d（%s）的 %s 指向不存在的对象 %d（载入会被拒）'
+                                % (o['id'], o['type'], field, v))
+        for v in o.get('slave_nodes') or []:
+            if v not in by_id:
+                problems.append('对象 %d 的奴隶登记指向不存在的对象 %d（载入会被拒）'
+                                % (o['id'], v))
+
     stats = {'occupancy_cells': n_occ, 'raw_cells': n_raw, 'hidden_cells': n_hid,
              'air_cells': n_air, 'base_cells': n_base, 'objects': len(objects),
              'problems': len(problems), 'warnings': warnings}
@@ -1065,6 +1078,19 @@ def delete_object(sess, obj):
     cat = obj['cat']
     bit = {'Unit': BIT_VEHICLE, 'Structure': BIT_BUILDING,
            'Aircraft': BIT_OBJECT}.get(cat)
+    # ★先把"依赖它的对象"查出来：奴隶的 `slave.owner` 指向它，删了主人不处理，
+    #   引擎报 `field slave.owner references missing EntityStore object`（实测踩过）。
+    dependents = []
+    for o2 in _objects_cache(sess):
+        if o2.get('slave_owner') == eid:
+            dependents.append(o2)
+        elif o2.get('transporter') == eid or o2.get('bunker_occupant') == eid:
+            raise ValueError('对象 %d（%s）还载着/进驻着 %d，先把它放出来再删'
+                             % (eid, obj['type'], o2['id']))
+    for dep in dependents:
+        # 奴隶跟着主人一起删（先递归处理它自己的依赖，再删本体）
+        delete_object(sess, next(x for x in _objects_cache(sess) if x['id'] == dep['id']))
+
     cells = _cells_of(sess, eid)
     if not cells:
         # 空中单位 / 乘客：本来就不在占位列表里，只清槽位与本体
