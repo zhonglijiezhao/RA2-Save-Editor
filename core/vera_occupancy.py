@@ -570,13 +570,8 @@ def entity_field_offsets(sess, eid):
     ★为什么必须现场算：挪位/克隆会插入/删除字节，`vera_read.objects()` 里记下的绝对
     偏移立刻过期。拿过期偏移去写，就是把数据写到别人身上（还不会被任何校验发现）。
     """
-    info = sess.walker.locate(['sim', 'substrate', 'entities'])
-    ot = info['type']
-    o = info['start'] + 8
     w = sess.walker
-    for _ in range(info['count']):
-        key = struct.unpack_from('<Q', sess.buf, o)[0]
-        start = o + 8
+    for key, start, _end in entity_rows(sess):
         if key == eid:
             fields, _e = w.struct_fields('GameEntity', start)
             m = {n: (a, b, t) for n, a, b, t in fields}
@@ -591,23 +586,14 @@ def entity_field_offsets(sess, eid):
                 'health': hm['current'][0] - start,
                 'owner': m['owner'][0] - start,
             }
-        o = w._value(ot.a, o, 1)
-        o = w._value(ot.b, o, 1)
     raise ValueError('在 entities 里找不到对象 %d' % eid)
 
 
 def _entity_index(sess, eid):
     """在 `substrate.entities`（map<u64, GameEntity>）里找这个 id 是第几条。"""
-    info = sess.walker.locate(['sim', 'substrate', 'entities'])
-    ot = info['type']
-    o = info['start'] + 8
-    w = sess.walker
-    for i in range(info['count']):
-        key = struct.unpack_from('<Q', sess.buf, o)[0]
-        start = o + 8
+    for i, (key, start, _end) in enumerate(entity_rows(sess)):
         if key == eid:
             return i, start
-        o = w._value(ot.b, start, 1)
     return None, None
 
 
@@ -836,7 +822,7 @@ def clone_object(sess, obj, rx, ry):
     if obj['cat'] in ('Unit', 'Aircraft'):
         return clone_unit_fast(sess, obj, rx, ry)
     if obj['cat'] == 'Structure':
-        return clone_building(sess, obj, rx, ry)
+        return clone_building_fast(sess, obj, rx, ry)
     if obj['cat'] == 'Infantry':
         return clone_infantry(sess, obj, rx, ry)
     raise ValueError('%s 还不支持克隆（现在支持载具/建筑/步兵/飞机）' % obj['cat'])
@@ -844,13 +830,8 @@ def clone_object(sess, obj, rx, ry):
 
 def building_slot_offsets(sess, eid):
     """→ [(槽号, tag 相对偏移, 值相对偏移, 旧动画 id or None)]（相对实体起点）。"""
-    info = sess.walker.locate(['sim', 'substrate', 'entities'])
-    ot = info['type']
-    o = info['start'] + 8
     w = sess.walker
-    for _ in range(info['count']):
-        key = struct.unpack_from('<Q', sess.buf, o)[0]
-        start = o + 8
+    for key, start, _end in entity_rows(sess):
         if key == eid:
             fields, _e = w.struct_fields('GameEntity', start)
             m = {n: (a, b, t) for n, a, b, t in fields}
@@ -864,8 +845,6 @@ def building_slot_offsets(sess, eid):
                 out.append((slot, p - start, p + 1 - start, aid))
                 p = w._value(ft, p, 1)
             return out
-        o = w._value(ot.a, o, 1)
-        o = w._value(ot.b, start, 1)
     raise ValueError('entities 里找不到 %d' % eid)
 
 
@@ -2066,3 +2045,165 @@ def _cat_of(sess, eid):
             _CAT_CACHE.clear()
         _CAT_CACHE[ck] = hit
     return hit[1].get(eid)
+
+
+def _display_rows(sess):
+    """→ {层: [对象id...]}（内层用缓存偏移，不再逐个 locate）。"""
+    out = {}
+    for L in range(5):
+        a, n, _el = _sub_tuple_seq(sess, 'display', L)
+        o = a + 8
+        out[L] = [struct.unpack_from('<Q', sess.buf, o + 8 * k)[0] for k in range(n)]
+    return out
+
+
+def clone_building_fast(sess, obj, rx, ry, verify_after=True):
+    """克隆建筑：**一趟拼完**，连动画一起复制。
+
+    与 `clone_building` 语义一致（地基按模板形状、每格 0x80、hidden/base 照抄、
+    动画逐个复制并改 owner/坐标），但把所有追加攒成一批：
+      anims / 实体 / logic / display / 占位 / 原始位 / 隐形 / 基地预留 各只拼一次。
+    """
+    import vera_edit
+    if obj['cat'] != 'Structure':
+        raise ValueError('这不是建筑（%s）' % obj['cat'])
+    base = (obj['rx'], obj['ry'])
+    occ, _n = occupancy(sess)
+    cells = [(c, l) for c, items in occ.items() for (i, l) in items if i == obj['id']]
+    if not cells:
+        raise ValueError('建筑 %d 在占位格里没有登记（墙/装饰类不占格，不能克隆）'
+                         % obj['id'])
+    rel = [(c[0] - base[0], c[1] - base[1], l) for c, l in cells]
+    targets = []
+    for dx, dy, l in rel:
+        t = (rx + dx, ry + dy)
+        if occ.get(t):
+            raise ValueError('目标格 %s 已经有对象（地基放不下）' % (t,))
+        targets.append((t, l))
+
+    # ① 分配 id：建筑本体 + 每个要复制的动画
+    rows = entity_rows(sess)
+    cursor_off, _ce, _ct = sess.walker.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    next_id = max(max(r[0] for r in rows),
+                  struct.unpack_from('<Q', sess.buf, cursor_off)[0]) + 1
+    new_bid = next_id
+    next_id += 1
+    nat_off, _ne, nt = sess.walker.resolve(['sim', 'native_unique_ids'])
+    nat_value_off = None
+    next_native = None
+    if sess.buf[nat_off]:
+        f, _e = sess.walker.struct_fields('NativeUniqueIdCursor', nat_off + 1)
+        nm = {n: (a, b, tt) for n, a, b, tt in f}
+        nat_value_off = nm['value'][0]
+        next_native = struct.unpack_from('<I', sess.buf, nat_value_off)[0]
+
+    # ② 实体副本（id / 坐标）
+    src_row = next(r for r in rows if r[0] == obj['id'])
+    raw = bytearray(sess.buf[src_row[1]:src_row[2]])
+    fo = entity_field_offsets(sess, obj['id'])
+    struct.pack_into('<Q', raw, 0, new_bid)
+    struct.pack_into('<H', raw, fo['rx'], rx)
+    struct.pack_into('<H', raw, fo['ry'], ry)
+
+    # ③ 动画副本：逐个复制，改 id / native / owner / 坐标；槽位指回新动画
+    slots = building_slot_offsets(sess, obj['id'])
+    anims = anim_rows(sess)
+    disp = _display_rows(sess)
+    ddx, ddy = rx - base[0], ry - base[1]
+    anim_body = b''
+    disp_add = {L: [] for L in range(5)}
+    mapping = {}
+    for _sl, _t, rel_v, old_aid in slots:
+        if old_aid is None or old_aid not in anims:
+            continue
+        a0, b0 = anims[old_aid]
+        ab = bytearray(sess.buf[a0:b0])
+        f, _e = sess.walker.struct_fields('AnimObject', a0)
+        m = {n: (x, y, tt) for n, x, y, tt in f}
+        new_aid = next_id
+        next_id += 1
+        struct.pack_into('<Q', ab, 0, new_aid)
+        if nat_value_off is not None:
+            struct.pack_into('<i', ab, m['native_unique_id'][0] - a0, next_native)
+            next_native += 1
+        rel_w = m['world_coord'][0] - a0
+        wx, wy, wz = struct.unpack_from('<iii', ab, rel_w)
+        struct.pack_into('<iii', ab, rel_w, wx + ddx * 256, wy + ddy * 256, wz)
+        rel_o = m['owner_entity'][0] - a0
+        if sess.buf[m['owner_entity'][0]]:
+            struct.pack_into('<Q', ab, rel_o + 1, new_bid)
+        else:
+            ab = ab[:rel_o] + b'\x01' + struct.pack('<Q', new_bid) + ab[rel_o + 1:]
+        anim_body += struct.pack('<Q', new_aid) + bytes(ab)
+        mapping[old_aid] = new_aid
+        layer = next((L for L, ids in disp.items() if old_aid in ids), 2)
+        disp_add[layer].append(new_aid)
+    for _sl, _t, rel_v, old_aid in slots:
+        if old_aid is not None and old_aid in mapping:
+            struct.pack_into('<Q', raw, rel_v, mapping[old_aid])
+
+    # ④ 四张格网的追加内容
+    hidden_vals = grid_values(sess, 'hidden_occupation', 'cells')
+    base_vals = grid_values(sess, 'base_reservations', 'masks')
+    occ_add = b''
+    for (t, l) in targets:
+        occ_add += struct.pack('<HH', t[0], t[1]) + struct.pack('<Q', 1) + struct.pack('<QI', new_bid, l)
+    raw_add = b''
+    hid_add = b''
+    bas_add = b''
+    for (dx, dy, l), (t, _l2) in zip(rel, targets):
+        src_cell = (base[0] + dx, base[1] + dy)
+        raw_add += (struct.pack('<HH', t[0], t[1])
+                    + bytes([BIT_BUILDING if l == 0 else 0,
+                             BIT_BUILDING if l == 1 else 0, 0, 0]))
+        if src_cell in hidden_vals:
+            hid_add += struct.pack('<HH', t[0], t[1]) + hidden_vals[src_cell]
+        if src_cell in base_vals:
+            bas_add += struct.pack('<HH', t[0], t[1]) + base_vals[src_cell]
+
+    # ⑤ 各表末尾追加（每张表只拼一次）
+    def add_edit(seq_off, seq_end, n, body):
+        return (seq_off, seq_end, 0, body, n + 1) if body else None
+
+    l_off, l_n, _le = _sub_seq(sess, 'logic')
+    l_end = l_off + 8 + 8 * l_n
+    ent_a, _eb, _et = substrate_fields(sess)['entities']
+    ent_end = rows[-1][2] if rows else ent_a + 8
+    edits = []
+    edits.append((l_off, l_end, 0, struct.pack('<Q', new_bid), l_n + 1))
+    edits.append((ent_a, ent_end, 0, struct.pack('<Q', new_bid) + bytes(raw), len(rows) + 1))
+    # 显示层：[2] 放建筑本体，动画进它们原来所在的层
+    for L in range(5):
+        ids = list(disp_add[L])
+        if L == 2:
+            ids.append(new_bid)
+        if not ids:
+            continue
+        a, n, _el = _sub_tuple_seq(sess, 'display', L)
+        edits.append((a, a + 8 + 8 * n, 0, b''.join(struct.pack('<Q', v) for v in ids), n + len(ids)))
+    for grid, field, body in (('occupancy', 'cells', occ_add),
+                              ('raw_cell_occupation', 'cells', raw_add),
+                              ('hidden_occupation', 'cells', hid_add),
+                              ('base_reservations', 'masks', bas_add)):
+        if not body:
+            continue
+        off, _c, _x, grows = _seq_region(sess, grid, field)
+        edits.append((off, grows[-1][2] if grows else off + 8, 0, body,
+                      len(grows) + len(targets)))
+    if anim_body:
+        an_a, _ab, _at = substrate_fields(sess)['anims']
+        an_n = struct.unpack_from('<Q', sess.buf, an_a)[0]
+        an_end = an_a + 8
+        for aid, (a0, b0) in anims.items():
+            an_end = max(an_end, b0)
+        edits.append((an_a, an_end, 0, anim_body, an_n + len(mapping)))
+
+    patches = [(cursor_off, struct.pack('<Q', next_id))]
+    if nat_value_off is not None:
+        patches.append((nat_value_off, struct.pack('<I', next_native)))
+    apply_batch(sess, edits, patches)
+    if verify_after:
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '克隆建筑后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    return new_bid
