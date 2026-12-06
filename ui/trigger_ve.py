@@ -88,6 +88,8 @@ class VeraTriggerWindow(tk.Toplevel):
         tk.Button(sub, text='应用', width=6, command=self._apply_owner).pack(side='left')
         tk.Button(sub, text='全局 / 局部变量…', width=15,
                   command=self._open_vars).pack(side='left', padx=(12, 0))
+        tk.Button(sub, text='设为下级…', width=10,
+                  command=self._set_parent).pack(side='left', padx=(8, 0))
 
         body = tk.Frame(self, bg='#ffffff')
         body.pack(fill='both', expand=True, padx=12, pady=(8, 0))
@@ -235,6 +237,29 @@ class VeraTriggerWindow(tk.Toplevel):
             return
         self._after_change('所属方 → %s（还没写盘）'
                            % (vera_param.readable(owner) if owner else '（地图）'))
+
+    def _set_parent(self):
+        """把这条触发设为另一条触发的下级（`linked`）。
+
+        知识库（c14 §基本结构）：链是 Tag→FirstTrigger→NextTrigger…，整条链共用
+        一个标签；下级触发本来就不该有自己的标签，这是**正常形态**。
+        """
+        others = [t for t in vera_trigger.trigger_ids(self.sess) if t[1] != self.trig['id']]
+        if not others:
+            self._status('没有别的触发可以当上级', '#b45309')
+            return
+        dlg = _ParentDialog(self, others)
+        self.wait_window(dlg)
+        if dlg.result is None:
+            return
+        try:
+            vera_trigger.set_trigger_linked(self.sess, self.trig['index'], dlg.result)
+        except Exception as e:                            # noqa: BLE001
+            self._status('设不了：%s' % e, '#b91c1c')
+            return
+        self._tag_label = None
+        self._after_change('已设为 %s 的下级（还没写盘）'
+                           % next(t[1] for t in others if t[0] == dlg.result))
 
     def _open_vars(self):
         dlg = _VarsDialog(self, self.sess)
@@ -930,8 +955,10 @@ class TagsDialog(tk.Toplevel):
         tk.Entry(bar, textvariable=self.var_rep, width=6,
                  font=('Consolas', 9)).pack(side='left', padx=(4, 4))
         tk.Button(bar, text='应用', width=6, command=self._set_repeat).pack(side='left')
+        tk.Button(bar, text='删除标签', width=10,
+                  command=self._delete_tag).pack(side='right')
 
-        tk.Label(self, text='主触发只读：改它等于改 linked 链头，还会牵动其它标签的挂接，暂不开放',
+        tk.Label(self, text='主触发只读；删除标签会连带删掉它挂着的触发（引擎要求每条触发都得有标签父级）',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8),
                  anchor='w').pack(fill='x', padx=12)
 
@@ -1005,7 +1032,61 @@ class TagsDialog(tk.Toplevel):
         self._reload()
         self.lbl.config(text='repeat 已改（还没写盘）', fg='#1d4ed8')
 
+    def _delete_tag(self):
+        i = self._idx()
+        if i is None:
+            return
+        vals = self.tree.item(str(i), 'values')
+        trg = vera_trigger.tag_live_triggers(self.sess)
+        n_trig = next((len(t[3]) for t in trg if t[0] == i), 0)
+        if not messagebox.askyesno(
+                '删除标签',
+                '删掉标签「%s」？\n\n它挂着的 %d 条触发会**一起删掉** —— 引擎要求每条存活触发'
+                '都得有标签父级，只删标签会留下没爹的触发、载入直接拒。' % (vals[1], n_trig),
+                parent=self):
+            return
+        try:
+            vera_trigger.delete_tag(self.sess, i)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl.config(text='删不了：%s' % e, fg='#b91c1c')
+            return
+        self.changed = True
+        self._reload()
+        self.lbl.config(text='已删除标签（连带 %d 条触发），还没写盘' % n_trig, fg='#1d4ed8')
+
     def _close(self):
         if self.on_close:
             self.on_close(self.changed)
+        self.destroy()
+
+
+class _ParentDialog(tk.Toplevel):
+    """选一条"上级触发"。"""
+
+    def __init__(self, master, rows):
+        tk.Toplevel.__init__(self, master)
+        self.title('设为下级')
+        self.configure(bg='#ffffff')
+        self.transient(master)
+        self.resizable(False, False)
+        self.result = None
+        self.rows = rows
+        tk.Label(self, text='选择上级触发（本触发将挂到它的链上）', bg='#ffffff',
+                 fg='#374151', font=(FONT_UI, 9)).pack(anchor='w', padx=12, pady=(12, 4))
+        self.var = tk.StringVar()
+        self.cmb = ttk.Combobox(self, textvariable=self.var, width=40, state='readonly',
+                                values=['%s（定义 %d）' % (t[1], t[0]) for t in rows])
+        self.cmb.pack(padx=12, anchor='w')
+        if rows:
+            self.cmb.current(0)
+        bar = tk.Frame(self, bg='#ffffff')
+        bar.pack(fill='x', padx=12, pady=12)
+        tk.Button(bar, text='取消', width=8, command=self.destroy).pack(side='right')
+        tk.Button(bar, text='确定', width=8, command=self._ok).pack(side='right', padx=6)
+
+    def _ok(self):
+        i = self.cmb.current()
+        if i < 0:
+            return
+        self.result = self.rows[i][0]
         self.destroy()

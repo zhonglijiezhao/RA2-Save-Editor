@@ -1176,7 +1176,6 @@ def tag_live_triggers(sess, sc=None):
     return out
 
 
-# ---------------- 触发器：改 id / 所属方（都是变长字符串） ----------------
 # ---------------- 触发器：改 id / 所属方（变长字符串） ----------------
 def _tt_count_offset(sess):
     off, _e, _t = sess.walker.resolve(
@@ -1320,8 +1319,316 @@ def set_tag_repeat(sess, tag_index, repeat):
 
 
 def set_tag_main(sess, tag_index, trigger_index):
-    """把标签的主触发指向某个触发（None = 没有主触发），并顺手对齐分类注册表。"""
+    """改标签的主触发（链头）—— **只允许在"当前挂着的这组触发"里换头**。
+
+    ★为什么不许自由换：引擎要求「每条存活触发都必须有标签父级（或在删除队列里）」。
+      把标签指到另一条链上，原来挂着的触发立刻变成没爹的孩子 ⇒
+      `触发实例 N 没有标签父级` 直接拒载。所以这里先算新链能覆盖哪些触发，
+      覆盖不到全集就拒绝，并告诉调用方缺了谁。
+    """
+    sc = scan(sess)
+    tag = sc['tags'][tag_index]
+    cur = set(tag['triggers'])
+    live_of = {}
+    for i, lv in enumerate(sc['live_triggers']):
+        if lv is not None:
+            live_of.setdefault(lv['type_index'], []).append(i)
+    chain = (tag_chain(sc, trigger_index) if trigger_index is not None else [])
+    want = []
+    for d in reversed(chain):
+        cand = live_of.get(d)
+        if cand:
+            want.append(cand[0])
+    if set(want) != cur:
+        lost = cur - set(want)
+        raise ValueError(
+            '这样改会让 %d 条触发失去标签父级（当前挂 %d 条，新链只覆盖 %d 条%s）；'
+            '只能用同一条链里的触发当链头'
+            % (len(lost), len(cur), len(want),
+               ('，缺：' + '、'.join(map(str, sorted(lost)))) if lost else ''))
     _set_tag_main(sess, tag_index, trigger_index)
+    rebuild_tag_lists(sess)
     ensure_registry(sess)
     verify_all(sess, '改标签主触发')
     return trigger_index
+
+
+def rebuild_tag_lists(sess):
+    """按每条标签的 `TagType.trigger` 沿 `linked` 走链，重建所有 `LiveTag.triggers`。
+
+    链是"从最新到最旧"，引擎重绑时走完再反转 ⇒ 标签上挂的顺序是**反转后的链**。
+    返回冲突列表 [(活触发下标, 原属标签, 想抢的标签)]：同一条活触发不能挂两个标签，
+    先到先得，抢不到的不写（并报告）。
+    """
+    sc = scan(sess)
+    live_of = {}
+    for i, lv in enumerate(sc['live_triggers']):
+        if lv is not None:
+            live_of.setdefault(lv['type_index'], []).append(i)
+    claims = {}
+    conflicts = []
+    edits = []
+    for ti, tag in enumerate(sc['tags']):
+        if not tag:
+            continue
+        typ = (sc['tag_types'][tag['type_index']]
+               if tag['type_index'] < len(sc['tag_types']) else None)
+        chain = tag_chain(sc, typ['trigger']) if typ and typ['trigger'] is not None else []
+        want = []
+        for d in reversed(chain):
+            cand = live_of.get(d)
+            if not cand:
+                continue
+            lv_i = cand[0]
+            if lv_i in claims:
+                conflicts.append((lv_i, claims[lv_i], ti))
+                continue
+            claims[lv_i] = ti
+            want.append(lv_i)
+        if list(tag['triggers']) != want:
+            # ★body 只放**元素**：计数由 _edit_many 单独写（它按 count_off 写 u64）
+            body = b''.join(struct.pack('<Q', v) for v in want)
+            edits.append((tag['triggers_off'], tag['triggers_off'] + 8,
+                          8 * len(tag['triggers']), body, len(want)))
+    if edits:
+        _edit_many(sess, edits)
+        verify_all(sess, '重建标签挂接')
+    return conflicts
+
+
+def set_trigger_linked(sess, trigger_def, parent_def):
+    """把一条触发设为另一条触发的**下级**（`linked` 指向父触发）。
+
+    知识库（`RA2-Wiki/wiki/concepts/c14-触发系统运行机制.md` §基本结构）：
+      链是 `pTag->FirstTrigger->NextTrigger->…`，**整条链共用同一个标签**；
+      执行顺序与书写顺序相反，`FirstTrigger` 反而是链上最下级。
+      ⇒ 下级触发**不需要自己的标签**，它由上层标签覆盖（这是正常形态，不是错误）。
+    """
+    _set_linked(sess, trigger_def, parent_def)
+    rebuild_tag_lists(sess)
+    ensure_registry(sess)
+    verify_all(sess, '设置下级触发')
+    return parent_def
+
+
+def _defs_of_tag(sc, live_index):
+    """这个标签实例挂着哪些**定义**下标。"""
+    lv = sc['tags'][live_index] if live_index < len(sc['tags']) else None
+    if not lv:
+        return []
+    out = []
+    for live in lv['triggers']:
+        for i, lvv in enumerate(sc['live_triggers']):
+            if i == live and lvv:
+                out.append(lvv['type_index'])
+    return out
+
+
+def _covered_defs(sc):
+    """当前所有标签链覆盖到的定义下标集合。"""
+    out = set()
+    for lv in sc['tags']:
+        if not lv:
+            continue
+        typ = (sc['tag_types'][lv['type_index']]
+               if lv['type_index'] < len(sc['tag_types']) else None)
+        if typ and typ['trigger'] is not None:
+            out |= set(tag_chain(sc, typ['trigger']))
+    return out
+
+
+def delete_tag(sess, live_index, adopt_into=None, drop_empty_orphans=True):
+    """删掉一个标签 —— **不删触发**。
+
+    知识库：链上只保留最上级那一个标签、其余全删（防止"同一触发两个实例互相干扰"
+    导致所属方改不动）。删掉后它的触发本该由**上层标签**覆盖；如果它们没挂在任何
+    别的链上，就成了"没有标签父级"（引擎会拒载），此时：
+      · 给了 `adopt_into`（另一个标签实例下标）→ 把它们接到那个标签的链头上；
+      · 没给且**只剩一个别的标签** → 自动接到它上面；
+      · 否则抛错并列出会变孤儿的触发，让调用方先 `set_trigger_linked`。
+    """
+    sc = scan(sess)
+    if not (0 <= live_index < len(sc['tags'])) or sc['tags'][live_index] is None:
+        raise ValueError('标签实例 %d 不存在' % live_index)
+    tag = sc['tags'][live_index]
+    def_index = tag['type_index']
+    if not (0 <= def_index < len(sc['tag_types'])):
+        raise ValueError('标签实例 %d 的 type_index 越界' % live_index)
+    orphan_defs = _defs_of_tag(sc, live_index)
+
+    others = [i for i, lv in enumerate(sc['tags'])
+              if lv is not None and i != live_index]
+    if adopt_into is None and len(others) == 1:
+        adopt_into = others[0]
+
+    # ① 删两个元素（先删实例，再删定义）
+    vera_edit.remove_element(sess, _rt('tags'), live_index, check=False)
+    vera_edit.remove_element(sess, _rt('definitions', 'tag_types'), def_index,
+                             check=False)
+    verify_all(sess, '删标签元素')
+
+    # ② 剩下标签的 type_index 若 > 被删定义下标，全部 -1
+    sc = scan(sess)
+    for i, lv in enumerate(sc['tags']):
+        if lv is None or lv['type_index'] <= def_index:
+            continue
+        _poke(sess, [(lv['type_index_off'], struct.pack('<Q', lv['type_index'] - 1))])
+
+    # ③ 顺序表与三张分类表：去掉这个活下标，其余 > 它的都 -1
+    def _fix(values):
+        return [v - 1 if v > live_index else v for v in values if v != live_index]
+    sc = scan(sess)
+    _replace_u64_seq(sess, _rt('tag_order'), _fix(sc['tag_order']))
+    sc = scan(sess)
+    _replace_u64_seq(sess, _rt('logic_tags'), _fix(sc['logic_tags']))
+    sc = scan(sess)
+    _replace_u64_seq(sess, _rt('map_tags'), _fix(sc['map_tags']))
+    sc = scan(sess)
+    rows = [(hid, _fix(v)) for hid, v in sc['house_tags']]
+    rows = [(hid, v) for hid, v in rows if v]
+    _replace_house_tags(sess, rows)
+
+    # ④ 失去父级的触发：接到 adopt 标签的链头上（不删触发！）
+    sc = scan(sess)
+    covered = _covered_defs(sc)
+    orphans = [d for d in orphan_defs if d not in covered]
+    if orphans and adopt_into is not None:
+        if adopt_into >= len(sc['tags']) or sc['tags'][adopt_into] is None:
+            raise ValueError('adopt 标签 %d 不存在' % adopt_into)
+        adopt_def = sc['tags'][adopt_into]['type_index']
+        head = sc['tag_types'][adopt_def]['trigger']
+        for d in orphans:
+            _set_linked(sess, d, head)
+            head = d                       # 新接上去的成为最新链头
+        _set_tag_main(sess, adopt_into, head)
+        sc = scan(sess)
+        covered = _covered_defs(sc)
+        orphans = [d for d in orphan_defs if d not in covered]
+    # ⑤ 还是孤儿的：**空触发**（没有事件/动作）随标签一起删掉，因为它本来什么都不做；
+    #   有内容的触发则拒绝，让用户先用「设为下级」挂上去（原版就是这么组织的）。
+    if orphans and drop_empty_orphans:
+        keep = []
+        for oid in [sc['triggers'][d]['id'] for d in orphans if d < len(sc['triggers'])]:
+            cur = scan(sess)
+            t = next((x for x in cur['triggers'] if x['id'] == oid), None)
+            if t is not None and not t['events'] and not t['actions']:
+                delete_trigger(sess, t['index'])
+            else:
+                keep.append(oid)
+        sc = scan(sess)
+        orphans = [d for d in orphans if d < len(sc['triggers'])
+                   and sc['triggers'][d]['id'] in keep]
+    if orphans:
+        ids = [sc['triggers'][d]['id'] for d in orphans if d < len(sc['triggers'])]
+        raise ValueError('删掉这个标签会让 %d 条触发没有标签父级（%s）；'
+                         '先用「设为下级」把它们挂到别的触发上，再删'
+                         % (len(orphans), '、'.join(ids)))
+
+    rebuild_tag_lists(sess)
+    ensure_registry(sess)
+    verify_all(sess, '删标签')
+    return {'deleted_tag': live_index, 'adopted': adopt_into,
+            'orphans_fixed': len(orphan_defs) - len(orphans)}
+
+# ---------------- 触发器：改 id / 所属方（变长字符串） ----------------
+def _tt_count_offset(sess):
+    off, _e, _t = sess.walker.resolve(
+        ['sim', 'trigger_runtime', 'definitions', 'trigger_types'])
+    return off
+
+
+def _replace_trigger_element(sess, idx, new_raw, what='改触发定义'):
+    """把第 idx 条 TriggerType 的字节整段换掉（长度可变），只拼接一次。"""
+    sc = scan(sess)
+    t = sc['triggers'][idx]
+    _edit_many(sess, [(_tt_count_offset(sess), t['start'], t['end'] - t['start'],
+                       new_raw, len(sc['triggers']))])
+    verify_all(sess, what)
+
+
+def _trigger_bytes_and_fields(sess, idx):
+    sc = scan(sess)
+    t = sc['triggers'][idx]
+    f, _e = sess.walker.struct_fields('TriggerType', t['start'])
+    return t, {n: (a, b, tt) for n, a, b, tt in f}
+
+
+def set_trigger_id(sess, trig, new_id):
+    """改触发 ID（`TriggerType.id: str`，长度可变）。"""
+    if not new_id:
+        raise ValueError('触发 ID 不能空')
+    taken = {t for _i, t in trigger_ids(sess)}
+    if new_id in taken and new_id != trig['id']:
+        raise ValueError('触发 ID %r 已存在' % new_id)
+    idx = trig['index']
+    t, m = _trigger_bytes_and_fields(sess, idx)
+    raw = bytes(sess.buf[t['start']:t['end']])
+    ra, rb = m['id'][0] - t['start'], m['id'][1] - t['start']
+    new_raw = raw[:ra] + _str_blob(new_id) + raw[rb:]
+    _replace_trigger_element(sess, idx, new_raw, '改触发 ID')
+    trig['id'] = new_id
+    return new_id
+
+
+def set_trigger_owner(sess, trig, owner):
+    """改触发的所属方（`TriggerType.owner: opt<str>`；None = 地图/无归属）。"""
+    idx = trig['index']
+    t, m = _trigger_bytes_and_fields(sess, idx)
+    off = m['owner'][0]
+    rel = off - t['start']
+    present = bool(sess.buf[off])
+    if present:
+        ln = _u64(sess.buf, off + 1)
+        old_len = 1 + 8 + ln
+    else:
+        old_len = 1
+    blob = b'\x00' if owner is None else b'\x01' + _str_blob(owner)
+    raw = bytes(sess.buf[t['start']:t['end']])
+    new_raw = raw[:rel] + blob + raw[rel + old_len:]
+    _replace_trigger_element(sess, idx, new_raw, '改触发所属方')
+    trig['owner'] = owner
+    return owner
+
+
+# ---------------- 全局 / 局部变量（TriggerRuntime.globals_set / locals_set） ----------------
+_VAR_FIELD = {'globals': 'globals_set', 'locals': 'locals_set'}
+
+
+def _var_seq(sess, which):
+    """→ (计数偏移, 元素数)。元素是 u32，紧跟 8 字节计数之后。"""
+    path = ['sim', 'trigger_runtime', _VAR_FIELD[which]]
+    off, _e, _t = sess.walker.resolve(path)
+    return off, _u64(sess.buf, off)
+
+
+def variables(sess, which):
+    """→ [u32, ...]，`which` = 'globals' | 'locals'。"""
+    off, n = _var_seq(sess, which)
+    if not n:
+        return []
+    return list(struct.unpack_from('<%dI' % n, sess.buf, off + 8))
+
+
+def add_variable(sess, which, value):
+    off, n = _var_seq(sess, which)
+    _edit_many(sess, [(off, off + 8 + 4 * n, 0, struct.pack('<I', int(value)), n + 1)])
+    verify_all(sess, '加变量')
+    return n
+
+
+def set_variable(sess, which, i, value):
+    off, n = _var_seq(sess, which)
+    if not (0 <= i < n):
+        raise ValueError('变量下标 %d 越界（共 %d 个）' % (i, n))
+    _poke(sess, [(off + 8 + 4 * i, struct.pack('<I', int(value)))])
+
+
+def remove_variable(sess, which, i):
+    off, n = _var_seq(sess, which)
+    if not (0 <= i < n):
+        raise ValueError('变量下标 %d 越界（共 %d 个）' % (i, n))
+    _edit_many(sess, [(off, off + 8 + 4 * i, 4, b'', n - 1)])
+    verify_all(sess, '删变量')
+
+
+# ---------------- 标签属性（名字 / repeat / 主触发） ----------------
