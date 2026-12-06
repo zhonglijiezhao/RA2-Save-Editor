@@ -577,9 +577,6 @@ def clone_unit(sess, obj, rx, ry):
     new_id = max(max_id, cursor) + 1
 
     # 就地改副本：stable_id（第一个字段）+ 坐标。相对偏移现场算，不用缓存
-    # ★先把副本里的建筑动画槽清空，否则会和原建筑抢同一个动画 → 载入被拒
-    raw = bytearray(_strip_building_anims(sess, obj['id'], bytes(raw), e_start))
-
     fo = entity_field_offsets(sess, obj['id'])
     struct.pack_into('<Q', raw, 0, new_id)
     struct.pack_into('<H', raw, fo['rx'], rx)
@@ -663,7 +660,7 @@ def _copy_grid_entry(sess, grid, field, src_cell, dst_cell, size):
     return True
 
 
-def clone_building(sess, obj, rx, ry, copy_extras=True):
+def clone_building(sess, obj, rx, ry, copy_extras=True, clone_anims=True):
     """把一座建筑按**同样的地基形状**复制到 (rx,ry)（rx/ry = 新锚点，通常是左下角）。
 
     建筑跟载具的差别：
@@ -704,8 +701,22 @@ def clone_building(sess, obj, rx, ry, copy_extras=True):
     cursor = int.from_bytes(sess.buf[cursor_off:cursor_off + 8], 'little')
     new_id = max(max(o2['id'] for o2 in _all_ids(sess)), cursor) + 1
 
-    # ★先把副本里的建筑动画槽清空，否则会和原建筑抢同一个动画 → 载入被拒
-    raw = bytearray(_strip_building_anims(sess, obj['id'], bytes(raw), e_start))
+    # ★动画：两种做法
+    #   ① clone_anims=True（默认）：把每个动画**复制**一份（新 id / 新 owner / 坐标平移），
+    #      副本的槽指向新动画 —— 原建筑与新建筑各自独立，和玩家看到的"两座塔各转各的"一致；
+    #   ② clone_anims=False：把槽清空 —— 老办法，建筑能看见但没有装饰动画。
+    if clone_anims:
+        slots = building_slot_offsets(sess, obj['id'])
+        slot_map = {sl: aid for sl, _t, _v, aid in slots if aid is not None}
+        raw = bytearray(raw)
+        if slot_map:
+            mapping = _clone_anims(sess, obj['id'], new_id, slot_map,
+                                   rx - base[0], ry - base[1])
+            for sl, _t, rel_v, aid in slots:
+                if aid is not None and aid in mapping:
+                    struct.pack_into('<Q', raw, rel_v, mapping[aid])
+    else:
+        raw = bytearray(_strip_building_anims(sess, obj['id'], bytes(raw), e_start))
 
     fo = entity_field_offsets(sess, obj['id'])
     struct.pack_into('<Q', raw, 0, new_id)
@@ -755,6 +766,33 @@ def clone_object(sess, obj, rx, ry):
     if obj['cat'] == 'Aircraft':
         return clone_unit(sess, obj, rx, ry)
     raise ValueError('%s 还不支持克隆（现在支持载具/建筑/步兵/飞机）' % obj['cat'])
+
+
+def building_slot_offsets(sess, eid):
+    """→ [(槽号, tag 相对偏移, 值相对偏移, 旧动画 id or None)]（相对实体起点）。"""
+    info = sess.walker.locate(['sim', 'substrate', 'entities'])
+    ot = info['type']
+    o = info['start'] + 8
+    w = sess.walker
+    for _ in range(info['count']):
+        key = struct.unpack_from('<Q', sess.buf, o)[0]
+        start = o + 8
+        if key == eid:
+            fields, _e = w.struct_fields('GameEntity', start)
+            m = {n: (a, b, t) for n, a, b, t in fields}
+            art, _e2 = w.struct_fields('BuildingArt', m['building_art'][0])
+            am = {n: (a, b, t) for n, a, b, t in art}
+            a_off, _s1, a_t = am['anim_slots']
+            out = []
+            p = a_off
+            for slot, ft in enumerate(a_t.a):
+                aid = struct.unpack_from('<Q', sess.buf, p + 1)[0] if sess.buf[p] else None
+                out.append((slot, p - start, p + 1 - start, aid))
+                p = w._value(ft, p, 1)
+            return out
+        o = w._value(ot.a, o, 1)
+        o = w._value(ot.b, start, 1)
+    raise ValueError('entities 里找不到 %d' % eid)
 
 
 def _strip_building_anims(sess, eid, raw, e_start):
@@ -1240,3 +1278,104 @@ def _move_airborne(sess, obj, rx, ry):
         raise vera_walk.Desync(end, '挪空中单位后长度对不上（%d / %d）' % (end, len(sess.buf)))
     obj['rx'], obj['ry'] = rx, ry
     return rx, ry
+
+
+def _anim_layer(sess, aid):
+    """这个动画在哪个显示层（0..4）；找不到返回 None。"""
+    import struct as _st
+    w = sess.walker
+    for L in range(5):
+        info = w.locate(['sim', 'substrate', 'display', L])
+        n = _st.unpack_from('<Q', sess.buf, info['start'])[0]
+        o = info['start'] + 8
+        for k in range(n):
+            if _st.unpack_from('<Q', sess.buf, o + 8 * k)[0] == aid:
+                return L
+    return None
+
+
+def _clone_anims(sess, src_bid, new_bid, slot_map, dx, dy):
+    """把源建筑的动画**逐个复制**，返回 {旧动画id: 新动画id}。
+
+    ★动画是独立对象（`AnimObject`），里面有三个必须改的字段：
+      · `stable_id`：新 id（与实体共用一个 id 游标）；
+      · `owner_entity: opt<u64>`：指向**新的**建筑，否则引擎认为它属于原来那座；
+      · `world_coord: (i32,i32,i32)`：**绝对** lepton 坐标（256/格），按建筑位移平移。
+      另外 `native_unique_id` 取自 `sim.native_unique_ids` 游标，重复会撞校验。
+    """
+    import struct as _st
+    import vera_edit
+    if not slot_map:
+        return {}
+    cursor_off, _ce, _ct = sess.walker.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    next_id = _st.unpack_from('<Q', sess.buf, cursor_off)[0]
+    nat_off, _ne, nt = sess.walker.resolve(['sim', 'native_unique_ids'])
+    nat_tag = sess.buf[nat_off]
+    nat_value_off = None
+    if nat_tag:
+        f, _e = sess.walker.struct_fields('NativeUniqueIdCursor', nat_off + 1)
+        nm = {n: (a, b, tt) for n, a, b, tt in f}
+        nat_value_off = nm['value'][0]
+    next_native = (_st.unpack_from('<I', sess.buf, nat_value_off)[0]
+                   if nat_value_off is not None else None)
+
+    mapping = {}
+    for old_aid in sorted(set(slot_map.values())):
+        info = sess.walker.locate(['sim', 'substrate', 'anims'])
+        ot = info['type']
+        o = info['start'] + 8
+        raw = None
+        for _k in range(info['count']):
+            cur = _st.unpack_from('<Q', sess.buf, o)[0]
+            start = o + 8
+            if cur == old_aid:
+                f, _e = sess.walker.struct_fields('AnimObject', start)
+                m = {n: (a, b, tt) for n, a, b, tt in f}
+                end = sess.walker._value(ot.b, start, 1)
+                raw = bytearray(sess.buf[start:end])
+                break
+            o = sess.walker._value(ot.a, o, 1)
+            o = sess.walker._value(ot.b, start, 1)
+        if raw is None:
+            continue
+        new_aid = next_id
+        next_id += 1
+        _st.pack_into('<Q', raw, 0, new_aid)                      # stable_id
+        if nat_value_off is not None and next_native is not None:
+            rel = m['native_unique_id'][0] - start
+            _st.pack_into('<i', raw, rel, next_native)
+            next_native += 1
+        rel_w = m['world_coord'][0] - start
+        wx, wy, wz = _st.unpack_from('<iii', raw, rel_w)
+        _st.pack_into('<iii', raw, rel_w, wx + dx * 256, wy + dy * 256, wz)
+        # ★owner_entity 是 opt<u64>：None 占 1 字节、Some 占 9 字节。原来没 owner 时必须
+        #   **插进 8 个字节**（且放在最后做，否则后面的 world_coord 偏移全歪）。
+        rel_o = m['owner_entity'][0] - start
+        if sess.buf[m['owner_entity'][0]]:
+            _st.pack_into('<Q', raw, rel_o + 1, new_bid)
+        else:
+            raw = (raw[:rel_o] + b'\x01' + _st.pack('<Q', new_bid)
+                   + raw[rel_o + 1:])
+        vera_edit.insert_element(sess, ['sim', 'substrate', 'anims'],
+                                 sess.walker.locate(['sim', 'substrate', 'anims'])['count'],
+                                 _st.pack('<Q', new_aid) + bytes(raw), check=False)
+        layer = _anim_layer(sess, old_aid)
+        if layer is None:
+            layer = 2
+        vera_edit.insert_element(sess, ['sim', 'substrate', 'display', layer],
+                                 sess.walker.locate(['sim', 'substrate', 'display', layer])['count'],
+                                 _st.pack('<Q', new_aid), check=False)
+        mapping[old_aid] = new_aid
+
+    # 两个游标抬到用过的最大值之后
+    off2, _e2, _t2 = sess.walker.resolve(['sim', 'substrate', 'next_stable_object_id'])
+    buf = bytearray(sess.buf)
+    _st.pack_into('<Q', buf, off2, next_id)
+    if nat_value_off is not None and next_native is not None:
+        off3, _e3, _t3 = sess.walker.resolve(['sim', 'native_unique_ids'])
+        f2, _e4 = sess.walker.struct_fields('NativeUniqueIdCursor', off3 + 1)
+        nm2 = {n: (a, b, tt) for n, a, b, tt in f2}
+        _st.pack_into('<I', buf, nm2['value'][0], next_native)
+    sess.buf = bytes(buf)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+    return mapping

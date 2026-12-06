@@ -841,10 +841,18 @@ def t_clone_building():
     clone = next(o for o in got if o['id'] == new_id)
     assert clone['cat'] == 'Structure' and clone['type'] == b['type'], clone
     assert len(oc._cells_of(sess, new_id)) == len(cells), '地基格数对不上'
-    # ★克隆体不能继承模板的动画槽引用：引擎载入时"一个动画只能属于一座建筑"，
-    #   照抄引用会直接拒载（实测日志：animation 154 belongs to both ...）
-    refs = {k: v for k, v in oc.building_anim_refs(sess).items() if k[0] == new_id}
-    assert not refs, '克隆体还挂着动画：%r' % (refs,)
+    # ★动画必须**复制**出来，不能共用：引擎"一个动画只能属于一座建筑"，
+    #   照抄引用会直接拒载（实测日志：animation 154 belongs to both ...）。
+    #   现在做法：每个槽克隆一份动画（新 id / owner 指新建筑 / 坐标按建筑位移平移）。
+    src_refs = {k[1]: v for k, v in oc.building_anim_refs(sess).items() if k[0] == b['id']}
+    new_refs = {k[1]: v for k, v in oc.building_anim_refs(sess).items() if k[0] == new_id}
+    assert set(new_refs) == set(src_refs), '克隆体的槽位数量/编号不一致'
+    for slot, aid in new_refs.items():
+        assert aid != src_refs[slot], '槽 %d 还在用原建筑的动画 %d' % (slot, aid)
+        sx, sy, _a, _b = oc.anim_world_coord(sess, aid)
+        ox, oy, _c, _d = oc.anim_world_coord(sess, src_refs[slot])
+        assert sx - ox == (spot[0] - b['rx']) * 256, '动画 X 没按建筑位移平移'
+        assert sy - oy == (spot[1] - b['ry']) * 256, '动画 Y 没按建筑位移平移'
     prob, _st = oc.check(sess)
     assert not prob, prob[:3]
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
@@ -2073,10 +2081,18 @@ def t_clone_building():
     clone = next(o for o in got if o['id'] == new_id)
     assert clone['cat'] == 'Structure' and clone['type'] == b['type'], clone
     assert len(oc._cells_of(sess, new_id)) == len(cells), '地基格数对不上'
-    # ★克隆体不能继承模板的动画槽引用：引擎载入时"一个动画只能属于一座建筑"，
-    #   照抄引用会直接拒载（实测日志：animation 154 belongs to both ...）
-    refs = {k: v for k, v in oc.building_anim_refs(sess).items() if k[0] == new_id}
-    assert not refs, '克隆体还挂着动画：%r' % (refs,)
+    # ★动画必须**复制**出来，不能共用：引擎"一个动画只能属于一座建筑"，
+    #   照抄引用会直接拒载（实测日志：animation 154 belongs to both ...）。
+    #   现在做法：每个槽克隆一份动画（新 id / owner 指新建筑 / 坐标按建筑位移平移）。
+    src_refs = {k[1]: v for k, v in oc.building_anim_refs(sess).items() if k[0] == b['id']}
+    new_refs = {k[1]: v for k, v in oc.building_anim_refs(sess).items() if k[0] == new_id}
+    assert set(new_refs) == set(src_refs), '克隆体的槽位数量/编号不一致'
+    for slot, aid in new_refs.items():
+        assert aid != src_refs[slot], '槽 %d 还在用原建筑的动画 %d' % (slot, aid)
+        sx, sy, _a, _b = oc.anim_world_coord(sess, aid)
+        ox, oy, _c, _d = oc.anim_world_coord(sess, src_refs[slot])
+        assert sx - ox == (spot[0] - b['rx']) * 256, '动画 X 没按建筑位移平移'
+        assert sy - oy == (spot[1] - b['ry']) * 256, '动画 Y 没按建筑位移平移'
     prob, _st = oc.check(sess)
     assert not prob, prob[:3]
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
