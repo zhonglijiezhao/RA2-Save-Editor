@@ -1064,9 +1064,8 @@ def delete_object(sess, obj, verify_after=True):
     ★80MB 档上老路径每个对象 60 秒起步、级联删 5 个奴隶要 336 秒；
       快路径把所有删除攒成一次拼接，实测 8.3 秒（含 2 个奴隶的级联）。
     """
-    if obj['cat'] in ('Unit', 'Aircraft', 'Infantry'):
-        return delete_object_fast(sess, obj, verify_after=verify_after)
-    return delete_object_slow(sess, obj, verify_after=verify_after)
+    # 全类别都走"一趟拼完"（建筑多清 hidden/base 两本账，已在快路径里处理）
+    return delete_object_fast(sess, obj, verify_after=verify_after)
 
 
 def delete_object_slow(sess, obj, verify_after=True):
@@ -1292,7 +1291,7 @@ def move_object(sess, obj, rx, ry, verify_after=True):
         # ★一趟拼完（原路径每次拼接都重建 walker，80MB 上要 33 秒）
         return move_unit_fast(sess, obj, rx, ry, verify_after=verify_after)
     if obj['cat'] == 'Structure':
-        return move_building(sess, obj, rx, ry, verify_after=verify_after)
+        return move_building_fast(sess, obj, rx, ry, verify_after=verify_after)
     raise ValueError('%s 还不支持挪位（现在支持载具/建筑/飞机；悬停步兵见 air_slots）'
                      % obj['cat'])
 
@@ -1530,6 +1529,7 @@ def _sub_tuple_seq(sess, name, index):
 def _sub_map(sess, name):
     """substrate 里某个 `map<K,V>` 字段的（计数偏移, 元素数, K, V）。"""
     a, _b, t = substrate_fields(sess)[name]
+    t = _unwrap_type(sess, t)
     n = struct.unpack_from('<Q', sess.buf, a)[0]
     return a, n, t.a, t.b
 
@@ -1793,6 +1793,13 @@ def delete_object_fast(sess, obj, verify_after=True):
                              % (o2.get('transporter') or o2.get('bunker_occupant'),
                                 o2['type'], o2['id']))
     ids = set(todo)
+    # 建筑占的格子（删它自己的格子时用；载具/步兵这里为空）
+    my_cells = {c for c, items in occupancy(sess)[0].items()
+                for (i, _l) in items if i in ids}
+    cat_of_all = {o['id']: o['cat'] for o in objs}
+    if any(cat_of_all.get(i) == 'Structure' for i in ids):
+        my_cells = {c for c, items in occupancy(sess)[0].items()
+                    for (i, _l) in items if i in ids}
 
     edits = []
     patches = []
@@ -1855,6 +1862,14 @@ def delete_object_fast(sess, obj, verify_after=True):
         if removed:
             _note_count(a, -removed)
 
+    # ④b 建筑的隐形 / 基地预留：把它占的格子整条删掉
+    for grid, field in (('hidden_occupation', 'cells'), ('base_reservations', 'masks')):
+        g_off, _gc, _gx, g_rows = _seq_region(sess, grid, field)
+        for key, a, b, _i in g_rows:
+            if key in my_cells:
+                edits.append((g_off, a - 4, b - (a - 4), b'', 0))
+                _note_count(g_off, -1)
+
     # ⑤ 空中槽位
     a_off, a_cnt, _ax, a_rows = _seq_region(sess, 'air_slots', 'cells')
     air_hits = [(k, a, b) for k, a, b, _i in a_rows if struct.unpack_from('<Q', sess.buf, a)[0] in ids]
@@ -1885,3 +1900,169 @@ def delete_object_fast(sess, obj, verify_after=True):
         if end != len(sess.buf):
             raise vera_walk.Desync(end, '删除后长度对不上（%d / %d）' % (end, len(sess.buf)))
     return sorted(ids)
+
+
+# ---------------- 建筑快路径用的缓存读取 ----------------
+
+def _unwrap_type(sess, t):
+    """把 `name → newtype/alias` 这层壳脱掉，拿到真正的 map/seq 类型。"""
+    sch = sess.schema
+    for _ in range(8):
+        if t.kind == 'name':
+            sh = sch.structs.get(t.a)
+            if sh is not None and sh[0] in ('newtype', 'alias'):
+                t = sh[1]
+                continue
+            return t
+        if t.kind in ('newtype', 'alias'):
+            t = t.a
+            continue
+        return t
+    return t
+
+_ANIM_CACHE = {}
+
+
+def anim_rows(sess):
+    """→ {动画id: (值起, 值止)}，缓存。建筑挪位要平移动画坐标，逐个 locate 太贵。"""
+    ck = id(sess.walker)
+    hit = _ANIM_CACHE.get(ck)
+    if hit is not None:
+        return hit[1]
+    a, _b, t = substrate_fields(sess)['anims']
+    t = _unwrap_type(sess, t)                  # AnimStore → map<u64,AnimObject>
+    n = struct.unpack_from('<Q', sess.buf, a)[0]
+    o = a + 8
+    out = {}
+    for _ in range(n):
+        aid = struct.unpack_from('<Q', sess.buf, o)[0]
+        start = o + 8
+        o = sess.walker._value(t.b, start, 1)
+        out[aid] = (start, o)
+    if len(_ANIM_CACHE) > 4:
+        _ANIM_CACHE.clear()
+    _ANIM_CACHE[ck] = (sess.walker, out)
+    return out
+
+
+def grid_values(sess, grid, field):
+    """→ {格子: 值的原始字节}（按文件顺序），用于整段重建 body。"""
+    out = {}
+    for key, a, b, _i in _ordered_cells(sess, grid, field):
+        out[key] = bytes(sess.buf[a:b])
+    return out
+
+
+def _body_from_values(vals):
+    return b''.join(struct.pack('<HH', c[0], c[1]) + v for c, v in vals.items())
+
+
+def move_building_fast(sess, obj, rx, ry, verify_after=True):
+    """整座建筑挪位：地基整体平移，一趟拼完（占位/原始位/隐形/预留/坐标/动画）。"""
+    import vera_edit
+    if obj['cat'] != 'Structure':
+        raise ValueError('这不是建筑（%s）' % obj['cat'])
+    base = (obj['rx'], obj['ry'])
+    if base == (rx, ry):
+        return rx, ry
+    occ, _n = occupancy(sess)
+    cells = [(c, l) for c, items in occ.items() for (i, l) in items if i == obj['id']]
+    if not cells:
+        raise ValueError('建筑 %d 在占位格里没有登记' % obj['id'])
+    rel = [(c[0] - base[0], c[1] - base[1], l) for c, l in cells]
+    for dx, dy, _l in rel:
+        t = (rx + dx, ry + dy)
+        if occ.get(t):
+            raise ValueError('目标格 %s 已经有对象（地基放不下）' % (t,))
+
+    # ① 占位表整段重建
+    new_occ = {}
+    for c, items in occ.items():
+        keep = [(i, l) for (i, l) in items if i != obj['id']]
+        if keep:
+            new_occ[c] = keep
+    for dx, dy, l in rel:
+        new_occ.setdefault((rx + dx, ry + dy), []).append((obj['id'], l))
+
+    # ② 原始位表整段重建（旧格清 0x80 除非还有别的建筑）
+    raw_vals = grid_values(sess, 'raw_cell_occupation', 'cells')
+    struct_left = {}
+    for c, items in new_occ.items():
+        struct_left[c] = any(_cat_of(sess, i) == 'Structure' for i, _l in items)
+    for c, l in cells:
+        if c in raw_vals:
+            v = bytearray(raw_vals[c])
+            idx = 0 if l == 0 else 1
+            if not struct_left.get(c):
+                v[idx] = v[idx] & ~BIT_BUILDING & 0xFF
+            raw_vals[c] = bytes(v)
+    for dx, dy, l in rel:
+        t = (rx + dx, ry + dy)
+        v = bytearray(raw_vals.get(t, b'\x00\x00\x00\x00'))
+        v[0 if l == 0 else 1] = v[0 if l == 0 else 1] | BIT_BUILDING
+        raw_vals[t] = bytes(v)
+
+    # ③ 隐形 / 基地预留：把老格的值搬到新格
+    extras = {}
+    for grid, field in (('hidden_occupation', 'cells'), ('base_reservations', 'masks')):
+        vals = grid_values(sess, grid, field)
+        extra = {c: vals[c] for c, _l in cells if c in vals}
+        for c, _l in cells:
+            vals.pop(c, None)
+        for dx, dy, _l in rel:
+            src = (base[0] + dx, base[1] + dy)
+            if src in extra:
+                vals[(rx + dx, ry + dy)] = extra[src]
+        extras[grid] = vals
+
+    edits = []
+    occ_off, _oc, _ox, occ_rows = _seq_region(sess, 'occupancy', 'cells')
+    edits.append((occ_off, occ_off + 8, occ_rows[-1][2] - (occ_off + 8) if occ_rows else 0,
+                  _occ_body(new_occ), len(new_occ)))
+    for grid, field, vals in (('raw_cell_occupation', 'cells', raw_vals),
+                              ('hidden_occupation', 'cells', extras['hidden_occupation']),
+                              ('base_reservations', 'masks', extras['base_reservations'])):
+        off, _c, _x, rows = _seq_region(sess, grid, field)
+        edits.append((off, off + 8, rows[-1][2] - (off + 8) if rows else 0,
+                      _body_from_values(vals), len(vals)))
+
+    # ④ 实体坐标 + 动画坐标（等长原位改）
+    patches = []
+    fo = entity_field_offsets(sess, obj['id'])
+    patches.append((fo['start'] + fo['rx'], struct.pack('<H', rx)))
+    patches.append((fo['start'] + fo['ry'], struct.pack('<H', ry)))
+    ddx, ddy = rx - base[0], ry - base[1]
+    anims = {aid for (bid, _s), aid in building_anim_refs(sess).items() if bid == obj['id']}
+    if anims:
+        rows = anim_rows(sess)
+        for aid in anims:
+            if aid not in rows:
+                continue
+            start, _end = rows[aid]
+            f, _e = sess.walker.struct_fields('AnimObject', start)
+            m = {n: (a, b, tt) for n, a, b, tt in f}
+            wx, wy, wz = struct.unpack_from('<iii', sess.buf, m['world_coord'][0])
+            patches.append((m['world_coord'][0],
+                            struct.pack('<iii', wx + ddx * 256, wy + ddy * 256, wz)))
+
+    apply_batch(sess, edits, patches)
+    if verify_after:
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '挪建筑后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    obj['rx'], obj['ry'] = rx, ry
+    return rx, ry
+
+
+_CAT_CACHE = {}
+
+
+def _cat_of(sess, eid):
+    ck = id(sess.walker)
+    hit = _CAT_CACHE.get(ck)
+    if hit is None or hit[0] != ck:
+        hit = (ck, {o['id']: o['cat'] for o in _objects_cache(sess)})
+        if len(_CAT_CACHE) > 4:
+            _CAT_CACHE.clear()
+        _CAT_CACHE[ck] = hit
+    return hit[1].get(eid)
