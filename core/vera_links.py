@@ -331,6 +331,26 @@ def detach(sess, passenger, cell=None):
 
     patches = []
     fo = oc.entity_field_offsets(sess, pid)
+    # ★★★必须清 `lifecycle.in_limbo` 并置 `cell_marked`：
+    #   在车里的乘客是"limbo 状态"（不在世界），引擎既不画也不让它被选中。
+    #   玩家实测：只清挂接、不改这两个标志 ⇒ 车空了但 9 个 E1 一个都找不到。
+    try:
+        ef, _x = sess.walker.struct_fields('GameEntity', fo['start'])
+        em = {n: (a, b, t) for n, a, b, t in ef}
+        lf, _x2 = sess.walker.struct_fields('ObjectLifecycle', em['lifecycle'][0])
+        lm = {n: (a, b, t) for n, a, b, t in lf}
+        patches.append((lm['in_limbo'][0], b'\x00'))
+        patches.append((lm['cell_marked'][0], b'\x01'))
+        # 任务号：在车里常是 "Enter(7)/滚回"，出来以后应当"守卫(5)"，
+        # 否则一卸车就往别处跑，玩家会以为放错地方了。
+        mo = em.get('mission')
+        if mo is not None:
+            moff = mo[0]
+            cur = struct.unpack_from('<i', sess.buf, moff)[0]
+            if cur != 5:
+                patches.append((moff, struct.pack('<i', 5)))
+    except Exception:                                  # noqa: BLE001
+        pass
     patches.append((fo['start'] + fo['rx'], struct.pack('<H', cell[0])))
     patches.append((fo['start'] + fo['ry'], struct.pack('<H', cell[1])))
     lvl = oc.terrain_level_at(sess, cell[0], cell[1])
