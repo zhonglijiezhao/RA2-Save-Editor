@@ -2563,6 +2563,31 @@ def t_obj_fields():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_delete_many():
+    """批量删除：一次拼接删 N 个（不是循环调单删）。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    vs = [o for o in objs if o['cat'] == 'Unit' and not o.get('airborne')
+          and not o.get('slave_owner')][:4]
+    if len(vs) < 2:
+        raise SkipTest('样本里可删的载具不够')
+    n0 = len(objs)
+    ids = oc.delete_many(sess, vs, verify_after=False)
+    assert all(o['id'] in ids for o in vs)
+    assert len(vera_read.objects(sess)[0]) == n0 - len(vs)
+    assert not oc.check(sess)[0], oc.check(sess)[0][:2]
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2614,6 +2639,7 @@ def run():
         ('路径点表（可选）', t_waypoints),
         ('阵营四项 + 可见区域（可选）', t_house_fields),
         ('对象 朝向/任务/精英/冻结（可选）', t_obj_fields),
+        ('批量删除（可选）', t_delete_many),
     ]
     for name, fn in tests:
         check(name, fn)

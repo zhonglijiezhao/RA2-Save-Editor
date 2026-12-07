@@ -226,6 +226,39 @@ class VeraSaveWindow(tk.Toplevel):
         self.lbl_obj = tk.Label(parent, text='正在解析…', bg='#ffffff', fg='#6b7280',
                                 font=(FONT_UI, 9), anchor='w')
         self.lbl_obj.pack(fill='x', padx=2, pady=(8, 6))
+        fbar = tk.Frame(parent, bg='#ffffff')
+        fbar.pack(fill='x', padx=2, pady=(0, 4))
+        tk.Label(fbar, text='筛选', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_q = tk.StringVar()
+        e = tk.Entry(fbar, textvariable=self.var_q, width=18, font=(FONT_UI, 9))
+        e.pack(side='left', padx=(4, 6))
+        e.bind('<Return>', lambda _e: self._apply_filter())
+        self.var_qcat = tk.StringVar(value='全部')
+        ttk.Combobox(fbar, textvariable=self.var_qcat, width=6, state='readonly',
+                     values=['全部', '载具', '步兵', '建筑', '飞机']).pack(side='left')
+        tk.Label(fbar, text='  X', bg='#ffffff', fg='#6b7280',
+                 font=(FONT_UI, 8)).pack(side='left')
+        self.var_qx0, self.var_qx1 = tk.StringVar(), tk.StringVar()
+        tk.Entry(fbar, textvariable=self.var_qx0, width=4,
+                 font=('Consolas', 9)).pack(side='left', padx=(3, 1))
+        tk.Label(fbar, text='..', bg='#ffffff', fg='#6b7280').pack(side='left')
+        tk.Entry(fbar, textvariable=self.var_qx1, width=4,
+                 font=('Consolas', 9)).pack(side='left', padx=(1, 4))
+        tk.Label(fbar, text='Y', bg='#ffffff', fg='#6b7280',
+                 font=(FONT_UI, 8)).pack(side='left')
+        self.var_qy0, self.var_qy1 = tk.StringVar(), tk.StringVar()
+        tk.Entry(fbar, textvariable=self.var_qy0, width=4,
+                 font=('Consolas', 9)).pack(side='left', padx=(3, 1))
+        tk.Label(fbar, text='..', bg='#ffffff', fg='#6b7280').pack(side='left')
+        tk.Entry(fbar, textvariable=self.var_qy1, width=4,
+                 font=('Consolas', 9)).pack(side='left', padx=(1, 6))
+        tk.Button(fbar, text='筛选', width=6, command=self._apply_filter).pack(side='left')
+        tk.Button(fbar, text='清除', width=6, command=self._clear_filter).pack(side='left', padx=4)
+        self.lbl_q = tk.Label(fbar, text='', bg='#ffffff', fg='#6b7280',
+                              font=(FONT_UI, 8))
+        self.lbl_q.pack(side='left', padx=6)
+
         wrap = tk.Frame(parent, bg='#e5e7eb')
         wrap.pack(fill='both', expand=True, padx=2, pady=(0, 6))
         cols = ('cat', 'type', 'owner', 'pos', 'hp', 'face', 'mis', 'vet', 'frz', 'id')
@@ -444,9 +477,50 @@ class VeraSaveWindow(tk.Toplevel):
                 '✓' if it.get('is_human') else '✗',
                 '0x%X' % it['credits_off']))
 
+    def _obj_match(self, o):
+        """筛选条件：关键字（类型/阵营，不区分大小写）+ 类别 + 坐标区间。"""
+        q = self.var_q.get().strip().lower()
+        if q and q not in str(o.get('type', '')).lower() \
+                and q not in str(o.get('owner', '')).lower():
+            return False
+        cat = self.var_qcat.get()
+        if cat and cat != '全部':
+            want = {'载具': 'Unit', '步兵': 'Infantry', '建筑': 'Structure',
+                    '飞机': 'Aircraft'}[cat]
+            if o['cat'] != want:
+                return False
+        for lo_key, hi_key, val in (('var_qx0', 'var_qx1', o['rx']),
+                                    ('var_qy0', 'var_qy1', o['ry'])):
+            lo = getattr(self, 'var_qx0' if lo_key == 'var_qx0' else 'var_qy0')
+            hi = getattr(self, 'var_qx1' if lo_key == 'var_qx0' else 'var_qy1')
+            try:
+                if lo.get().strip() and val < int(lo.get()):
+                    return False
+                if hi.get().strip() and val > int(hi.get()):
+                    return False
+            except ValueError:
+                pass
+        return True
+
+    def _apply_filter(self):
+        self._fill_objects(getattr(self, '_cats', {}))
+        shown = len(self.tree_obj.get_children())
+        self.lbl_q.config(text='显示 %d / %d' % (shown, len(self.objects)))
+
+    def _clear_filter(self):
+        self.var_q.set('')
+        self.var_qcat.set('全部')
+        for v in (self.var_qx0, self.var_qx1, self.var_qy0, self.var_qy1):
+            v.set('')
+        self._fill_objects(getattr(self, '_cats', {}))
+        self.lbl_q.config(text='')
+
     def _fill_objects(self, cats):
+        self._cats = cats
         self.tree_obj.delete(*self.tree_obj.get_children())
         for i, o in enumerate(self.objects):
+            if not self._obj_match(o):
+                continue
             self.tree_obj.insert('', 'end', iid=str(i), values=(
                 CAT_TEXT.get(o['cat'], o['cat']), o['type'], o['owner'],
                 '(%d,%d)' % (o['rx'], o['ry']), o['health'],
@@ -697,31 +771,42 @@ class VeraSaveWindow(tk.Toplevel):
                                % (o['type'], new_id, rx, ry), fg='#1d4ed8')
 
     def _delete_obj(self):
-        """删除选中的对象：占位/位掩码/业主槽/logic/display/本体 全拆。
+        """删除选中的对象（可多选）：占位/位掩码/业主槽/logic/display/本体 全拆。
 
+        ★多选时走 `delete_many`：一次拼接把 N 个（连同奴隶）删完，
+          不是循环调用（80MB 上逐个删要 8 秒/个）。
         ⚠ 如果它还挂在作战小队、进驻、武器目标里，本工具查不到 —— 载入时引擎可能报
         "引用缺失"。所以默认要确认，并且**先另存为**再进游戏试。
         """
         if not self.sess:
             return
-        o = self._obj_at()
-        if o is None:
+        sel = self.tree_obj.selection()
+        if not sel:
             return
+        objs = [self.objects[int(i)] for i in sel]
+        brief = '\n'.join('· %s（实体 %d）@(%d,%d)'
+                          % (o['type'], o['id'], o['rx'], o['ry']) for o in objs[:8])
+        if len(objs) > 8:
+            brief += '\n… 共 %d 个' % len(objs)
         if not messagebox.askyesno(
                 '删除对象',
-                '删掉 %s（实体 %d）@(%d,%d)？\n\n会拆掉占位登记、位掩码、logic、display 与本体。\n'
-                '如果它属于某个作战小队/正在进驻，引擎载入可能报"引用缺失"。'
-                % (o['type'], o['id'], o['rx'], o['ry']), parent=self):
+                '删掉这 %d 个对象？\n\n%s\n\n会拆掉占位登记、位掩码、logic、display 与本体；'
+                '带奴隶的会把奴隶一起删。\n'
+                '如果它们属于某个作战小队/正在进驻，引擎载入可能报"引用缺失"。'
+                % (len(objs), brief), parent=self):
             return
+        o = objs[0]
         try:
-            vera_occupancy.delete_object(self.sess, o)
+            ids = vera_occupancy.delete_many(self.sess, objs)
         except Exception as e:                            # noqa: BLE001
             self.lbl_status.config(text='删不了：%s' % e, fg='#b91c1c')
             return
         self.dirty = True
         self._refresh_all()
-        self.lbl_status.config(text='已删除 %s（实体 %d）；还没写盘'
-                               % (o['type'], o['id']), fg='#1d4ed8')
+        self.lbl_status.config(
+            text='已删除 %d 个对象（含奴隶共 %d 个实体：%s）；还没写盘'
+                 % (len(objs), len(ids), '、'.join(str(i) for i in ids[:8])),
+            fg='#1d4ed8')
 
     # ---------------- 触发改值 ----------------
     def _on_trig_pick(self, _ev=None):

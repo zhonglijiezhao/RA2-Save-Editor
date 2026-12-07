@@ -1759,18 +1759,31 @@ def clone_unit_fast(sess, obj, rx, ry, verify_after=True):
     return new_id
 
 
+def delete_many(sess, objs, verify_after=True):
+    """批量删除（**一趟拼完**）：把 N 个对象连同它们的奴隶一起删。
+
+    ★为什么不是循环调 `delete_object_fast`：每次都要重解一遍占位表（80MB 上 8 秒），
+      删 20 个就是 160 秒。这里一次收齐、一次拼接。
+    """
+    return _delete_set(sess, [o['id'] for o in objs], verify_after=verify_after)
+
+
 def delete_object_fast(sess, obj, verify_after=True):
     """删对象（含级联删奴隶）：**一趟拼完**。
 
     收集所有要删的"行"（占位登记 / 原始位 / logic / 五个显示层 / 空中槽位 / 实体本体），
     全部按偏移从大到小一次性删掉，最后统一改各表计数。
     """
+    return _delete_set(sess, [obj['id']], verify_after=verify_after)
+
+
+def _delete_set(sess, root_ids, verify_after=True):
     import vera_edit
     objs = _objects_cache(sess)
     by_id = {o['id']: o for o in objs}
-    # ① 收集：自己 + 所有 slave_owner 指向自己的（递归）
-    todo = {obj['id']: obj}
-    frontier = [obj['id']]
+    # ① 收集：给定的一批 + 所有 slave_owner 指向它们的（递归）
+    todo = {i: by_id[i] for i in root_ids if i in by_id}
+    frontier = list(todo)
     while frontier:
         cur = frontier.pop()
         for o2 in objs:
