@@ -317,10 +317,17 @@ def detach(sess, passenger, cell=None):
     edits.append((raw_off, raw_rows[-1][2] if raw_rows else raw_off + 8, 0,
                   struct.pack('<HH', cell[0], cell[1]) + bytes([bit, 0, 0, 0]),
                   len(raw_rows) + 1))
+    # logic / 显示层：**已经在了就别重复追加**（重复会让引擎的显示层校验变脏）
     l_off, l_n, _le = oc._sub_seq(sess, 'logic')
-    edits.append((l_off, l_off + 8 + 8 * l_n, 0, struct.pack('<Q', pid), l_n + 1))
+    in_logic = any(struct.unpack_from('<Q', sess.buf, l_off + 8 + 8 * k)[0] == pid
+                   for k in range(l_n))
+    if not in_logic:
+        edits.append((l_off, l_off + 8 + 8 * l_n, 0, struct.pack('<Q', pid), l_n + 1))
     d_off, d_n, _de = oc._sub_tuple_seq(sess, 'display', 2)
-    edits.append((d_off, d_off + 8 + 8 * d_n, 0, struct.pack('<Q', pid), d_n + 1))
+    in_disp = any(struct.unpack_from('<Q', sess.buf, d_off + 8 + 8 * k)[0] == pid
+                  for k in range(d_n))
+    if not in_disp:
+        edits.append((d_off, d_off + 8 + 8 * d_n, 0, struct.pack('<Q', pid), d_n + 1))
 
     patches = []
     fo = oc.entity_field_offsets(sess, pid)
