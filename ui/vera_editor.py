@@ -130,6 +130,9 @@ class VeraSaveWindow(tk.Toplevel):
         self.tab_team = tk.Frame(self.nb, bg='#ffffff')
         self._build_teams(self.tab_team)
         self.nb.add(self.tab_team, text='作战小队')
+        self.tab_link = tk.Frame(self.nb, bg='#ffffff')
+        self._build_links(self.tab_link)
+        self.nb.add(self.tab_link, text='挂接')
         self.nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
         self._build_money(self.tab_money)
         self._build_objects(self.tab_obj)
@@ -283,6 +286,85 @@ class VeraSaveWindow(tk.Toplevel):
         self.txt_team.pack(fill='x', padx=2, pady=(4, 6))
         self.txt_team.insert('1.0', '（选中一支小队，这里显示特遣成员与动作脚本）')
 
+    # ---- 页签 5：挂接（乘客 / 进驻）----
+    def _build_links(self, parent):
+        tk.Label(parent, text='运载工具与它载着的乘客（`passenger_role` 两端：'
+                              '乘客 `role=Inside`、运载工具 `cargo.passengers`）。'
+                              '「放出来」= 清链接 + 落到车旁的空格。',
+                 bg='#ffffff', fg='#6b7280', font=(FONT_UI, 8), justify='left',
+                 wraplength=760).pack(anchor='w', padx=2, pady=(8, 6))
+        wrap = tk.Frame(parent, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True, padx=2)
+        self.tree_link = ttk.Treeview(wrap, columns=('carrier', 'pax'), show='headings',
+                                      height=13)
+        self.tree_link.heading('carrier', text='运载工具')
+        self.tree_link.heading('pax', text='乘客')
+        self.tree_link.column('carrier', width=220, anchor='w')
+        self.tree_link.column('pax', width=420, anchor='w')
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=self.tree_link.yview)
+        self.tree_link.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.tree_link.pack(fill='both', expand=True, padx=1, pady=1, side='left')
+
+        bar = tk.Frame(parent, bg='#ffffff')
+        bar.pack(fill='x', pady=(6, 6))
+        self.lbl_link = tk.Label(bar, text='还没读', bg='#ffffff', fg='#6b7280',
+                                 font=(FONT_UI, 9), anchor='w')
+        self.lbl_link.pack(side='left', fill='x', expand=True)
+        tk.Button(bar, text='放出来（选中乘客）', width=16,
+                  command=self._eject_pax).pack(side='right', padx=4)
+        tk.Button(bar, text='刷新', width=7,
+                  command=self._reload_links).pack(side='right')
+
+    def _reload_links(self):
+        if not self.sess:
+            return
+        try:
+            import vera_links
+            rows = vera_links.passengers(self.sess)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_link.config(text='读不了：%s' % e, fg='#b91c1c')
+            return
+        self.links = rows
+        self.tree_link.delete(*self.tree_link.get_children())
+        for i, (cid, ctype, pax) in enumerate(rows):
+            self.tree_link.insert('', 'end', iid=str(i),
+                                  values=('%s（%d）' % (ctype, cid),
+                                          '、'.join('%s（%d）' % (t, p) for p, t in pax)))
+        self.lbl_link.config(text=('载着人的运载工具：%d 个' % len(rows)) if rows
+                             else '这份档没有乘客（游戏里装员后再来）',
+                             fg='#047857' if rows else '#6b7280')
+
+    def _eject_pax(self):
+        if not getattr(self, 'links', None):
+            self.lbl_link.config(text='没有可卸载的乘客', fg='#b45309')
+            return
+        sel = self.tree_link.selection()
+        if not sel:
+            self.lbl_link.config(text='先选一行', fg='#b45309')
+            return
+        import vera_links
+        cid, ctype, pax = self.links[int(sel[0])]
+        if not pax:
+            return
+        name = '%s（%d）' % (pax[0][1], pax[0][0])
+        if not messagebox.askyesno('放出来',
+                                   '把 %s 从 %s（%d）里放出来？\n\n'
+                                   '会清掉两端的挂接，并把它落到车旁的空格。'
+                                   % (name, ctype, cid), parent=self):
+            return
+        try:
+            obj = next(o for o in self.objects if o['id'] == pax[0][0])
+            r = vera_links.detach(self.sess, obj)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_link.config(text='放不出来：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_all()
+        self._reload_links()
+        self.lbl_link.config(text='%s 已放到 (%d,%d)；还没写盘'
+                             % (name, r['cell'][0], r['cell'][1]), fg='#1d4ed8')
+
     def _on_tab_changed(self, _ev=None):
         try:
             cur = self.nb.index(self.nb.select())
@@ -290,6 +372,8 @@ class VeraSaveWindow(tk.Toplevel):
             return
         if cur == 3 and self.sess and not self.tree_team.get_children():
             self._reload_teams()
+        if cur == 4 and self.sess and not self.tree_link.get_children():
+            self._reload_links()
 
     def _reload_teams(self):
         if not self.sess:

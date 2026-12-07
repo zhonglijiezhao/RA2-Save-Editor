@@ -1548,7 +1548,10 @@ def apply_batch(sess, edits=(), patches=()):
     buf = bytearray(sess.buf)
     for count_off, content_off, old_len, body, cnt in sorted(edits, key=lambda x: -x[1]):
         buf[content_off:content_off + old_len] = body
-        struct.pack_into('<Q', buf, count_off, cnt)
+        # ★count_off 为 0/None = "只改内容、不动计数"。
+        #   踩过的坑：没这个判断时会把计数写到**文件偏移 0**（把 product_magic 抹成 0）。
+        if count_off:
+            struct.pack_into('<Q', buf, count_off, cnt)
     for off, data in patches:
         shift = sum(len(body) - old_len
                     for _c, content_off, old_len, body, _n in edits

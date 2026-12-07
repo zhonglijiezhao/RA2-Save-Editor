@@ -2693,6 +2693,40 @@ def t_team_edit():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_links():
+    """挂接往返：把步兵装进载具（造数据）→ 再放出来，两端都要干净。"""
+    import vera_edit
+    import vera_read
+    import vera_links as vl
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    carrier = next((o for o in objs if o['cat'] == 'Unit'), None)
+    pax = next((o for o in objs if o['cat'] == 'Infantry'), None)
+    if not carrier or not pax:
+        raise SkipTest('缺载具或步兵')
+    assert vl.role_of(sess, pax['id'])[0] == 'none'
+    vl.attach(sess, pax, carrier)
+    kind, info = vl.role_of(sess, pax['id'])
+    assert kind == 'inside' and info['transport'] == carrier['id']
+    ck, cinfo = vl.role_of(sess, carrier['id'])
+    assert ck == 'transport' and pax['id'] in cinfo['passengers']
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+    r = vl.detach(sess, pax)
+    assert vl.role_of(sess, pax['id'])[0] == 'none'
+    ck2, cinfo2 = vl.role_of(sess, carrier['id'])
+    assert pax['id'] not in cinfo2.get('passengers', [])
+    got = next(o for o in vera_read.objects(sess)[0] if o['id'] == pax['id'])
+    assert (got['rx'], got['ry']) == r['cell'], '落点没写进坐标'
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2748,6 +2782,7 @@ def run():
         ('批量平移（可选）', t_move_many),
         ('作战小队只读（可选）', t_teams),
         ('作战小队编辑/复制（可选）', t_team_edit),
+        ('挂接 装载/卸载（可选）', t_links),
     ]
     for name, fn in tests:
         check(name, fn)
