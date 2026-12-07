@@ -257,6 +257,27 @@ class VeraSaveWindow(tk.Toplevel):
         self.lbl_team.pack(side='left', fill='x', expand=True)
         tk.Button(bar, text='刷新', width=7,
                   command=self._reload_teams).pack(side='right')
+        ebar = tk.Frame(parent, bg='#ffffff')
+        ebar.pack(fill='x', pady=(0, 4))
+        self.var_tprio = tk.StringVar()
+        self.var_tvet = tk.StringVar()
+        self.var_twp = tk.StringVar()
+        self.var_tmax = tk.StringVar()
+        for label, var, width in (('优先级', self.var_tprio, 5),
+                                  ('老兵', self.var_tvet, 4),
+                                  ('出生点', self.var_twp, 5),
+                                  ('Max', self.var_tmax, 4)):
+            tk.Label(ebar, text=label, bg='#ffffff', fg='#374151',
+                     font=(FONT_UI, 9)).pack(side='left')
+            tk.Entry(ebar, textvariable=var, width=width,
+                     font=('Consolas', 10)).pack(side='left', padx=(3, 8))
+        tk.Button(ebar, text='应用这几项', width=11,
+                  command=self._apply_team).pack(side='left')
+        tk.Button(ebar, text='复制这支', width=10,
+                  command=self._clone_team).pack(side='left', padx=6)
+        tk.Label(ebar, text='（特遣/脚本与原小队共用；复制只加定义）', bg='#ffffff',
+                 fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left', padx=4)
+
         self.txt_team = tk.Text(parent, height=7, wrap='word', bg='#f9fafb',
                                 fg='#111827', font=('Consolas', 9), relief='flat')
         self.txt_team.pack(fill='x', padx=2, pady=(4, 6))
@@ -292,6 +313,52 @@ class VeraSaveWindow(tk.Toplevel):
         self.lbl_team.config(text='小队 %d / 特遣 %d / 脚本 %d（只读）' % (t, tf, sc),
                              fg='#047857')
 
+    def _team_at(self):
+        sel = self.tree_team.selection()
+        if not sel or not getattr(self, 'teams', None):
+            return None
+        return self.teams[int(sel[0])]
+
+    def _apply_team(self):
+        r = self._team_at()
+        if r is None:
+            self.lbl_team.config(text='先选一支小队', fg='#b45309')
+            return
+        import vera_teams
+        try:
+            def _int(v):
+                t = v.get().strip()
+                return int(t) if t else None
+            vera_teams.set_team_fields(
+                self.sess, r, priority=_int(self.var_tprio),
+                veteran=_int(self.var_tvet), waypoint=_int(self.var_twp),
+                max_teams=_int(self.var_tmax))
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_team.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        idx = self.tree_team.selection()[0]
+        self._reload_teams()
+        if self.tree_team.exists(idx):
+            self.tree_team.selection_set(idx)
+        self.lbl_team.config(text='已改 %s 的优先级/老兵/出生点/Max；还没写盘' % r['name'],
+                             fg='#1d4ed8')
+
+    def _clone_team(self):
+        r = self._team_at()
+        if r is None:
+            self.lbl_team.config(text='先选一支小队', fg='#b45309')
+            return
+        import vera_teams
+        try:
+            new = vera_teams.clone_team(self.sess, r)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_team.config(text='复制不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._reload_teams()
+        self.lbl_team.config(text='已复制出新小队 %s；还没写盘' % new['name'], fg='#1d4ed8')
+
     def _on_team_pick(self, _ev=None):
         sel = self.tree_team.selection()
         if not sel or not getattr(self, 'teams', None):
@@ -312,6 +379,10 @@ class VeraSaveWindow(tk.Toplevel):
         if acts:
             lines.append('动作脚本（号, 参数）：' + ' → '.join('%d,%d' % a for a in acts[:14])
                          + (' …共 %d 步' % len(acts) if len(acts) > 14 else ''))
+        self.var_tprio.set(str(r.get('priority', '')))
+        self.var_tvet.set(str(r.get('veteran', '')))
+        self.var_twp.set(str(r.get('waypoint', '')))
+        self.var_tmax.set(str(r.get('max_teams', '')))
         self.txt_team.delete('1.0', 'end')
         self.txt_team.insert('1.0', '\n'.join(lines))
 

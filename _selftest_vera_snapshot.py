@@ -2658,6 +2658,41 @@ def t_teams():
     assert acts is None or all(len(a) == 2 for a in acts)
 
 
+def t_team_edit():
+    """小队编辑：改四项 + 复制一支（interner 追加 + 两张同键表各追加一条）。"""
+    import vera_edit
+    import vera_teams as vt
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    rows = vt.team_types(sess)
+    if not rows:
+        raise SkipTest('没有作战小队')
+    r = rows[0]
+    p0, v0, w0, m0 = r['priority'], r['veteran'], r['waypoint'], r['max_teams']
+    vt.set_team_fields(sess, r, priority=77, veteran=2, waypoint=3, max_teams=9)
+    got = next(x for x in vt.team_types(sess) if x['id'] == r['id'])
+    assert (got['priority'], got['veteran'], got['waypoint'], got['max_teams']) \
+        == (77, 2, 3, 9), got
+    vt.set_team_fields(sess, got, priority=p0, veteran=v0, waypoint=w0, max_teams=m0)
+    back = next(x for x in vt.team_types(sess) if x['id'] == r['id'])
+    assert (back['priority'], back['veteran'], back['waypoint'], back['max_teams']) \
+        == (p0, v0, w0, m0)
+
+    n0 = vt.summary(sess)[0]
+    new = vt.clone_team(sess, back)
+    assert vt.summary(sess)[0] == n0 + 1, '复制后小队数没加一'
+    rows2 = vt.team_types(sess)
+    assert any(x['id'] == new['id'] for x in rows2), '新小队读不出来'
+    nr = next(x for x in rows2 if x['id'] == new['id'])
+    assert nr['script'] == back['script'] and nr['task_force'] == back['task_force']
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2712,6 +2747,7 @@ def run():
         ('批量删除（可选）', t_delete_many),
         ('批量平移（可选）', t_move_many),
         ('作战小队只读（可选）', t_teams),
+        ('作战小队编辑/复制（可选）', t_team_edit),
     ]
     for name, fn in tests:
         check(name, fn)

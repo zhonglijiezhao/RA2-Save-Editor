@@ -151,3 +151,104 @@ def summary(sess):
         a, _b, _t = _vm_fields(sess)[name]
         return struct.unpack_from('<Q', sess.buf, a)[0]
     return _cnt('team_types'), _cnt('task_forces'), _cnt('scripts')
+
+
+# ============================================================================
+# 编辑：改字段 / 复制小队
+# ============================================================================
+def _offsets(sess, key):
+    """→ (def 起, ini 起 or None)。两表同键，各取一次。"""
+    d = None
+    for k, start, _e, _t in _iter_map(sess, 'team_types'):
+        if k == key:
+            d = start
+            break
+    i = None
+    for k, start, _e, _t in _iter_map(sess, 'team_type_ini'):
+        if k == key:
+            i = start
+            break
+    return d, i
+
+
+def set_team_fields(sess, row, priority=None, veteran=None, waypoint=None,
+                    max_teams=None):
+    """改小队的 优先级 / 老兵等级 / 出生路径点 / Max（都是 i32，原地写）。
+
+    · `priority` 在 `TeamTypeDefinition`（脚本侧）；
+    · 其余三个在 `TeamTypeIniMetadata`（INI 侧，与前者同键的两张表）。
+    """
+    import struct
+    d, i = _offsets(sess, row['id'])
+    if d is None:
+        raise ValueError('找不到小队 %s 的定义' % row['name'])
+    df, _e = sess.walker.struct_fields('TeamTypeDefinition', d)
+    dm = {n: (a, b, t) for n, a, b, t in df}
+    im = None
+    if i is not None:
+        inf, _e2 = sess.walker.struct_fields('TeamTypeIniMetadata', i)
+        im = {n: (a, b, t) for n, a, b, t in inf}
+    patched = bytearray(sess.buf)
+    changes = []
+
+    def _w32(off, val, label, key):
+        old = struct.unpack_from('<i', patched, off)[0]
+        struct.pack_into('<i', patched, off, int(val))
+        row[key] = int(val)
+        changes.append((label, old, int(val), off))
+
+    if priority is not None:
+        _w32(dm['priority'][0], priority, '优先级', 'priority')
+    if im is not None:
+        if veteran is not None:
+            _w32(im['veteran_level'][0], veteran, '老兵等级', 'veteran')
+        if waypoint is not None:
+            _w32(im['waypoint'][0], waypoint, '出生路径点', 'waypoint')
+        if max_teams is not None:
+            _w32(im['max_teams'][0], max_teams, 'Max', 'max_teams')
+    sess.buf = bytes(patched)
+    from vera_walk import Walker
+    sess.walker = Walker(sess.schema, sess.buf)
+    return changes
+
+
+def clone_team(sess, row, new_name=None):
+    """复制一支小队（只复制**定义**，不复制运行中的实例）。
+
+    ★三件事：
+      ① `sim.interner` 追加一个名字 → 得到新 `InternedId`（它就是下标）；
+      ② `team_types` 与 `team_type_ini` 各追加一条（值从原条目复制、把 `id` 改成新 id）；
+      ③ 特遣 / 脚本**不复制**，新小队与原小队共用（想独立再各自复制）。
+    """
+    import struct
+    import vera_edit
+    w = sess.walker
+    d, i = _offsets(sess, row['id'])
+    if d is None or i is None:
+        raise ValueError('这条小队缺定义或 INI 侧，复制不了')
+    # ① 新名字 → 新 id
+    interner_off, _ie, it = w.resolve(['sim', 'interner'])
+    cnt = struct.unpack_from('<Q', sess.buf, interner_off)[0]
+    name = new_name or ('%s-C%d' % (row['name'], cnt))
+    vera_edit.insert_element(sess, ['sim', 'interner'], cnt,
+                             vera_edit._str_blob(name), check=False)
+    new_id = cnt
+    # ② 两张同键表各追加一条
+    for table in ('team_types', 'team_type_ini'):
+        a, _b, _t = _vm_fields(sess)[table]
+        n = struct.unpack_from('<Q', sess.buf, a)[0]
+        _k, st2, en2, _t2 = next((k, s2, e2, tt) for k, s2, e2, tt in _iter_map(sess, table)
+                                 if k == row['id'])
+        raw = bytearray(sess.buf[st2:en2])
+        if table == 'team_types':
+            # ★只有 `TeamTypeDefinition` 的值里带 `id`；`TeamTypeIniMetadata` 的
+            #   第一个字段是 `house: opt<TeamTypeHouse>`，写 id 会把 option tag 写坏。
+            struct.pack_into('<I', raw, 0, new_id)
+        vera_edit.insert_element(sess, ['sim', 'team_script_vm', table], n,
+                                 struct.pack('<I', new_id) + bytes(raw), check=False)
+    end = vera_edit.verify(sess.schema, sess.buf)
+    if end != len(sess.buf):
+        raise ValueError('复制小队后长度对不上（%d / %d）' % (end, len(sess.buf)))
+    new_row = dict(row)
+    new_row.update({'id': new_id, 'name': name})
+    return new_row
