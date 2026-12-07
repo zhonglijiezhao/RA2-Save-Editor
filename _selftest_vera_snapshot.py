@@ -323,6 +323,10 @@ def _free_spot(sess, rel=((0, 0),), lo=30, hi=140):
                 continue
             if not oc.cell_ok(bd, [(x + dx, y + dy) for dx, dy in rel]):
                 continue
+            try:
+                oc.check_terrain(sess, [(x + dx, y + dy) for dx, dy in rel])
+            except Exception:                          # noqa: BLE001
+                continue
             return (x, y)
     return None
 

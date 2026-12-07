@@ -2077,6 +2077,7 @@ def clone_building_fast(sess, obj, rx, ry, verify_after=True):
                          % obj['id'])
     rel = [(c[0] - base[0], c[1] - base[1], l) for c, l in cells]
     check_placement(sess, [(rx + dx, ry + dy) for dx, dy, _l in rel], '地基')
+    check_terrain(sess, [(rx + dx, ry + dy) for dx, dy, _l in rel], '地基')
     targets = []
     for dx, dy, l in rel:
         t = (rx + dx, ry + dy)
@@ -2238,7 +2239,12 @@ def cell_ok(b, cells):
             if not (w - 1 <= x + y <= 3 * w - 3) or abs(x - y) > w - 1:
                 return False
         elif b['mode'] == 'grid':
+            # ★网格矩形不够用：超出"已有格点范围"太多的地方就是图外的死角
+            #   （SOV01UMD 上 (0,0) 落在矩形里，但根本不在图上）。留 4 格余量。
             if not (0 <= x < b['grid'][0] and 0 <= y < b['grid'][1]):
+                return False
+            e = b.get('envelope')
+            if e and not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
                 return False
         elif b.get('envelope'):
             e = b['envelope']
@@ -2309,6 +2315,10 @@ def check_placement(sess, cells, what='目标'):
         elif b['mode'] == 'grid':
             if not (0 <= x < b['grid'][0] and 0 <= y < b['grid'][1]):
                 ok, why = False, '超出地形网格 %dx%d' % b['grid']
+            else:
+                e = b.get('envelope')
+                if e and not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
+                    ok, why = False, '在已有格点范围之外（图外死角）'
         elif b['envelope']:
             e = b['envelope']
             if not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
@@ -2322,3 +2332,75 @@ def check_placement(sess, cells, what='目标'):
                 % (what, x, y, why, b['size'], b['grid'],
                    env.get('x', ('?', '?'))[0], env.get('x', ('?', '?'))[1],
                    env.get('y', ('?', '?'))[0], env.get('y', ('?', '?'))[1]))
+
+
+# ============================================================================
+# 地形合法性：能不能"站"在这块地上（水域/悬崖/高度不齐）
+# ============================================================================
+_TERRAIN_CACHE = {}
+
+
+def terrain_grid(sess):
+    """→ {'w','h','mc','level'} 的数组偏移；没有 zone_grid 时返回 None（带缓存）。
+
+    `zone_grid.base_topology` 里：
+      · `movement_classes: seq<u8>` 每格一个位掩码，**bit0 = 地面可通行**
+        （实测：陆地 7；水面 6/2；不可通行 0）；
+      · `levels: seq<u8>` 每格高度（0/4/8/12…），同一块地基必须齐平，否则是斜坡/悬崖。
+    """
+    ck = id(sess.walker)
+    hit = _TERRAIN_CACHE.get(ck)
+    if hit is not None:
+        return hit[1]
+    out = None
+    try:
+        off, _e, _t = sess.walker.resolve(['sim', 'map', 'zone_grid'])
+        if sess.buf[off]:
+            f, _e1 = sess.walker.struct_fields('RetainedZoneGrid', off + 1)
+            m = {n: (a, b, tt) for n, a, b, tt in f}
+            w = struct.unpack_from('<H', sess.buf, m['width'][0])[0]
+            h = struct.unpack_from('<H', sess.buf, m['height'][0])[0]
+            bf, _e2 = sess.walker.struct_fields('BaseZoneTopology', m['base_topology'][0])
+            bm = {n: (a, b, tt) for n, a, b, tt in bf}
+
+            def _arr(name):
+                a = bm[name][0]
+                return a + 8, struct.unpack_from('<Q', sess.buf, a)[0]
+            mc, _nmc = _arr('movement_classes')
+            lv, _nlv = _arr('levels')
+            if 0 < w < 4096 and 0 < h < 4096 and _nmc >= w * h and _nlv >= w * h:
+                out = {'w': w, 'h': h, 'mc': mc, 'level': lv}
+    except Exception:                                  # noqa: BLE001
+        out = None
+    if len(_TERRAIN_CACHE) > 4:
+        _TERRAIN_CACHE.clear()
+    _TERRAIN_CACHE[ck] = (sess.walker, out)
+    return out
+
+
+def check_terrain(sess, cells, what='目标'):
+    """检查这批格子能不能站建筑：地面可通行 + 同一地基高度一致。"""
+    g = terrain_grid(sess)
+    if g is None:
+        return                                   # 没有地形网格（老档/异常），跳过
+    w, h = g['w'], g['h']
+    bad_water = []
+    levels = {}
+    for (x, y) in cells:
+        if not (0 <= x < w and 0 <= y < h):
+            bad_water.append(((x, y), '超出地形网格'))
+            continue
+        i = y * w + x
+        mc = sess.buf[g['mc'] + i]
+        lvl = sess.buf[g['level'] + i]
+        if not (mc & 1):
+            bad_water.append(((x, y), '地格不可通行（水面/悬崖，movement_class=0x%02X）' % mc))
+        levels[(x, y)] = lvl
+    if bad_water:
+        (x, y), why = bad_water[0]
+        raise ValueError('%s (%d,%d) 不能放建筑：%s。' % (what, x, y, why))
+    if len(set(levels.values())) > 1:
+        lo = min(levels.values())
+        hi = max(levels.values())
+        raise ValueError('%s 跨了不同高度（%d..%d），是斜坡/悬崖边，整块地基必须齐平。'
+                         % (what, lo, hi))
