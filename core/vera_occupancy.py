@@ -1583,7 +1583,7 @@ def move_unit_fast(sess, obj, rx, ry, verify_after=True):
     if old == (rx, ry):
         return rx, ry
     occ, _n = occupancy(sess)
-    check_placement(sess, [(rx, ry)], anchor=(rx, ry))
+    check_placement(sess, [(rx, ry)], anchor=(rx, ry), parity_of=old)
     if occ.get((rx, ry)):
         raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象'
                          % (rx, ry, len(occ[(rx, ry)])))
@@ -2359,7 +2359,7 @@ def cell_ok(b, cells, anchor=None):
     return True
 
 
-def check_placement(sess, cells, what='目标', anchor=None):
+def check_placement(sess, cells, what='目标', anchor=None, parity_of=None):
     """检查落点是否在图上。判据 = **FA2 口径的整数格坐标**。
 
     `cx = (x-y+W)/2`、`cy = (x+y-W)/2` 必须整除，且 cx∈[0,W)、cy∈[0,H)。
@@ -2378,7 +2378,17 @@ def check_placement(sess, cells, what='目标', anchor=None):
                 '\n该点%s。'
                 % (what, x, y, W, W + 2 * H, W,
                    '本身也不满足 FA2 的整数格要求（x+y-W 为奇数）' if c is None else ''))
-    if anchor is not None:
+    if anchor is not None and parity_of is not None:
+        # ★挪动**已有对象**时只要求"奇偶跟原来一致"：实测现役单位本来就站在半格上
+        #   （(55,84) → x+y-W=59 是奇数），要求整数格会让它们全都挪不动。
+        #   FA2 的整数格限制只针对"新放置/输入坐标"。
+        if (anchor[0] + anchor[1]) % 2 != (parity_of[0] + parity_of[1]) % 2:
+            raise ValueError(
+                '%s (%d,%d) 与原点 (%d,%d) 不在同一套格线上（奇偶不一致）：'
+                '挪动已有对象请保持 dx+dy 为偶数（如 (2,2)、(0,2)），'
+                '否则它会挪到"半格"上、和邻格错开。'
+                % (what, anchor[0], anchor[1], parity_of[0], parity_of[1]))
+    elif anchor is not None:
         c = iso_to_cell(anchor[0], anchor[1], W)
         if c is None:
             raise ValueError(
@@ -2513,3 +2523,96 @@ def _level_in_copy(sess, raw, level, fo):
     struct.pack_into('<B', raw, fo['z'], level & 0xFF)
     if fo.get('exact_z') is not None:
         struct.pack_into('<i', raw, fo['exact_z'], level * 104)
+
+
+def move_many(sess, objs, dx, dy, verify_after=True):
+    """把一批对象**整体平移** (dx, dy)：一次拼接改完占位表、原始位表与坐标。
+
+    只处理 1×1 的载具/飞机（建筑要整块地基，另走 `move_building`）。
+    ★做法与 `move_unit_fast` 一样，只是"移动集"从 1 个变成 N 个：
+      先在内存里把占位表改成最终形态、原始位表按最终占位重算，再一次 `apply_batch`。
+    """
+    import vera_edit
+    objs = [o for o in objs if o['cat'] in ('Unit', 'Aircraft')]
+    if not objs:
+        raise ValueError('批量挪位只支持载具/飞机')
+    if any(o.get('airborne') for o in objs):
+        raise ValueError('批量挪位不支持离地单位（空中槽位是每格唯一的，得逐个挪）')
+    if dx == 0 and dy == 0:
+        return 0
+    occ, _n = occupancy(sess)
+    ids = {o['id'] for o in objs}
+    # ① 目标格：必须空，或者空出来的也是本批要走的格子
+    targets = {}
+    for o in objs:
+        t = (o['rx'] + dx, o['ry'] + dy)
+        check_placement(sess, [t], anchor=t, parity_of=(o['rx'], o['ry']))
+        targets[o['id']] = t
+    leaves = {(o['rx'], o['ry']) for o in objs}
+    for o in objs:
+        t = targets[o['id']]
+        if occ.get(t) and not all(i in ids for i, _l in occ[t]):
+            raise ValueError('目标格 %s 被别的对象占着，整批平移放不下' % (t,))
+        if len(targets.values()) != len(set(targets.values())):
+            raise ValueError('平移后有对象重叠，检查 dx/dy 是否与间距冲突')
+
+    # ② 占位表：先摘掉本批，再按目标格放回
+    new_occ = {}
+    for c, items in occ.items():
+        keep = [(i, l) for (i, l) in items if i not in ids]
+        if keep:
+            new_occ[c] = keep
+    for o in objs:
+        t = targets[o['id']]
+        layer = 0
+        for eid, lay in occ.get((o['rx'], o['ry']), []):
+            if eid == o['id']:
+                layer = lay
+        new_occ.setdefault(t, []).append((o['id'], layer))
+
+    # ③ 原始位表：按"最终占位"重算这两批格子的位
+    raw_vals = grid_values(sess, 'raw_cell_occupation', 'cells')
+    cat_of = {x['id']: x['cat'] for x in _objects_cache(sess)}
+    touched = set(targets.values()) | leaves
+    for cell in touched:
+        items = new_occ.get(cell, [])
+        for plane_idx, cat in ((0, 'Unit'), (1, 'Aircraft')):
+            bit = BIT_VEHICLE if cat == 'Unit' else BIT_OBJECT
+            v = bytearray(raw_vals.get(cell, b'\x00\x00\x00\x00'))
+            if any(cat_of.get(i) == cat for i, _l in items):
+                v[plane_idx] = v[plane_idx] | bit
+            else:
+                v[plane_idx] = v[plane_idx] & ~bit & 0xFF
+            raw_vals[cell] = bytes(v)
+
+    edits = []
+    occ_off, _c, _x, occ_rows = _seq_region(sess, 'occupancy', 'cells')
+    edits.append((occ_off, occ_off + 8,
+                  occ_rows[-1][2] - (occ_off + 8) if occ_rows else 0,
+                  _occ_body(new_occ), len(new_occ)))
+    raw_off, _c2, _x2, raw_rows = _seq_region(sess, 'raw_cell_occupation', 'cells')
+    edits.append((raw_off, raw_off + 8,
+                  raw_rows[-1][2] - (raw_off + 8) if raw_rows else 0,
+                  _body_from_values(raw_vals), len(raw_vals)))
+
+    patches = []
+    for o in objs:
+        fo = entity_field_offsets(sess, o['id'])
+        t = targets[o['id']]
+        patches.append((fo['start'] + fo['rx'], struct.pack('<H', t[0])))
+        patches.append((fo['start'] + fo['ry'], struct.pack('<H', t[1])))
+        lvl = terrain_level_at(sess, t[0], t[1])
+        if lvl is not None:
+            patches.append((fo['start'] + fo['z'], bytes([lvl & 0xFF])))
+            if fo.get('exact_z') is not None:
+                patches.append((fo['start'] + fo['exact_z'],
+                                struct.pack('<i', lvl * 104)))
+    apply_batch(sess, edits, patches)
+    for o in objs:
+        o['rx'], o['ry'] = targets[o['id']]
+    if verify_after:
+        end = vera_edit.verify(sess.schema, sess.buf)
+        if end != len(sess.buf):
+            raise vera_walk.Desync(end, '批量挪位后长度对不上（%d / %d）'
+                                   % (end, len(sess.buf)))
+    return len(objs)

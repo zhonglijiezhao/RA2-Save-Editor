@@ -347,6 +347,18 @@ class VeraSaveWindow(tk.Toplevel):
                   command=self._clone_obj).pack(side='left')
         tk.Button(bar2, text='删除选中', width=9,
                   command=self._delete_obj).pack(side='left', padx=6)
+        tk.Label(bar2, text='  整体平移 dx', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_mdx = tk.StringVar(value='0')
+        self.var_mdy = tk.StringVar(value='0')
+        tk.Entry(bar2, textvariable=self.var_mdx, width=4,
+                 font=('Consolas', 10)).pack(side='left', padx=(3, 2))
+        tk.Label(bar2, text='dy', bg='#ffffff', fg='#6b7280',
+                 font=(FONT_UI, 8)).pack(side='left')
+        tk.Entry(bar2, textvariable=self.var_mdy, width=4,
+                 font=('Consolas', 10)).pack(side='left', padx=(3, 4))
+        tk.Button(bar2, text='平移选中', width=9,
+                  command=self._move_many).pack(side='left')
         tk.Label(bar2, text='载具 1×1、建筑按地基整块平移；目标是空格。步兵/飞机下一步',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left')
 
@@ -769,6 +781,27 @@ class VeraSaveWindow(tk.Toplevel):
         self._refresh_all()
         self.lbl_status.config(text='已克隆 %s → 新实体 %d @(%d,%d)；还没写盘'
                                % (o['type'], new_id, rx, ry), fg='#1d4ed8')
+
+    def _move_many(self):
+        """把选中的一批对象整体平移 (dx,dy)：一次拼接改完占位/位掩码/坐标。"""
+        if not self.sess:
+            return
+        sel = self.tree_obj.selection()
+        if not sel:
+            self.lbl_status.config(text='先在表里选几个对象', fg='#b45309')
+            return
+        objs = [self.objects[int(i)] for i in sel]
+        try:
+            dx = int(self.var_mdx.get().strip() or '0')
+            dy = int(self.var_mdy.get().strip() or '0')
+            n = vera_occupancy.move_many(self.sess, objs, dx, dy)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='挪不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_all()
+        self.lbl_status.config(text='%d 个对象整体平移 (%+d,%+d)；还没写盘' % (n, dx, dy),
+                               fg='#1d4ed8')
 
     def _delete_obj(self):
         """删除选中的对象（可多选）：占位/位掩码/业主槽/logic/display/本体 全拆。

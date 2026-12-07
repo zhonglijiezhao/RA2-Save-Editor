@@ -2588,6 +2588,45 @@ def t_delete_many():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_move_many():
+    """批量平移：一批 1×1 对象整体挪 (0,2)，一次拼接。"""
+    import vera_edit
+    import vera_read
+    import vera_occupancy as oc
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    vs = [o for o in vera_read.objects(sess)[0]
+          if o['cat'] == 'Unit' and not o.get('airborne')][:5]
+    if len(vs) < 2:
+        raise SkipTest('载具不够')
+    before = [(o['rx'], o['ry']) for o in vs]
+    # ★整批平移要求"目标格是空的，或占着它的也是本批成员"——样本里阵型紧凑，
+    #   固定偏移很容易撞车，这里逐个试，全不行就跳过。
+    ok = None
+    for dxy in ((0, 2), (0, -2), (2, 0), (-2, 0), (0, 4), (0, -4)):
+        try:
+            n = oc.move_many(sess, vs, dxy[0], dxy[1], verify_after=False)
+            ok = (dxy, n)
+            break
+        except ValueError:
+            continue
+    if ok is None:
+        raise SkipTest('这批对象怎么平移都会撞车')
+    dxy, n = ok
+    assert n == len(vs)
+    after = [(o['rx'], o['ry']) for o in vera_read.objects(sess)[0]
+             if o['id'] in {v['id'] for v in vs}]
+    assert all((x - dxy[0], y - dxy[1]) == (ox, oy) for (x, y), (ox, oy) in
+               zip(after, before)), (before, after)
+    assert not oc.check(sess)[0], oc.check(sess)[0][:2]
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2640,6 +2679,7 @@ def run():
         ('阵营四项 + 可见区域（可选）', t_house_fields),
         ('对象 朝向/任务/精英/冻结（可选）', t_obj_fields),
         ('批量删除（可选）', t_delete_many),
+        ('批量平移（可选）', t_move_many),
     ]
     for name, fn in tests:
         check(name, fn)
