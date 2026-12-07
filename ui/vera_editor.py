@@ -39,6 +39,13 @@ FONT_UI = 'Microsoft YaHei UI'
 CAT_TEXT = {'Unit': '载具', 'Infantry': '步兵', 'Structure': '建筑', 'Aircraft': '飞机'}
 
 
+def _vet_text(v):
+    """精英等级：存档里是 f32 0/1/2（`rank_cache` 恒为 255，不用管）。"""
+    if v is None:
+        return ''
+    return '新兵' if abs(v) < 0.5 else ('精兵' if abs(v - 1) < 0.5 else '精英')
+
+
 class VeraSaveWindow(tk.Toplevel):
     def __init__(self, master, path, env=None, icon_path=None):
         tk.Toplevel.__init__(self, master)
@@ -221,12 +228,14 @@ class VeraSaveWindow(tk.Toplevel):
         self.lbl_obj.pack(fill='x', padx=2, pady=(8, 6))
         wrap = tk.Frame(parent, bg='#e5e7eb')
         wrap.pack(fill='both', expand=True, padx=2, pady=(0, 6))
-        cols = ('cat', 'type', 'owner', 'pos', 'hp', 'id')
+        cols = ('cat', 'type', 'owner', 'pos', 'hp', 'face', 'mis', 'vet', 'frz', 'id')
         self.tree_obj = ttk.Treeview(wrap, columns=cols, show='headings', height=12)
         for c, text, width, anchor in (
-                ('cat', '类别', 70, 'w'), ('type', '类型', 170, 'w'),
-                ('owner', '阵营', 170, 'w'), ('pos', '位置', 100, 'w'),
-                ('hp', '血量', 80, 'e'), ('id', '实体 ID', 90, 'e')):
+                ('cat', '类别', 66, 'w'), ('type', '类型', 150, 'w'),
+                ('owner', '阵营', 150, 'w'), ('pos', '位置', 96, 'w'),
+                ('hp', '血量', 76, 'e'), ('face', '朝向', 62, 'e'),
+                ('mis', '任务', 52, 'e'), ('vet', '精英', 56, 'e'),
+                ('frz', '冻', 36, 'e'), ('id', '实体 ID', 84, 'e')):
             self.tree_obj.heading(c, text=text)
             self.tree_obj.column(c, width=width, anchor=anchor,
                                  stretch=(c in ('type', 'owner')))
@@ -258,6 +267,32 @@ class VeraSaveWindow(tk.Toplevel):
                   command=lambda: self._batch('type')).pack(side='left', padx=(10, 4))
         tk.Button(bar, text='批量(同类别)', width=13,
                   command=lambda: self._batch('cat')).pack(side='left')
+        # 第二行半：朝向 / 任务 / 精英 / 冻结
+        bar1b = tk.Frame(parent, bg='#ffffff')
+        bar1b.pack(fill='x', pady=(0, 6))
+        tk.Label(bar1b, text='朝向', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_face = tk.StringVar()
+        tk.Entry(bar1b, textvariable=self.var_face, width=7,
+                 font=('Consolas', 10)).pack(side='left', padx=(4, 2))
+        tk.Label(bar1b, text='(0..65535)', bg='#ffffff', fg='#9ca3af',
+                 font=(FONT_UI, 8)).pack(side='left')
+        tk.Label(bar1b, text='  任务', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_mis = tk.StringVar()
+        tk.Entry(bar1b, textvariable=self.var_mis, width=5,
+                 font=('Consolas', 10)).pack(side='left', padx=(4, 2))
+        tk.Label(bar1b, text='  精英', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_vet = tk.StringVar()
+        ttk.Combobox(bar1b, textvariable=self.var_vet, width=6, state='readonly',
+                     values=['0 新兵', '1 精兵', '2 精英']).pack(side='left', padx=(4, 6))
+        self.var_frz = tk.BooleanVar()
+        tk.Checkbutton(bar1b, text='冻结', variable=self.var_frz, bg='#ffffff',
+                       font=(FONT_UI, 9)).pack(side='left')
+        tk.Button(bar1b, text='应用', width=7,
+                  command=self._apply_obj_fields).pack(side='left', padx=6)
+
         # 第二行：挪位（只支持 1×1 载具；占用格同步维护）
         bar2 = tk.Frame(parent, bg='#ffffff')
         bar2.pack(fill='x', pady=(0, 6))
@@ -414,7 +449,10 @@ class VeraSaveWindow(tk.Toplevel):
         for i, o in enumerate(self.objects):
             self.tree_obj.insert('', 'end', iid=str(i), values=(
                 CAT_TEXT.get(o['cat'], o['cat']), o['type'], o['owner'],
-                '(%d,%d)' % (o['rx'], o['ry']), o['health'], o['id']))
+                '(%d,%d)' % (o['rx'], o['ry']), o['health'],
+                ('%d°' % round((o.get('facing') or 0) * 360 / 65536)) if o.get('facing') is not None else '',
+                o.get('mission', ''), _vet_text(o.get('veterancy')),
+                '✓' if o.get('deactivated') else '', o['id']))
         parts = ['%s %d' % (CAT_TEXT.get(k, k), v) for k, v in
                  sorted(cats.items(), key=lambda kv: -kv[1])]
         self.lbl_obj.config(text='共 %d 个对象：%s（血量 / 所属 / 位置可改）'
@@ -484,7 +522,11 @@ class VeraSaveWindow(tk.Toplevel):
         o = self.objects[i]
         self.tree_obj.item(str(i), values=(
             CAT_TEXT.get(o['cat'], o['cat']), o['type'], o['owner'],
-            '(%d,%d)' % (o['rx'], o['ry']), o['health'], o['id']))
+            '(%d,%d)' % (o['rx'], o['ry']), o['health'],
+            ('%d°' % round((o.get('facing') or 0) * 360 / 65536))
+            if o.get('facing') is not None else '',
+            o.get('mission', ''), _vet_text(o.get('veterancy')),
+            '✓' if o.get('deactivated') else '', o['id']))
 
     def _on_obj_pick(self, _ev=None):
         sel = self.tree_obj.selection()
@@ -495,6 +537,35 @@ class VeraSaveWindow(tk.Toplevel):
         self.var_owner.set(o['owner'])
         self.var_rx.set(str(o['rx']))
         self.var_ry.set(str(o['ry']))
+        self.var_face.set('' if o.get('facing') is None else str(o['facing']))
+        self.var_mis.set('' if o.get('mission') is None else str(o['mission']))
+        v = o.get('veterancy')
+        self.var_vet.set('' if v is None else
+                         ('0 新兵' if abs(v) < 0.5 else '1 精兵' if abs(v - 1) < 0.5 else '2 精英'))
+        self.var_frz.set(bool(o.get('deactivated')))
+
+    def _apply_obj_fields(self):
+        """改朝向 / 任务 / 精英 / 冻结（定长原地改）。"""
+        if not self.sess:
+            return
+        o = self._obj_at()
+        if o is None:
+            return
+        try:
+            face = int(self.var_face.get().strip()) if self.var_face.get().strip() else None
+            mis = int(self.var_mis.get().strip()) if self.var_mis.get().strip() else None
+            vet = self.var_vet.get().strip()
+            vet_v = float(vet[0]) if vet else None
+            vera_edit.set_object_field(self.sess, o, facing=face, mission=mis,
+                                       veterancy=vet_v,
+                                       deactivated=bool(self.var_frz.get()))
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._refresh_obj_row(self.objects.index(o))
+        self.lbl_status.config(text='%s：朝向/任务/精英/冻结已改；还没写盘' % o['type'],
+                               fg='#1d4ed8')
 
     def _apply_obj_health(self):
         if not self.sess:

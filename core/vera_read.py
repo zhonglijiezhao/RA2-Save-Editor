@@ -126,6 +126,25 @@ def objects(sess):
             refs = {'slave_owner': None, 'slave_nodes': [], 'transporter': None,
                     'bunker_occupant': None, 'spawn_owner': None}
 
+        # ★P1-3：朝向 / 任务 / 精英等级 / 冻结 —— 全是定长字段，记下偏移便于原地改
+        extra = {}
+        try:
+            bf, _b1 = w.struct_fields('FacingClass', fmap['body_facing'][0])
+            bm = {n: (a, b_, tt) for n, a, b_, tt in bf}
+            extra['facing'] = struct.unpack_from('<H', sess.buf, bm['current'][0])[0]
+            extra['facing_off'] = bm['current'][0]
+            mc = fmap['mission'][0]
+            extra['mission'] = struct.unpack_from('<i', sess.buf, mc)[0]
+            extra['mission_off'] = mc
+            vf, _b2 = w.struct_fields('Veterancy', fmap['veterancy'][0])
+            vm = {n: (a, b_, tt) for n, a, b_, tt in vf}
+            extra['veterancy'] = struct.unpack_from('<f', sess.buf, vm['raw'][0])[0]
+            extra['veterancy_off'] = vm['raw'][0]
+            extra['deactivated'] = bool(sess.buf[fmap['deactivated'][0]])
+            extra['deactivated_off'] = fmap['deactivated'][0]
+        except Exception:                              # noqa: BLE001
+            extra = {}
+
         # ★离地判定：`FootAirState.air_spatial_bucket` 是 opt<u16>，有值 = 在空中
         #   （悬停步兵/飞艇/浮空盘都靠这个标记，而不是占位列表）
         fa_a, _fa_b, fa_t = fmap['foot_air']
@@ -149,7 +168,13 @@ def objects(sess):
                 'slave_nodes': refs.get('slave_nodes') or [],
                 'transporter': refs.get('transporter'),
                 'bunker_occupant': refs.get('bunker_occupant'),
-                'spawn_owner': refs.get('spawn_owner')}
+                'spawn_owner': refs.get('spawn_owner'),
+                'facing': extra.get('facing'), 'facing_off': extra.get('facing_off'),
+                'mission': extra.get('mission'), 'mission_off': extra.get('mission_off'),
+                'veterancy': extra.get('veterancy'),
+                'veterancy_off': extra.get('veterancy_off'),
+                'deactivated': extra.get('deactivated'),
+                'deactivated_off': extra.get('deactivated_off')}
         out.append(item)
         by_cat[cat] = by_cat.get(cat, 0) + 1
     return out, by_cat

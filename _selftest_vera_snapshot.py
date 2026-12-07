@@ -2532,6 +2532,37 @@ def t_house_fields():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_obj_fields():
+    """对象属性：朝向 / 任务 / 精英 / 冻结（都是定长原地改）。"""
+    import vera_edit
+    import vera_read
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    objs, _c = vera_read.objects(sess)
+    if not objs:
+        raise SkipTest('没有对象')
+    o = objs[0]
+    f0, m0, v0, d0 = o['facing'], o['mission'], o['veterancy'], o['deactivated']
+    vera_edit.set_object_field(sess, o, facing=49152, mission=16,
+                               veterancy=2.0, deactivated=True)
+    got = next(x for x in vera_read.objects(sess)[0] if x['id'] == o['id'])
+    assert got['facing'] == 49152, got['facing']
+    assert got['mission'] == 16
+    assert abs(got['veterancy'] - 2.0) < 1e-6
+    assert got['deactivated'] is True
+    vera_edit.set_object_field(sess, got, facing=f0, mission=m0,
+                               veterancy=v0, deactivated=d0)
+    back = next(x for x in vera_read.objects(sess)[0] if x['id'] == o['id'])
+    assert (back['facing'], back['mission'], abs(back['veterancy'] - v0) < 1e-6,
+            back['deactivated']) == (f0, m0, True, d0)
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2582,6 +2613,7 @@ def run():
         ('关联链 设下级/摘出（可选）', t_chain_detach),
         ('路径点表（可选）', t_waypoints),
         ('阵营四项 + 可见区域（可选）', t_house_fields),
+        ('对象 朝向/任务/精英/冻结（可选）', t_obj_fields),
     ]
     for name, fn in tests:
         check(name, fn)

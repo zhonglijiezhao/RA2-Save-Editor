@@ -323,6 +323,63 @@ def set_object_owner(sess, obj, owner_id):
     obj['owner_id'] = int(owner_id)
 
 
+VET_TEXT = {0.0: '新兵', 1.0: '精兵', 2.0: '精英'}
+
+
+def set_object_field(sess, obj, facing=None, mission=None, veterancy=None,
+                     deactivated=None):
+    """改对象的 朝向 / 任务 / 精英等级 / 冻结（都是定长字段，原地写）。
+
+    · `facing` 0..65535（1/65536 圈；16384=东、32768=南、49152=西）；
+    · `mission` = 原版 `MissionId` 枚举（-1 无 / 5 守卫 / 16 坚毅 …）；
+    · `veterancy` 0 新兵 / 1 精兵 / 2 精英 —— 写的是 f32 `raw`（实测 0.0/1.0/2.0），
+      `rank_cache` 在存档里恒为 255（未缓存），不用管；
+    · `deactivated` = 冻结（不参与逻辑，但仍在场上）。
+    """
+    import struct
+    patched = bytearray(sess.buf)
+    changes = []
+
+    def _need(key):
+        off = obj.get(key + '_off')
+        if off is None:
+            raise ValueError('这个对象读不到 %s（%s）' % (key, obj.get('type')))
+        return off
+
+    if facing is not None:
+        if not (0 <= int(facing) <= 65535):
+            raise ValueError('朝向要 0..65535（1/65536 圈），收到 %r' % (facing,))
+        off = _need('facing')
+        old = struct.unpack_from('<H', patched, off)[0]
+        struct.pack_into('<H', patched, off, int(facing))
+        obj['facing'] = int(facing)
+        changes.append(('朝向', old, int(facing), off))
+    if mission is not None:
+        off = _need('mission')
+        old = struct.unpack_from('<i', patched, off)[0]
+        struct.pack_into('<i', patched, off, int(mission))
+        obj['mission'] = int(mission)
+        changes.append(('任务', old, int(mission), off))
+    if veterancy is not None:
+        v = float(veterancy)
+        if v not in (0.0, 1.0, 2.0):
+            raise ValueError('精英等级只认 0/1/2（新兵/精兵/精英），收到 %r' % (veterancy,))
+        off = _need('veterancy')
+        old = struct.unpack_from('<f', patched, off)[0]
+        struct.pack_into('<f', patched, off, v)
+        obj['veterancy'] = v
+        changes.append(('精英', old, v, off))
+    if deactivated is not None:
+        off = _need('deactivated')
+        old = bool(patched[off])
+        patched[off] = 1 if deactivated else 0
+        obj['deactivated'] = bool(deactivated)
+        changes.append(('冻结', old, bool(deactivated), off))
+    sess.buf = bytes(patched)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+    return changes
+
+
 def house_choices(items):
     """→ [(名字, InternedId)]，给"改所属方"下拉用。"""
     return [(it['name'], it['name_id']) for it in items]
