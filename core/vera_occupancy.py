@@ -1576,6 +1576,7 @@ def move_unit_fast(sess, obj, rx, ry, verify_after=True):
     if old == (rx, ry):
         return rx, ry
     occ, _n = occupancy(sess)
+    check_placement(sess, [(rx, ry)])
     if occ.get((rx, ry)):
         raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象'
                          % (rx, ry, len(occ[(rx, ry)])))
@@ -1691,6 +1692,7 @@ def clone_unit_fast(sess, obj, rx, ry, verify_after=True):
     if obj.get('airborne'):
         raise ValueError('离地单位暂不支持克隆（空中槽位每格唯一）')
     occ, _n = occupancy(sess)
+    check_placement(sess, [(rx, ry)])
     if occ.get((rx, ry)):
         raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象'
                          % (rx, ry, len(occ[(rx, ry)])))
@@ -2074,6 +2076,7 @@ def clone_building_fast(sess, obj, rx, ry, verify_after=True):
         raise ValueError('建筑 %d 在占位格里没有登记（墙/装饰类不占格，不能克隆）'
                          % obj['id'])
     rel = [(c[0] - base[0], c[1] - base[1], l) for c, l in cells]
+    check_placement(sess, [(rx + dx, ry + dy) for dx, dy, _l in rel], '地基')
     targets = []
     for dx, dy, l in rel:
         t = (rx + dx, ry + dy)
@@ -2207,3 +2210,115 @@ def clone_building_fast(sess, obj, rx, ry, verify_after=True):
         if end != len(sess.buf):
             raise vera_walk.Desync(end, '克隆建筑后长度对不上（%d / %d）' % (end, len(sess.buf)))
     return new_bid
+
+
+# ============================================================================
+# 坐标合法性：RA2 的地图是**等距菱形**，不是矩形
+# ============================================================================
+_BOUNDS_CACHE = {}
+
+
+def placement_bounds(sess):
+    ck = id(sess.walker)
+    hit = _BOUNDS_CACHE.get(ck)
+    if hit is not None:
+        return hit[1]
+    b = _placement_bounds(sess)
+    if len(_BOUNDS_CACHE) > 4:
+        _BOUNDS_CACHE.clear()
+    _BOUNDS_CACHE[ck] = (sess.walker, b)
+    return b
+
+
+def cell_ok(b, cells):
+    """不抛异常的快速判断：一批格子在不在图内。"""
+    for (x, y) in cells:
+        if b['mode'] == 'diamond':
+            w = b['size']
+            if not (w - 1 <= x + y <= 3 * w - 3) or abs(x - y) > w - 1:
+                return False
+        elif b['mode'] == 'grid':
+            if not (0 <= x < b['grid'][0] and 0 <= y < b['grid'][1]):
+                return False
+        elif b.get('envelope'):
+            e = b['envelope']
+            if not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
+                return False
+    return True
+
+
+def _placement_bounds(sess):
+    """→ 落点合法范围。**RA2 的地图是等距菱形，不是矩形**。
+
+    权威尺寸：`[Map] Size=W`（`sim.playfield_bounds.base`），坐标空间是 `2W × 2W`
+    （`sim.map.overlay_grid.width/height`，实测 ALL01UMD 是 160×160 / W=80）。
+    菱形判据（RA2 标准）：`W-1 ≤ x+y ≤ 3W-3` 且 `|x-y| ≤ W-1`。
+    """
+    out = {}
+    cells = list(occupancy(sess)[0])
+    if cells:
+        sums = [c[0] + c[1] for c in cells]
+        diffs = [c[0] - c[1] for c in cells]
+        out['envelope'] = {'x': (min(c[0] for c in cells), max(c[0] for c in cells)),
+                           'y': (min(c[1] for c in cells), max(c[1] for c in cells)),
+                           'sum': (min(sums), max(sums)), 'diff': (min(diffs), max(diffs))}
+    size = None
+    try:
+        off, _e, tp = sess.walker.resolve(['sim', 'playfield_bounds'])
+        if sess.buf[off]:
+            f, _e2 = sess.walker.struct_fields('PlayfieldBounds', off + 1)
+            m = {n: (x, y, tt) for n, x, y, tt in f}
+            size = struct.unpack_from('<i', sess.buf, m['base'][0])[0]
+    except Exception:                                  # noqa: BLE001
+        pass
+    grid = None
+    try:
+        off, _e, tp = sess.walker.resolve(['sim', 'map', 'overlay_grid'])
+        if sess.buf[off]:
+            f, _e2 = sess.walker.struct_fields('OverlayGrid', off + 1)
+            m = {n: (x, y, tt) for n, x, y, tt in f}
+            gw = struct.unpack_from('<H', sess.buf, m['width'][0])[0]
+            gh = struct.unpack_from('<H', sess.buf, m['height'][0])[0]
+            if 0 < gw < 4096 and 0 < gh < 4096:
+                grid = (gw, gh)
+    except Exception:                                  # noqa: BLE001
+        pass
+    out['size'] = size
+    out['grid'] = grid
+    if size and grid and grid[0] == 2 * size and grid[1] == 2 * size:
+        out['mode'] = 'diamond'          # 能用 Size 推出菱形（ALL01UMD 就是这种）
+    elif grid:
+        out['mode'] = 'grid'             # 只能用网格矩形（SOV01UMD：510×510，推不出菱形）
+    else:
+        out['mode'] = 'envelope'
+    return out
+
+
+def check_placement(sess, cells, what='目标'):
+    """检查落点是否在图内。不合法就抛，消息里给出可用的范围。"""
+    b = placement_bounds(sess)
+    for (x, y) in cells:
+        ok = True
+        why = ''
+        if b['mode'] == 'diamond':
+            w = b['size']
+            if not (w - 1 <= x + y <= 3 * w - 3):
+                ok, why = False, 'x+y=%d 不在 %d..%d（菱形上下边）' % (x + y, w - 1, 3 * w - 3)
+            elif abs(x - y) > w - 1:
+                ok, why = False, '|x-y|=%d 超出 %d（菱形左右边）' % (abs(x - y), w - 1)
+        elif b['mode'] == 'grid':
+            if not (0 <= x < b['grid'][0] and 0 <= y < b['grid'][1]):
+                ok, why = False, '超出地形网格 %dx%d' % b['grid']
+        elif b['envelope']:
+            e = b['envelope']
+            if not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
+                ok, why = False, '在本档已有格点范围之外'
+        if not ok:
+            env = b.get('envelope') or {}
+            raise ValueError(
+                '%s (%d,%d) 不是这张图的合法格子（%s）。\n'
+                '本档：Size=%s、地形网格=%s；已有对象的格点范围 x %s..%s、y %s..%s。\n'
+                '菱形外的坐标在 FA2 里就是「无效坐标」，放过去也进不了游戏。'
+                % (what, x, y, why, b['size'], b['grid'],
+                   env.get('x', ('?', '?'))[0], env.get('x', ('?', '?'))[1],
+                   env.get('y', ('?', '?'))[0], env.get('y', ('?', '?'))[1]))

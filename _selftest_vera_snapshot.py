@@ -308,6 +308,24 @@ def t_layout_parse():
         assert 'RulesCompatibility' in s.enums, '缺枚举 RulesCompatibility'
 
 
+
+def _free_spot(sess, rel=((0, 0),), lo=30, hi=140):
+    """找一个"空 + 图内"的落点。★必须过 `check_placement`：等距菱形外的格子
+    虽然空，但 FA2 会报「无效坐标」、游戏也进不去（玩家实测踩过 20,20）。"""
+    import vera_occupancy as oc
+    occ, _n = oc.occupancy(sess)
+    rawg, _r = oc.raw(sess)
+    bd = oc.placement_bounds(sess)
+    for y in range(lo, hi):
+        for x in range(lo, hi):
+            if any((x + dx, y + dy) in occ or (x + dx, y + dy) in rawg
+                   for dx, dy in rel):
+                continue
+            if not oc.cell_ok(bd, [(x + dx, y + dy) for dx, dy in rel]):
+                continue
+            return (x, y)
+    return None
+
 def _air_save():
     """带飞行单位的样本（玩家 2026-12-05 那份）；不在就跳过相关用例。"""
     d = os.path.join('F:', os.sep, 'YURI', 'VERA20K', 'saves')
@@ -778,15 +796,7 @@ def t_move_building():
         raise SkipTest('没有建筑')
     cells = oc._cells_of(sess, b['id'])
     rel = [(c[0] - b['rx'], c[1] - b['ry']) for c, _l in cells]
-    occ, _n = oc.occupancy(sess)
-    spot = None
-    for y in range(90, 130):
-        for x in range(90, 130):
-            if all((x + dx, y + dy) not in occ for dx, dy in rel):
-                spot = (x, y)
-                break
-        if spot:
-            break
+    spot = _free_spot(sess, rel)
     if spot is None:
         raise SkipTest('找不到整块空地')
     old = (b['rx'], b['ry'])
@@ -824,15 +834,7 @@ def t_clone_building():
         raise SkipTest('没有建筑')
     cells = oc._cells_of(sess, b['id'])
     rel = [(c[0] - b['rx'], c[1] - b['ry']) for c, _l in cells]
-    occ, _n = oc.occupancy(sess)
-    spot = None
-    for y in range(70, 140):
-        for x in range(70, 140):
-            if all((x + dx, y + dy) not in occ for dx, dy in rel):
-                spot = (x, y)
-                break
-        if spot:
-            break
+    spot = _free_spot(sess, rel)
     if spot is None:
         raise SkipTest('找不到能放整块地基的空地')
     new_id = oc.clone_object(sess, b, spot[0], spot[1])
@@ -874,10 +876,7 @@ def t_clone_infantry():
     inf = next((o for o in objs if o['cat'] == 'Infantry'), None)
     if inf is None:
         raise SkipTest('这份档没有步兵')
-    occ, _n = oc.occupancy(sess)
-    rawg, _r = oc.raw(sess)
-    spot = next(((x, y) for y in range(90, 121) for x in range(100, 131)
-                 if (x, y) not in occ and (x, y) not in rawg), None)
+    spot = _free_spot(sess, ((0, 0),))
     if spot is None:
         raise SkipTest('找不到干净格子')
     new_id = oc.clone_object(sess, inf, spot[0], spot[1])
@@ -1158,16 +1157,7 @@ def t_aircraft():
 
     # ③ 克隆一架落地的飞机（在占位列表里、带 0x40）
     plane = air[0]
-    occ, _n = oc.occupancy(sess)
-    rawg, _r = oc.raw(sess)
-    spot = None
-    for y in range(50, 110):
-        for x in range(50, 120):
-            if (x, y) not in occ and (x, y) not in rawg:
-                spot = (x, y)
-                break
-        if spot:
-            break
+    spot = _free_spot(sess, ((0, 0),))
     assert spot, '找不到空格'
     nid = oc.clone_object(sess, plane, spot[0], spot[1])
     clone = next(o for o in vera_read.objects(sess)[0] if o['id'] == nid)
@@ -2018,15 +2008,7 @@ def t_move_building():
         raise SkipTest('没有建筑')
     cells = oc._cells_of(sess, b['id'])
     rel = [(c[0] - b['rx'], c[1] - b['ry']) for c, _l in cells]
-    occ, _n = oc.occupancy(sess)
-    spot = None
-    for y in range(90, 130):
-        for x in range(90, 130):
-            if all((x + dx, y + dy) not in occ for dx, dy in rel):
-                spot = (x, y)
-                break
-        if spot:
-            break
+    spot = _free_spot(sess, rel)
     if spot is None:
         raise SkipTest('找不到整块空地')
     old = (b['rx'], b['ry'])
@@ -2064,15 +2046,7 @@ def t_clone_building():
         raise SkipTest('没有建筑')
     cells = oc._cells_of(sess, b['id'])
     rel = [(c[0] - b['rx'], c[1] - b['ry']) for c, _l in cells]
-    occ, _n = oc.occupancy(sess)
-    spot = None
-    for y in range(70, 140):
-        for x in range(70, 140):
-            if all((x + dx, y + dy) not in occ for dx, dy in rel):
-                spot = (x, y)
-                break
-        if spot:
-            break
+    spot = _free_spot(sess, rel)
     if spot is None:
         raise SkipTest('找不到能放整块地基的空地')
     new_id = oc.clone_object(sess, b, spot[0], spot[1])
@@ -2114,10 +2088,7 @@ def t_clone_infantry():
     inf = next((o for o in objs if o['cat'] == 'Infantry'), None)
     if inf is None:
         raise SkipTest('这份档没有步兵')
-    occ, _n = oc.occupancy(sess)
-    rawg, _r = oc.raw(sess)
-    spot = next(((x, y) for y in range(90, 121) for x in range(100, 131)
-                 if (x, y) not in occ and (x, y) not in rawg), None)
+    spot = _free_spot(sess, ((0, 0),))
     if spot is None:
         raise SkipTest('找不到干净格子')
     new_id = oc.clone_object(sess, inf, spot[0], spot[1])
@@ -2398,16 +2369,7 @@ def t_aircraft():
 
     # ③ 克隆一架落地的飞机（在占位列表里、带 0x40）
     plane = air[0]
-    occ, _n = oc.occupancy(sess)
-    rawg, _r = oc.raw(sess)
-    spot = None
-    for y in range(50, 110):
-        for x in range(50, 120):
-            if (x, y) not in occ and (x, y) not in rawg:
-                spot = (x, y)
-                break
-        if spot:
-            break
+    spot = _free_spot(sess, ((0, 0),))
     assert spot, '找不到空格'
     nid = oc.clone_object(sess, plane, spot[0], spot[1])
     clone = next(o for o in vera_read.objects(sess)[0] if o['id'] == nid)
