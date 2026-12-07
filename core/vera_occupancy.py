@@ -583,6 +583,11 @@ def entity_field_offsets(sess, eid):
                 'start': start,
                 'stable_id': 0,
                 'rx': pm['rx'][0] - start, 'ry': pm['ry'][0] - start,
+                'z': pm['z'][0] - start,
+                # ★+1 跳过 Option 的 tag 字节：这里要的是**值**的偏移，
+                #   写成 tag 偏移会把 4 字节覆盖到 tag 上，整条 Position 就歪了（踩过）
+                'exact_z': (pm['exact_z_leptons'][0] - start + 1
+                            if sess.buf[pm['exact_z_leptons'][0]] else None),
                 'health': hm['current'][0] - start,
                 'owner': m['owner'][0] - start,
             }
@@ -643,6 +648,7 @@ def clone_unit(sess, obj, rx, ry):
     struct.pack_into('<Q', raw, 0, new_id)
     struct.pack_into('<H', raw, fo['rx'], rx)
     struct.pack_into('<H', raw, fo['ry'], ry)
+    _level_in_copy(sess, raw, terrain_level_at(sess, rx, ry), fo)
 
     path_ent = ['sim', 'substrate', 'entities']
     n_ent = sess.walker.locate(path_ent)['count']
@@ -784,6 +790,7 @@ def clone_building(sess, obj, rx, ry, copy_extras=True, clone_anims=True):
     struct.pack_into('<Q', raw, 0, new_id)
     struct.pack_into('<H', raw, fo['rx'], rx)
     struct.pack_into('<H', raw, fo['ry'], ry)
+    _level_in_copy(sess, raw, terrain_level_at(sess, rx, ry), fo)
 
     path_ent = ['sim', 'substrate', 'entities']
     n_ent = sess.walker.locate(path_ent)['count']
@@ -1650,6 +1657,7 @@ def move_unit_fast(sess, obj, rx, ry, verify_after=True):
     fo = entity_field_offsets(sess, obj['id'])
     patches = [(fo['start'] + fo['rx'], struct.pack('<H', rx)),
                (fo['start'] + fo['ry'], struct.pack('<H', ry))]
+    patches += _level_patches(sess, obj['id'], terrain_level_at(sess, rx, ry))
     apply_batch(sess, edits, patches)
     if verify_after:
         end = vera_edit.verify(sess.schema, sess.buf)
@@ -1708,6 +1716,7 @@ def clone_unit_fast(sess, obj, rx, ry, verify_after=True):
     struct.pack_into('<Q', raw, 0, new_id)
     struct.pack_into('<H', raw, fo['rx'], rx)
     struct.pack_into('<H', raw, fo['ry'], ry)
+    _level_in_copy(sess, raw, terrain_level_at(sess, rx, ry), fo)
 
     def _end_of(seq_path_offsets):
         return seq_path_offsets
@@ -2012,6 +2021,7 @@ def move_building_fast(sess, obj, rx, ry, verify_after=True):
     fo = entity_field_offsets(sess, obj['id'])
     patches.append((fo['start'] + fo['rx'], struct.pack('<H', rx)))
     patches.append((fo['start'] + fo['ry'], struct.pack('<H', ry)))
+    patches += _level_patches(sess, obj['id'], terrain_level_at(sess, rx, ry))
     ddx, ddy = rx - base[0], ry - base[1]
     anims = {aid for (bid, _s), aid in building_anim_refs(sess).items() if bid == obj['id']}
     if anims:
@@ -2039,10 +2049,12 @@ _CAT_CACHE = {}
 
 
 def _cat_of(sess, eid):
+    """对象 id → 类别。★缓存里必须**同时存 walker**，否则 id 被回收复用后会拿到
+    上一份存档的类别表（踩过：批量改所属的用例偶发失败）。"""
     ck = id(sess.walker)
     hit = _CAT_CACHE.get(ck)
-    if hit is None or hit[0] != ck:
-        hit = (ck, {o['id']: o['cat'] for o in _objects_cache(sess)})
+    if hit is None:
+        hit = (sess.walker, {o['id']: o['cat'] for o in _objects_cache(sess)})
         if len(_CAT_CACHE) > 4:
             _CAT_CACHE.clear()
         _CAT_CACHE[ck] = hit
@@ -2109,6 +2121,7 @@ def clone_building_fast(sess, obj, rx, ry, verify_after=True):
     struct.pack_into('<Q', raw, 0, new_bid)
     struct.pack_into('<H', raw, fo['rx'], rx)
     struct.pack_into('<H', raw, fo['ry'], ry)
+    _level_in_copy(sess, raw, terrain_level_at(sess, rx, ry), fo)
 
     # ③ 动画副本：逐个复制，改 id / native / owner / 坐标；槽位指回新动画
     slots = building_slot_offsets(sess, obj['id'])
@@ -2335,19 +2348,18 @@ def check_placement(sess, cells, what='目标', anchor=None):
         if not (W < x + y <= W + 2 * H and abs(x - y) < W):
             c = iso_to_cell(x, y, W)
             raise ValueError(
-                '%s (%d,%d) 在图外（引擎的菱形判据：%d < x+y ≤ %d 且 |x-y| < %d）。'
-                '\n换算成 FA2 坐标是 %s。'
+                '%s (%d,%d) 在图外（菱形判据：%d < x+y ≤ %d 且 |x-y| < %d）。'
+                '\n该点%s。'
                 % (what, x, y, W, W + 2 * H, W,
-                   ('(%d,%d)' % c) if c else '半格（不是整数格）'))
+                   '本身也不满足 FA2 的整数格要求（x+y-W 为奇数）' if c is None else ''))
     if anchor is not None:
         c = iso_to_cell(anchor[0], anchor[1], W)
         if c is None:
             raise ValueError(
-                '%s (%d,%d) 不是整数格：FA2 的坐标是 (x-y+W)/2、(x+y-W)/2，必须整除，'
-                '这里 x+y-W=%d 是奇数 ⇒ FA2 会报「无效坐标」。\n'
-                '本图 Size=%d×%d；请挑整数格的点（例如 FA2 (1,1) = 存档 (%d,%d)）。'
-                % (what, anchor[0], anchor[1], anchor[0] + anchor[1] - W, W, H,
-                   1 + 1, W + 1 - 1))
+                '%s (%d,%d) 是"半格"：FA2 的坐标输入只认 x+y-W 为**偶数**的格子'
+                '（这里 x+y-W=%d 是奇数）⇒ FA2 会报「无效坐标」，虽然引擎能载入。\n'
+                '本图 Size=%d×%d；相邻的整数格通常把 x 或 y 挪 1 就是。'
+                % (what, anchor[0], anchor[1], anchor[0] + anchor[1] - W, W, H))
         if not (0 <= c[0] < W and 0 <= c[1] < H):
             raise ValueError(
                 '%s (%d,%d) 超出地图：FA2 坐标是 (%d,%d)，本图只有 %d×%d 格（0..%d / 0..%d）。'
@@ -2428,9 +2440,50 @@ def check_terrain(sess, cells, what='目标'):
 
 
 def fa2_coord(sess, x, y):
-    """→ 'FA2 (cx,cy)' 或 '半格'，给人看的坐标标签。"""
+    """给人看的坐标标签。
+
+    ★★★**FA2 显示的坐标就是存档里的 (x,y)**（玩家截图里「当前坐标: 210, 226」
+      与存档里的 210,226 完全一致）—— 不存在第二套"格子坐标"。我上一版推的
+      (cx,cy) 换算是错的，这里只做"是不是整数格"的提示。
+    """
     W, _H, _S = map_dims(sess)
     if not W:
         return '(%d,%d)' % (x, y)
-    c = iso_to_cell(x, y, W)
-    return '（半格）' if c is None else 'FA2 (%d,%d)' % c
+    return '(%d,%d)' % (x, y) if iso_to_cell(x, y, W) else '(%d,%d)［半格］' % (x, y)
+
+
+def terrain_level_at(sess, x, y):
+    """该格的地形高度（`levels[]`）；没有地形网格时返回 None。"""
+    g = terrain_grid(sess)
+    if not g or not (0 <= x < g['w'] and 0 <= y < g['h']):
+        return None
+    return sess.buf[g['level'] + y * g['w'] + x]
+
+
+def _level_patches(sess, eid, level):
+    """把对象的**海拔**改到目标格的高度：`position.z` 与 `exact_z_leptons`。
+
+    ★★"向上了一格"的根因：克隆建筑时只改了 `rx/ry`，`z` 还是模板的（YAPOWR 模板在
+      高度 8 的台地上），新位置是高度 0 ⇒ 建筑浮起 8 层，等距视角里就像往上偏了一格。
+      引擎的 `exact_z_leptons` 与 `z` 的关系实测是 `exact = level * 104`。
+    """
+    if level is None:
+        return []
+    fo = entity_field_offsets(sess, eid)
+    out = [(fo['start'] + fo['z'], bytes([level & 0xFF]))]
+    if fo.get('exact_z') is not None:
+        out.append((fo['start'] + fo['exact_z'], struct.pack('<i', level * 104)))
+    return out
+
+
+def _level_in_copy(sess, raw, level, fo):
+    """克隆副本里就地改海拔（用 `entity_field_offsets` 给的**相对**偏移）。
+
+    ★踩过：这里一开始写了硬编码 4/5/6 —— 那是实体头部的 emp/stage 字段，
+      不是 `position.z`，结果把副本头部改坏、海拔没变。
+    """
+    if level is None or fo.get('z') is None:
+        return
+    struct.pack_into('<B', raw, fo['z'], level & 0xFF)
+    if fo.get('exact_z') is not None:
+        struct.pack_into('<i', raw, fo['exact_z'], level * 104)
