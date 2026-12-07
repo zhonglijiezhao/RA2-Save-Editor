@@ -133,6 +133,9 @@ class VeraSaveWindow(tk.Toplevel):
         self.tab_link = tk.Frame(self.nb, bg='#ffffff')
         self._build_links(self.tab_link)
         self.nb.add(self.tab_link, text='挂接')
+        self.tab_tag = tk.Frame(self.nb, bg='#ffffff')
+        self._build_attach_tags(self.tab_tag)
+        self.nb.add(self.tab_tag, text='标签挂接')
         self.nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
         self._build_money(self.tab_money)
         self._build_objects(self.tab_obj)
@@ -365,6 +368,74 @@ class VeraSaveWindow(tk.Toplevel):
         self.lbl_link.config(text='%s 已放到 (%d,%d)；还没写盘'
                              % (name, r['cell'][0], r['cell'][1]), fg='#1d4ed8')
 
+    # ---- 页签 6：标签挂接（对象/小队 → 标签）----
+    def _build_attach_tags(self, parent):
+        tk.Label(parent, text='谁挂着哪个标签（`trigger_runtime.attachments`）：'
+                              '对象型(0) / 小队型(1) → 标签。解挂会整条删掉。',
+                 bg='#ffffff', fg='#6b7280', font=(FONT_UI, 8), justify='left',
+                 wraplength=760).pack(anchor='w', padx=2, pady=(8, 6))
+        wrap = tk.Frame(parent, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True, padx=2)
+        self.tree_tag = ttk.Treeview(wrap, columns=('kind', 'id', 'tag'), show='headings',
+                                     height=13)
+        for c, t, w, a in (('kind', '类型', 90, 'w'), ('id', '对象/小队 ID', 140, 'e'),
+                           ('tag', '标签', 160, 'w')):
+            self.tree_tag.heading(c, text=t)
+            self.tree_tag.column(c, width=w, anchor=a, stretch=(c == 'tag'))
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=self.tree_tag.yview)
+        self.tree_tag.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.tree_tag.pack(fill='both', expand=True, padx=1, pady=1, side='left')
+        bar = tk.Frame(parent, bg='#ffffff')
+        bar.pack(fill='x', pady=(6, 6))
+        self.lbl_tag = tk.Label(bar, text='还没读', bg='#ffffff', fg='#6b7280',
+                                font=(FONT_UI, 9), anchor='w')
+        self.lbl_tag.pack(side='left', fill='x', expand=True)
+        tk.Button(bar, text='解除挂接', width=10,
+                  command=self._detach_tag).pack(side='right', padx=4)
+        tk.Button(bar, text='刷新', width=7,
+                  command=self._reload_tags).pack(side='right')
+
+    def _reload_tags(self):
+        if not self.sess:
+            return
+        try:
+            import vera_tag_attach as vta
+            rows = vta.attachments(self.sess)
+            cells = vta.cell_tag_count(self.sess)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_tag.config(text='读不了：%s' % e, fg='#b91c1c')
+            return
+        self.att_rows = rows
+        self.tree_tag.delete(*self.tree_tag.get_children())
+        for i, r in enumerate(rows):
+            self.tree_tag.insert('', 'end', iid=str(i), values=(
+                '对象' if r['kind'] == 'object' else '小队', r['id'], r['tag_id']))
+        self.lbl_tag.config(text='挂接 %d 条；另有单元格标记 %d 条（键是打包索引，暂只读）'
+                                 % (len(rows), cells), fg='#047857')
+
+    def _detach_tag(self):
+        sel = self.tree_tag.selection()
+        if not sel or not getattr(self, 'att_rows', None):
+            self.lbl_tag.config(text='先选一条', fg='#b45309')
+            return
+        r = self.att_rows[int(sel[0])]
+        if not messagebox.askyesno('解除挂接',
+                                   '解除 %s %d 与标签 %s 的挂接？'
+                                   % ('对象' if r['kind'] == 'object' else '小队',
+                                      r['id'], r['tag_id']), parent=self):
+            return
+        try:
+            import vera_tag_attach as vta
+            vta.detach(self.sess, r)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_tag.config(text='解不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self._reload_tags()
+        self.lbl_tag.config(text='已解除 %d → %s；还没写盘' % (r['id'], r['tag_id']),
+                            fg='#1d4ed8')
+
     def _on_tab_changed(self, _ev=None):
         try:
             cur = self.nb.index(self.nb.select())
@@ -374,6 +445,8 @@ class VeraSaveWindow(tk.Toplevel):
             self._reload_teams()
         if cur == 4 and self.sess and not self.tree_link.get_children():
             self._reload_links()
+        if cur == 5 and self.sess and not self.tree_tag.get_children():
+            self._reload_tags()
 
     def _reload_teams(self):
         if not self.sess:

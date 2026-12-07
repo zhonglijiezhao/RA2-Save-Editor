@@ -309,6 +309,12 @@ def t_layout_parse():
 
 
 
+def _pack_save():
+    """→ 一份"有标签挂接"的样本（木乃伊之咒那份 80MB）。"""
+    cand = r'F:/YURI/VERA20K/saves/SOV01UMD.sav'
+    return cand if os.path.exists(cand) else None
+
+
 def _free_spot(sess, rel=((0, 0),), lo=30, hi=140):
     """找一个"空 + 图内"的落点。★必须过 `check_placement`：等距菱形外的格子
     虽然空，但 FA2 会报「无效坐标」、游戏也进不去（玩家实测踩过 20,20）。"""
@@ -2727,6 +2733,27 @@ def t_links():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_tag_attach():
+    """标签挂接：读 对象/小队 → 标签，并能解除一条。"""
+    import vera_edit
+    import vera_tag_attach as vta
+    p = _pack_save()
+    if not p:
+        raise SkipTest('带挂接的样本不在')
+    try:
+        sess = vera_edit.load(p)
+    except (vera_edit.NoSchema, FileNotFoundError):
+        raise SkipTest('读不了这个样本')
+    rows = vta.attachments(sess)
+    if not rows:
+        raise SkipTest('这份档没有标签挂接')
+    n0 = len(rows)
+    ok = vta.detach(sess, rows[0])
+    assert ok, '解挂失败'
+    assert len(vta.attachments(sess)) == n0 - 1
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2783,6 +2810,7 @@ def run():
         ('作战小队只读（可选）', t_teams),
         ('作战小队编辑/复制（可选）', t_team_edit),
         ('挂接 装载/卸载（可选）', t_links),
+        ('标签挂接（可选）', t_tag_attach),
     ]
     for name, fn in tests:
         check(name, fn)
