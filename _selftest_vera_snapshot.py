@@ -321,7 +321,9 @@ def _free_spot(sess, rel=((0, 0),), lo=30, hi=140):
             if any((x + dx, y + dy) in occ or (x + dx, y + dy) in rawg
                    for dx, dy in rel):
                 continue
-            if not oc.cell_ok(bd, [(x + dx, y + dy) for dx, dy in rel]):
+            if oc.iso_to_cell(x, y, bd['W']) is None:
+                continue                        # 锚点必须是整数格（FA2 才认）
+            if not oc.cell_ok(bd, [(x + dx, y + dy) for dx, dy in rel], anchor=(x, y)):
                 continue
             try:
                 oc.check_terrain(sess, [(x + dx, y + dy) for dx, dy in rel])

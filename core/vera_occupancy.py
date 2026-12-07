@@ -1576,7 +1576,7 @@ def move_unit_fast(sess, obj, rx, ry, verify_after=True):
     if old == (rx, ry):
         return rx, ry
     occ, _n = occupancy(sess)
-    check_placement(sess, [(rx, ry)])
+    check_placement(sess, [(rx, ry)], anchor=(rx, ry))
     if occ.get((rx, ry)):
         raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象'
                          % (rx, ry, len(occ[(rx, ry)])))
@@ -1692,7 +1692,7 @@ def clone_unit_fast(sess, obj, rx, ry, verify_after=True):
     if obj.get('airborne'):
         raise ValueError('离地单位暂不支持克隆（空中槽位每格唯一）')
     occ, _n = occupancy(sess)
-    check_placement(sess, [(rx, ry)])
+    check_placement(sess, [(rx, ry)], anchor=(rx, ry))
     if occ.get((rx, ry)):
         raise ValueError('目标格 (%d,%d) 上已经有 %d 个对象'
                          % (rx, ry, len(occ[(rx, ry)])))
@@ -2076,7 +2076,8 @@ def clone_building_fast(sess, obj, rx, ry, verify_after=True):
         raise ValueError('建筑 %d 在占位格里没有登记（墙/装饰类不占格，不能克隆）'
                          % obj['id'])
     rel = [(c[0] - base[0], c[1] - base[1], l) for c, l in cells]
-    check_placement(sess, [(rx + dx, ry + dy) for dx, dy, _l in rel], '地基')
+    check_placement(sess, [(rx + dx, ry + dy) for dx, dy, _l in rel], '地基',
+                    anchor=(rx, ry))
     check_terrain(sess, [(rx + dx, ry + dy) for dx, dy, _l in rel], '地基')
     targets = []
     for dx, dy, l in rel:
@@ -2219,119 +2220,139 @@ def clone_building_fast(sess, obj, rx, ry, verify_after=True):
 _BOUNDS_CACHE = {}
 
 
+def map_dims(sess):
+    """→ (W, H, S)：地图的格子宽、高，以及等距网格边长 S=W+H。
+
+    · `W` = `sim.playfield_bounds.base`（就是地图 `[Map] Size=` 的第 3 个数，
+      实测 all01umd.map 是 `Size=0,0,80,80`、sov01umd.map 是 `Size=0,0,110,400`）；
+    · `S` = `sim.map.overlay_grid.width`（实测 160 / 510，正好等于 W+H）；
+    · `H` = S - W（存档里没有单独存地图高度，只能这么反推）。
+    """
+    W = H = S = None
+    try:
+        off, _e, _t = sess.walker.resolve(['sim', 'playfield_bounds'])
+        if sess.buf[off]:
+            f, _e2 = sess.walker.struct_fields('PlayfieldBounds', off + 1)
+            m = {n: (a, b, t) for n, a, b, t in f}
+            W = struct.unpack_from('<i', sess.buf, m['base'][0])[0]
+    except Exception:                                  # noqa: BLE001
+        pass
+    try:
+        off, _e, _t = sess.walker.resolve(['sim', 'map', 'overlay_grid'])
+        if sess.buf[off]:
+            f, _e2 = sess.walker.struct_fields('OverlayGrid', off + 1)
+            m = {n: (a, b, t) for n, a, b, t in f}
+            S = struct.unpack_from('<H', sess.buf, m['width'][0])[0]
+    except Exception:                                  # noqa: BLE001
+        pass
+    if W and S and S > W:
+        H = S - W
+    return W, H, S
+
+
+def iso_to_cell(x, y, W):
+    """存档坐标 → **FA2 的格子坐标**。不是整数格就返回 None。
+
+    ★★★ 这是本轮的关键：
+      存档里的 `Position.rx/ry` 是**半格精度**的等距坐标（0..W+H），
+      而 FA2 的「全局搜索▸坐标」用的是**整数格** (cx, cy) ∈ [0,W)×[0,H)。
+      换算：`cx = (x - y + W) / 2`、`cy = (x + y - W) / 2` —— **必须整除**。
+      玩家实测：`(20,20)`、`(221,202)` 在 FA2 里都报「无效坐标」，
+      因为这两个点换算后都落在半格上（`x+y-W` 是奇数）。
+    """
+    t = x + y - W
+    u = x - y + W
+    if t % 2 or u % 2:
+        return None
+    return u // 2, t // 2
+
+
+def cell_to_iso(cx, cy, W):
+    """FA2 格子坐标 → 存档坐标：`x = cx + cy`、`y = W + cy - cx`。"""
+    return cx + cy, W + cy - cx
+
+
 def placement_bounds(sess):
+    """→ 落点合法范围（带缓存）。**与 FA2 一致：必须是整数格且在 [0,W)×[0,H)。**"""
     ck = id(sess.walker)
     hit = _BOUNDS_CACHE.get(ck)
     if hit is not None:
         return hit[1]
-    b = _placement_bounds(sess)
+    W, H, S = map_dims(sess)
+    cells = list(occupancy(sess)[0])
+    env = None
+    if cells:
+        sums = [c[0] + c[1] for c in cells]
+        diffs = [c[0] - c[1] for c in cells]
+        env = {'x': (min(c[0] for c in cells), max(c[0] for c in cells)),
+               'y': (min(c[1] for c in cells), max(c[1] for c in cells)),
+               'sum': (min(sums), max(sums)), 'diff': (min(diffs), max(diffs))}
+    b = {'W': W, 'H': H, 'S': S, 'envelope': env,
+         'mode': 'cells' if (W and H) else 'envelope'}
     if len(_BOUNDS_CACHE) > 4:
         _BOUNDS_CACHE.clear()
     _BOUNDS_CACHE[ck] = (sess.walker, b)
     return b
 
 
-def cell_ok(b, cells):
-    """不抛异常的快速判断：一批格子在不在图内。"""
+def cell_ok(b, cells, anchor=None):
+    """不抛异常的快速判断：这批格子在不在**地图菱形**里（引擎口径）。
+
+    ★只有**锚点**需要是"整数格"（FA2 能显示的坐标）；地基其它格子随锚点走，
+      它们的 `x+y` 奇偶会交替 —— 要求每格都整数是错的（一栋 2×2 建筑必然一半奇一半偶）。
+    """
+    if b['mode'] == 'cells':
+        W, H = b['W'], b['H']
+        for (x, y) in cells:
+            if not (W < x + y <= W + 2 * H and abs(x - y) < W):
+                return False
+        if anchor is not None:
+            c = iso_to_cell(anchor[0], anchor[1], W)
+            if c is None or not (0 <= c[0] < W and 0 <= c[1] < H):
+                return False
+        return True
+    e = b.get('envelope')
+    if not e:
+        return True
     for (x, y) in cells:
-        if b['mode'] == 'diamond':
-            w = b['size']
-            if not (w - 1 <= x + y <= 3 * w - 3) or abs(x - y) > w - 1:
-                return False
-        elif b['mode'] == 'grid':
-            # ★网格矩形不够用：超出"已有格点范围"太多的地方就是图外的死角
-            #   （SOV01UMD 上 (0,0) 落在矩形里，但根本不在图上）。留 4 格余量。
-            if not (0 <= x < b['grid'][0] and 0 <= y < b['grid'][1]):
-                return False
-            e = b.get('envelope')
-            if e and not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
-                return False
-        elif b.get('envelope'):
-            e = b['envelope']
-            if not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
-                return False
+        if not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
+            return False
     return True
 
 
-def _placement_bounds(sess):
-    """→ 落点合法范围。**RA2 的地图是等距菱形，不是矩形**。
+def check_placement(sess, cells, what='目标', anchor=None):
+    """检查落点是否在图上。判据 = **FA2 口径的整数格坐标**。
 
-    权威尺寸：`[Map] Size=W`（`sim.playfield_bounds.base`），坐标空间是 `2W × 2W`
-    （`sim.map.overlay_grid.width/height`，实测 ALL01UMD 是 160×160 / W=80）。
-    菱形判据（RA2 标准）：`W-1 ≤ x+y ≤ 3W-3` 且 `|x-y| ≤ W-1`。
+    `cx = (x-y+W)/2`、`cy = (x+y-W)/2` 必须整除，且 cx∈[0,W)、cy∈[0,H)。
     """
-    out = {}
-    cells = list(occupancy(sess)[0])
-    if cells:
-        sums = [c[0] + c[1] for c in cells]
-        diffs = [c[0] - c[1] for c in cells]
-        out['envelope'] = {'x': (min(c[0] for c in cells), max(c[0] for c in cells)),
-                           'y': (min(c[1] for c in cells), max(c[1] for c in cells)),
-                           'sum': (min(sums), max(sums)), 'diff': (min(diffs), max(diffs))}
-    size = None
-    try:
-        off, _e, tp = sess.walker.resolve(['sim', 'playfield_bounds'])
-        if sess.buf[off]:
-            f, _e2 = sess.walker.struct_fields('PlayfieldBounds', off + 1)
-            m = {n: (x, y, tt) for n, x, y, tt in f}
-            size = struct.unpack_from('<i', sess.buf, m['base'][0])[0]
-    except Exception:                                  # noqa: BLE001
-        pass
-    grid = None
-    try:
-        off, _e, tp = sess.walker.resolve(['sim', 'map', 'overlay_grid'])
-        if sess.buf[off]:
-            f, _e2 = sess.walker.struct_fields('OverlayGrid', off + 1)
-            m = {n: (x, y, tt) for n, x, y, tt in f}
-            gw = struct.unpack_from('<H', sess.buf, m['width'][0])[0]
-            gh = struct.unpack_from('<H', sess.buf, m['height'][0])[0]
-            if 0 < gw < 4096 and 0 < gh < 4096:
-                grid = (gw, gh)
-    except Exception:                                  # noqa: BLE001
-        pass
-    out['size'] = size
-    out['grid'] = grid
-    if size and grid and grid[0] == 2 * size and grid[1] == 2 * size:
-        out['mode'] = 'diamond'          # 能用 Size 推出菱形（ALL01UMD 就是这种）
-    elif grid:
-        out['mode'] = 'grid'             # 只能用网格矩形（SOV01UMD：510×510，推不出菱形）
-    else:
-        out['mode'] = 'envelope'
-    return out
-
-
-def check_placement(sess, cells, what='目标'):
-    """检查落点是否在图内。不合法就抛，消息里给出可用的范围。"""
     b = placement_bounds(sess)
+    if b['mode'] != 'cells':
+        if cell_ok(b, cells):
+            return
+        raise ValueError('%s 落在本档已有格点范围之外。' % what)
+    W, H = b['W'], b['H']
     for (x, y) in cells:
-        ok = True
-        why = ''
-        if b['mode'] == 'diamond':
-            w = b['size']
-            if not (w - 1 <= x + y <= 3 * w - 3):
-                ok, why = False, 'x+y=%d 不在 %d..%d（菱形上下边）' % (x + y, w - 1, 3 * w - 3)
-            elif abs(x - y) > w - 1:
-                ok, why = False, '|x-y|=%d 超出 %d（菱形左右边）' % (abs(x - y), w - 1)
-        elif b['mode'] == 'grid':
-            if not (0 <= x < b['grid'][0] and 0 <= y < b['grid'][1]):
-                ok, why = False, '超出地形网格 %dx%d' % b['grid']
-            else:
-                e = b.get('envelope')
-                if e and not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
-                    ok, why = False, '在已有格点范围之外（图外死角）'
-        elif b['envelope']:
-            e = b['envelope']
-            if not (e['x'][0] <= x <= e['x'][1] and e['y'][0] <= y <= e['y'][1]):
-                ok, why = False, '在本档已有格点范围之外'
-        if not ok:
-            env = b.get('envelope') or {}
+        if not (W < x + y <= W + 2 * H and abs(x - y) < W):
+            c = iso_to_cell(x, y, W)
             raise ValueError(
-                '%s (%d,%d) 不是这张图的合法格子（%s）。\n'
-                '本档：Size=%s、地形网格=%s；已有对象的格点范围 x %s..%s、y %s..%s。\n'
-                '菱形外的坐标在 FA2 里就是「无效坐标」，放过去也进不了游戏。'
-                % (what, x, y, why, b['size'], b['grid'],
-                   env.get('x', ('?', '?'))[0], env.get('x', ('?', '?'))[1],
-                   env.get('y', ('?', '?'))[0], env.get('y', ('?', '?'))[1]))
+                '%s (%d,%d) 在图外（引擎的菱形判据：%d < x+y ≤ %d 且 |x-y| < %d）。'
+                '\n换算成 FA2 坐标是 %s。'
+                % (what, x, y, W, W + 2 * H, W,
+                   ('(%d,%d)' % c) if c else '半格（不是整数格）'))
+    if anchor is not None:
+        c = iso_to_cell(anchor[0], anchor[1], W)
+        if c is None:
+            raise ValueError(
+                '%s (%d,%d) 不是整数格：FA2 的坐标是 (x-y+W)/2、(x+y-W)/2，必须整除，'
+                '这里 x+y-W=%d 是奇数 ⇒ FA2 会报「无效坐标」。\n'
+                '本图 Size=%d×%d；请挑整数格的点（例如 FA2 (1,1) = 存档 (%d,%d)）。'
+                % (what, anchor[0], anchor[1], anchor[0] + anchor[1] - W, W, H,
+                   1 + 1, W + 1 - 1))
+        if not (0 <= c[0] < W and 0 <= c[1] < H):
+            raise ValueError(
+                '%s (%d,%d) 超出地图：FA2 坐标是 (%d,%d)，本图只有 %d×%d 格（0..%d / 0..%d）。'
+                % (what, anchor[0], anchor[1], c[0], c[1], W, H, W - 1, H - 1))
+    return
 
 
 # ============================================================================
@@ -2404,3 +2425,12 @@ def check_terrain(sess, cells, what='目标'):
         hi = max(levels.values())
         raise ValueError('%s 跨了不同高度（%d..%d），是斜坡/悬崖边，整块地基必须齐平。'
                          % (what, lo, hi))
+
+
+def fa2_coord(sess, x, y):
+    """→ 'FA2 (cx,cy)' 或 '半格'，给人看的坐标标签。"""
+    W, _H, _S = map_dims(sess)
+    if not W:
+        return '(%d,%d)' % (x, y)
+    c = iso_to_cell(x, y, W)
+    return '（半格）' if c is None else 'FA2 (%d,%d)' % c
