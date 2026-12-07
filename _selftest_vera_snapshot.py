@@ -2464,6 +2464,37 @@ def t_chain_detach():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_waypoints():
+    """路径点表（`session.waypoints`）：读、改坐标、增、删。
+
+    ★存档自足：路径点在存档里，删掉 .map 巡逻小队照样按点走（玩家实测）。
+    """
+    import vera_edit
+    import vera_waypoints as vw
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    wps = vw.waypoints(sess)
+    if not wps:
+        raise SkipTest('这份档没有路径点')
+    wid = sorted(wps)[0]
+    x0, y0 = wps[wid]
+    vw.set_waypoint(sess, wid, x0 + 1, y0 + 1)
+    assert vw.waypoints(sess)[wid] == (x0 + 1, y0 + 1)
+    vw.set_waypoint(sess, wid, x0, y0)
+    new_id = vw.add_waypoint(sess, 120, 100)
+    assert new_id in vw.waypoints(sess)
+    assert len(vw.waypoints(sess)) == len(wps) + 1
+    vw.remove_waypoint(sess, new_id)
+    assert len(vw.waypoints(sess)) == len(wps)
+    assert vw.waypoints(sess)[wid] == (x0, y0)
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2512,6 +2543,7 @@ def run():
         ('新建/删除标签（可选）', t_tag_delete),
         ('飞行单位（可选）', t_aircraft),
         ('关联链 设下级/摘出（可选）', t_chain_detach),
+        ('路径点表（可选）', t_waypoints),
     ]
     for name, fn in tests:
         check(name, fn)

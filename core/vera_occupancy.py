@@ -2258,6 +2258,19 @@ def map_dims(sess):
             S = struct.unpack_from('<H', sess.buf, m['width'][0])[0]
     except Exception:                                  # noqa: BLE001
         pass
+    # ★权威来源：`session.map_width/map_height` 就是等距网格边长（SOV 实测 510×510，
+    #   而地图文件是 `Size=0,0,110,400` —— 110+400=510 ✓）。
+    #   有它就优先用它，`overlay_grid` 只当兜底。
+    try:
+        off, _e, _t = sess.walker.resolve(['sim', 'session'])
+        f, _e2 = sess.walker.struct_fields('ScenarioSession', off)
+        m = {n: (a, b, t) for n, a, b, t in f}
+        mw = struct.unpack_from('<H', sess.buf, m['map_width'][0])[0]
+        mh = struct.unpack_from('<H', sess.buf, m['map_height'][0])[0]
+        if 0 < mw < 4096 and mw == mh:
+            S = mw
+    except Exception:                                  # noqa: BLE001
+        pass
     if W and S and S > W:
         H = S - W
     return W, H, S
