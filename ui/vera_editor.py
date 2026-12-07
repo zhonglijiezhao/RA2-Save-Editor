@@ -127,6 +127,10 @@ class VeraSaveWindow(tk.Toplevel):
         self.nb.add(self.tab_money, text='阵营金钱')
         self.nb.add(self.tab_obj, text='对象')
         self.nb.add(self.tab_trig, text='触发')
+        self.tab_team = tk.Frame(self.nb, bg='#ffffff')
+        self._build_teams(self.tab_team)
+        self.nb.add(self.tab_team, text='作战小队')
+        self.nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
         self._build_money(self.tab_money)
         self._build_objects(self.tab_obj)
         self._build_triggers(self.tab_trig)
@@ -220,6 +224,96 @@ class VeraSaveWindow(tk.Toplevel):
                   command=self._apply_visible_area).pack(side='left')
         tk.Label(bar3, text='（= 开局摄像机范围；不影响地形）', bg='#ffffff', fg='#9ca3af',
                  font=(FONT_UI, 8)).pack(side='left', padx=6)
+
+    # ---- 页签 4：作战小队（只读）----
+    def _build_teams(self, parent):
+        tk.Label(parent, text='作战小队是"脚本 + 特遣队 + INI 侧"三张表拼出来的：'
+                              '下面一行列出小队，选中后看它的特遣成员与动作脚本。',
+                 bg='#ffffff', fg='#6b7280', font=(FONT_UI, 8), justify='left',
+                 wraplength=760).pack(anchor='w', padx=2, pady=(8, 6))
+        wrap = tk.Frame(parent, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True, padx=2)
+        cols = ('name', 'house', 'script', 'tf', 'prio', 'wp', 'max', 'vet', 'flag')
+        self.tree_team = ttk.Treeview(wrap, columns=cols, show='headings', height=11)
+        for c, text, width, anchor in (
+                ('name', '小队', 150, 'w'), ('house', '所属', 90, 'w'),
+                ('script', '脚本', 130, 'w'), ('tf', '特遣', 130, 'w'),
+                ('prio', '优先级', 60, 'e'), ('wp', '出生点', 60, 'e'),
+                ('max', 'Max', 50, 'e'), ('vet', '老兵', 50, 'e'),
+                ('flag', '标记', 80, 'w')):
+            self.tree_team.heading(c, text=text)
+            self.tree_team.column(c, width=width, anchor=anchor,
+                                  stretch=(c in ('name', 'script', 'tf')))
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=self.tree_team.yview)
+        self.tree_team.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.tree_team.pack(fill='both', expand=True, padx=1, pady=1, side='left')
+        self.tree_team.bind('<<TreeviewSelect>>', self._on_team_pick)
+
+        bar = tk.Frame(parent, bg='#ffffff')
+        bar.pack(fill='x', pady=(6, 0))
+        self.lbl_team = tk.Label(bar, text='还没读', bg='#ffffff', fg='#6b7280',
+                                 font=(FONT_UI, 9), anchor='w')
+        self.lbl_team.pack(side='left', fill='x', expand=True)
+        tk.Button(bar, text='刷新', width=7,
+                  command=self._reload_teams).pack(side='right')
+        self.txt_team = tk.Text(parent, height=7, wrap='word', bg='#f9fafb',
+                                fg='#111827', font=('Consolas', 9), relief='flat')
+        self.txt_team.pack(fill='x', padx=2, pady=(4, 6))
+        self.txt_team.insert('1.0', '（选中一支小队，这里显示特遣成员与动作脚本）')
+
+    def _on_tab_changed(self, _ev=None):
+        try:
+            cur = self.nb.index(self.nb.select())
+        except Exception:                                 # noqa: BLE001
+            return
+        if cur == 3 and self.sess and not self.tree_team.get_children():
+            self._reload_teams()
+
+    def _reload_teams(self):
+        if not self.sess:
+            return
+        try:
+            import vera_teams
+            rows = vera_teams.team_types(self.sess)
+            t, tf, sc = vera_teams.summary(self.sess)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_team.config(text='读不了：%s' % e, fg='#b91c1c')
+            return
+        self.teams = rows
+        self.tree_team.delete(*self.tree_team.get_children())
+        for i, r in enumerate(rows):
+            flag = ('基防 ' if r.get('base_defense') else '') + \
+                   ('自杀 ' if r.get('suicide') else '')
+            self.tree_team.insert('', 'end', iid=str(i), values=(
+                r['name'], r.get('house') or '', r['script'], r['task_force'],
+                r['priority'], r.get('waypoint', ''), r.get('max_teams', ''),
+                r.get('veteran', ''), flag.strip()))
+        self.lbl_team.config(text='小队 %d / 特遣 %d / 脚本 %d（只读）' % (t, tf, sc),
+                             fg='#047857')
+
+    def _on_team_pick(self, _ev=None):
+        sel = self.tree_team.selection()
+        if not sel or not getattr(self, 'teams', None):
+            return
+        import vera_teams
+        r = self.teams[int(sel[0])]
+        lines = ['小队 %s  特遣 %s  脚本 %s' % (r['name'], r['task_force'], r['script'])]
+        members = vera_teams.task_force(self.sess, r['task_force_id'])
+        if members:
+            # ★ObjectCategory 枚举顺序是 Infantry/Vehicle/Aircraft/Building
+            #   （不是 EntityCategory 那套 Unit/Infantry/Structure/Aircraft）
+            cat = {0: '步兵', 1: '载具', 2: '飞机', 3: '建筑'}
+            lines.append('特遣成员：' + '、'.join(
+                '%s ×%d' % (name, cnt) if cat.get(c) is None
+                else '%s %s×%d' % (cat.get(c), name, cnt)
+                for c, name, cnt in members))
+        acts = vera_teams.script_actions(self.sess, r['script_id'])
+        if acts:
+            lines.append('动作脚本（号, 参数）：' + ' → '.join('%d,%d' % a for a in acts[:14])
+                         + (' …共 %d 步' % len(acts) if len(acts) > 14 else ''))
+        self.txt_team.delete('1.0', 'end')
+        self.txt_team.insert('1.0', '\n'.join(lines))
 
     # ---- 页签 2：对象 ----
     def _build_objects(self, parent):

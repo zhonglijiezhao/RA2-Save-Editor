@@ -2101,6 +2101,10 @@ def clone_building_fast(sess, obj, rx, ry, verify_after=True):
         raise ValueError('建筑 %d 在占位格里没有登记（墙/装饰类不占格，不能克隆）'
                          % obj['id'])
     rel = [(c[0] - base[0], c[1] - base[1], l) for c, l in cells]
+    blocked = [(rx + dx, ry + dy) for dx, dy, _l in rel
+               if occ.get((rx + dx, ry + dy))]
+    if blocked:
+        raise ValueError(_fit_message(sess, obj, rel, (rx, ry), blocked))
     check_placement(sess, [(rx + dx, ry + dy) for dx, dy, _l in rel], '地基',
                     anchor=(rx, ry))
     check_terrain(sess, [(rx + dx, ry + dy) for dx, dy, _l in rel], '地基')
@@ -2108,7 +2112,7 @@ def clone_building_fast(sess, obj, rx, ry, verify_after=True):
     for dx, dy, l in rel:
         t = (rx + dx, ry + dy)
         if occ.get(t):
-            raise ValueError('目标格 %s 已经有对象（地基放不下）' % (t,))
+            blocked.append(t)
         targets.append((t, l))
 
     # ① 分配 id：建筑本体 + 每个要复制的动画
@@ -2616,3 +2620,71 @@ def move_many(sess, objs, dx, dy, verify_after=True):
             raise vera_walk.Desync(end, '批量挪位后长度对不上（%d / %d）'
                                    % (end, len(sess.buf)))
     return len(objs)
+
+
+def occupant_desc(sess, cell):
+    """→ 'GAPOWR（实体 171）' 或 ''（空格）。用于"放不下"的说明。"""
+    occ, _n = occupancy(sess)
+    items = occ.get(cell) or []
+    if not items:
+        return ''
+    cat = {o['id']: o for o in _objects_cache(sess)}
+    parts = []
+    for eid, _l in items[:3]:
+        o = cat.get(eid)
+        parts.append('%s（实体 %d）' % (o['type'] if o else '?', eid))
+    if len(items) > 3:
+        parts.append('等 %d 个' % len(items))
+    return '、'.join(parts)
+
+
+def find_spot(sess, rel, near, max_r=24):
+    """在 `near` 周围找一块能放下"整块地基"（`rel` 形状）的空地 → (x,y) 或 None。
+
+    只挑**整数格锚点**（FA2 能输入），并且过地形判据（水面/悬崖/高度不齐一律跳过）。
+    """
+    occ, _n = occupancy(sess)
+    rawg, _r = raw(sess)
+    bd = placement_bounds(sess)
+    W = bd.get('W')
+    if not W:
+        return None
+    nx, ny = near
+    best = None
+    for r in range(0, max_r + 1):
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                if max(abs(dx), abs(dy)) != r:
+                    continue
+                x, y = nx + dx, ny + dy
+                if iso_to_cell(x, y, W) is None:
+                    continue
+                cells = [(x + ex, y + ey) for ex, ey in rel]
+                if any(c in occ or c in rawg for c in cells):
+                    continue
+                if not cell_ok(bd, cells, anchor=(x, y)):
+                    continue
+                try:
+                    check_terrain(sess, cells)
+                except ValueError:
+                    continue
+                cand = (abs(dx) + abs(dy), (x, y))
+                if best is None or cand[0] < best[0]:
+                    best = cand
+        if best is not None:
+            return best[1]
+    return None
+
+
+def _fit_message(sess, obj, rel, anchor, blocked):
+    """"地基放不下"的详细说明：占多少格、哪几格被谁占、附近哪里能放。"""
+    lines = ['%s 的地基（%d 格）在 (%d,%d) 放不下：%d 格被占。'
+             % (obj['type'], len(rel), anchor[0], anchor[1], len(blocked))]
+    for c in blocked[:6]:
+        lines.append('  · (%d,%d) ← %s' % (c[0], c[1], occupant_desc(sess, c)))
+    if len(blocked) > 6:
+        lines.append('  · …共 %d 格被占' % len(blocked))
+    spot = find_spot(sess, [(dx, dy) for dx, dy, _l in rel], anchor)
+    if spot:
+        lines.append('附近能放整块地基的位置：(%d,%d)' % spot)
+    return '\n'.join(lines)

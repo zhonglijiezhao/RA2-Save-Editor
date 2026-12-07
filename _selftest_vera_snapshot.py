@@ -2627,6 +2627,37 @@ def t_move_many():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_teams():
+    """作战小队只读视图：能列出小队 / 特遣成员 / 动作脚本。"""
+    import vera_edit
+    import vera_teams as vt
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    rows = vt.team_types(sess)
+    if not rows:
+        raise SkipTest('这份档没有作战小队')
+    t, tf, sc = vt.summary(sess)
+    assert len(rows) == t, (len(rows), t)
+    r = rows[0]
+    assert r['name'] and r['script'] is not None
+    # 至少有一支小队的特遣能解出成员
+    ok = False
+    for rr in rows[:40]:
+        members = vt.task_force(sess, rr['task_force_id'])
+        if members:
+            assert all(isinstance(m[2], int) for m in members)
+            ok = True
+            break
+    assert ok, '特遣队一个都解不出来'
+    acts = vt.script_actions(sess, r['script_id'])
+    assert acts is None or all(len(a) == 2 for a in acts)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2680,6 +2711,7 @@ def run():
         ('对象 朝向/任务/精英/冻结（可选）', t_obj_fields),
         ('批量删除（可选）', t_delete_many),
         ('批量平移（可选）', t_move_many),
+        ('作战小队只读（可选）', t_teams),
     ]
     for name, fn in tests:
         check(name, fn)
