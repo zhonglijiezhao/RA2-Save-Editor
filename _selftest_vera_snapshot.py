@@ -2495,6 +2495,43 @@ def t_waypoints():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_house_fields():
+    """阵营：科技等级 / IQ / 玩家控制 / 人机 + 可见区域（都是定长原地改）。"""
+    import vera_edit
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    hs = vera_edit.houses(sess)
+    if not hs:
+        raise SkipTest('没有阵营')
+    h = hs[0]
+    tech0, iq0 = h.get('tech_level'), h.get('current_iq')
+    ctrl0, human0 = h.get('player_control'), h.get('is_human')
+    vera_edit.set_house_fields(sess, h, tech_level=9, iq=2500,
+                               player_control=True, is_human=True)
+    got = next(it for it in vera_edit.houses(sess) if it['idx'] == h['idx'])
+    assert got['tech_level'] == 9 and got['current_iq'] == 2500
+    assert got['authored_iq'] == 2500, 'IQ 两个副本要一起改'
+    assert got['player_control'] and got['is_human']
+    vera_edit.set_house_fields(sess, got, tech_level=tech0, iq=iq0,
+                               player_control=ctrl0, is_human=human0)
+    back = next(it for it in vera_edit.houses(sess) if it['idx'] == h['idx'])
+    assert (back['tech_level'], back['current_iq']) == (tech0, iq0)
+
+    va0 = vera_edit.visible_area(sess)
+    assert va0, '读不到可见区域'
+    vera_edit.set_visible_area(sess, width=va0['width'] + 1)
+    va1 = vera_edit.visible_area(sess)
+    assert va1['width'] == va0['width'] + 1 and va1['left'] == va0['left']
+    vera_edit.set_visible_area(sess, width=va0['width'])
+    assert vera_edit.visible_area(sess)['width'] == va0['width']
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2544,6 +2581,7 @@ def run():
         ('飞行单位（可选）', t_aircraft),
         ('关联链 设下级/摘出（可选）', t_chain_detach),
         ('路径点表（可选）', t_waypoints),
+        ('阵营四项 + 可见区域（可选）', t_house_fields),
     ]
     for name, fn in tests:
         check(name, fn)

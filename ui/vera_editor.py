@@ -145,12 +145,15 @@ class VeraSaveWindow(tk.Toplevel):
                  wraplength=760).pack(anchor='w', padx=2, pady=(8, 6))
         wrap = tk.Frame(parent, bg='#e5e7eb')
         wrap.pack(fill='both', expand=True, padx=2)
-        cols = ('house', 'credits', 'scenario', 'spent', 'score', 'off')
+        cols = ('house', 'credits', 'scenario', 'spent', 'score',
+                'tech', 'iq', 'ctrl', 'human', 'off')
         self.tree = ttk.Treeview(wrap, columns=cols, show='headings', height=12)
         for c, text, width, anchor in (
-                ('house', '阵营', 200, 'w'), ('credits', '钱包', 110, 'e'),
-                ('scenario', '基准', 110, 'e'), ('spent', '已花', 90, 'e'),
-                ('score', '结算分', 80, 'e'), ('off', '偏移', 100, 'e')):
+                ('house', '阵营', 170, 'w'), ('credits', '钱包', 100, 'e'),
+                ('scenario', '基准', 100, 'e'), ('spent', '已花', 80, 'e'),
+                ('score', '结算分', 70, 'e'), ('tech', '科技', 56, 'e'),
+                ('iq', 'IQ', 60, 'e'), ('ctrl', '玩家控', 62, 'e'),
+                ('human', '人', 40, 'e'), ('off', '偏移', 90, 'e')):
             self.tree.heading(c, text=text)
             self.tree.column(c, width=width, anchor=anchor, stretch=(c == 'house'))
         self.tree.pack(fill='both', expand=True, padx=1, pady=1)
@@ -171,6 +174,45 @@ class VeraSaveWindow(tk.Toplevel):
         self.btn_apply.pack(side='left')
         tk.Button(bar, text='重新解析', width=10,
                   command=self._reload).pack(side='left', padx=8)
+
+        bar2 = tk.Frame(parent, bg='#ffffff')
+        bar2.pack(fill='x', pady=(0, 6))
+        tk.Label(bar2, text='科技等级', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_tech = tk.StringVar()
+        tk.Entry(bar2, textvariable=self.var_tech, width=6,
+                 font=('Consolas', 10)).pack(side='left', padx=(4, 8))
+        tk.Label(bar2, text='IQ', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_iq = tk.StringVar()
+        tk.Entry(bar2, textvariable=self.var_iq, width=7,
+                 font=('Consolas', 10)).pack(side='left', padx=(4, 8))
+        self.var_ctrl = tk.BooleanVar()
+        tk.Checkbutton(bar2, text='玩家控制', variable=self.var_ctrl, bg='#ffffff',
+                       font=(FONT_UI, 9)).pack(side='left')
+        self.var_human = tk.BooleanVar()
+        tk.Checkbutton(bar2, text='人', variable=self.var_human, bg='#ffffff',
+                       font=(FONT_UI, 9)).pack(side='left', padx=(6, 8))
+        tk.Button(bar2, text='应用这几项', width=11,
+                  command=self._apply_house_fields).pack(side='left')
+
+        bar3 = tk.Frame(parent, bg='#ffffff')
+        bar3.pack(fill='x', pady=(0, 6))
+        tk.Label(bar3, text='可见区域（地图 LocalSize）  左', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_va = {}
+        for key, width in (('left', 5), ('top', 5), ('width', 5), ('height', 5)):
+            if key != 'left':
+                tk.Label(bar3, text=key and ('上' if key == 'top' else ('宽' if key == 'width' else '高')),
+                         bg='#ffffff', fg='#374151', font=(FONT_UI, 9)).pack(side='left')
+            v = tk.StringVar()
+            self.var_va[key] = v
+            tk.Entry(bar3, textvariable=v, width=width,
+                     font=('Consolas', 10)).pack(side='left', padx=(3, 6))
+        tk.Button(bar3, text='改可见区域', width=11,
+                  command=self._apply_visible_area).pack(side='left')
+        tk.Label(bar3, text='（= 开局摄像机范围；不影响地形）', bg='#ffffff', fg='#9ca3af',
+                 font=(FONT_UI, 8)).pack(side='left', padx=6)
 
     # ---- 页签 2：对象 ----
     def _build_objects(self, parent):
@@ -345,15 +387,27 @@ class VeraSaveWindow(tk.Toplevel):
             text='已解析：%d 个阵营 / %d 个对象 / %d 条触发（类型表 %s）'
                  % (len(items), len(objs), len(trs), os.path.basename(sess.schema_path)),
             fg='#047857')
+        try:
+            va = vera_edit.visible_area(sess) or {}
+            for key in ('left', 'top', 'width', 'height'):
+                if key in self.var_va:
+                    self.var_va[key].set(str(va.get(key, '')))
+        except Exception:                                 # noqa: BLE001
+            pass
         if items:
             self.tree.selection_set(self.tree.get_children()[0])
+            self._on_pick()
 
     def _fill_tree(self):
         self.tree.delete(*self.tree.get_children())
         for it in self.items:
             self.tree.insert('', 'end', iid=str(it['idx']), values=(
                 it['name'], it['credits'], it['scenario_credits'],
-                it['spent_credits'], it['score'], '0x%X' % it['credits_off']))
+                it['spent_credits'], it['score'],
+                it.get('tech_level', ''), it.get('current_iq', ''),
+                '✓' if it.get('player_control') else '✗',
+                '✓' if it.get('is_human') else '✗',
+                '0x%X' % it['credits_off']))
 
     def _fill_objects(self, cats):
         self.tree_obj.delete(*self.tree_obj.get_children())
@@ -769,6 +823,54 @@ class VeraSaveWindow(tk.Toplevel):
         self._refresh_all()
         self.lbl_status.config(text='已删除触发 %s；还没写盘' % t['id'], fg='#1d4ed8')
 
+    def _apply_house_fields(self):
+        """改选中的科技等级 / IQ / 玩家控制 / 人机（都是定长原地改）。"""
+        if not self.sess:
+            return
+        idx = self._house_at()
+        if idx is None:
+            return
+        item = next((it for it in self.items if it['idx'] == idx), None)
+        if item is None:
+            return
+        try:
+            tech = int(self.var_tech.get().strip()) if self.var_tech.get().strip() else None
+            iq = int(self.var_iq.get().strip()) if self.var_iq.get().strip() else None
+            vera_edit.set_house_fields(self.sess, item, tech_level=tech, iq=iq,
+                                       player_control=bool(self.var_ctrl.get()),
+                                       is_human=bool(self.var_human.get()))
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        self.items = vera_edit.houses(self.sess)
+        self._fill_tree()
+        if self.tree.exists(str(idx)):
+            self.tree.selection_set(str(idx))
+        self.lbl_status.config(text='%s：科技/IQ/控制位已改；还没写盘' % item['name'],
+                               fg='#1d4ed8')
+
+    def _apply_visible_area(self):
+        """改可见区域（`playfield_bounds` 的 左/上/宽/高）。"""
+        if not self.sess:
+            return
+        try:
+            want = {}
+            for key in ('left', 'top', 'width', 'height'):
+                txt = self.var_va[key].get().strip()
+                if txt:
+                    want[key] = int(txt)
+            vera_edit.set_visible_area(self.sess, **want)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_status.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.dirty = True
+        va = vera_edit.visible_area(self.sess) or {}
+        self.lbl_status.config(
+            text='可见区域 → 左%s 上%s 宽%s 高%s；还没写盘'
+            % (va.get('left'), va.get('top'), va.get('width'), va.get('height')),
+            fg='#1d4ed8')
+
     # ---------------- 阵营改值 ----------------
     def _on_pick(self, _ev=None):
         sel = self.tree.selection()
@@ -778,7 +880,16 @@ class VeraSaveWindow(tk.Toplevel):
         for it in self.items:
             if it['idx'] == idx:
                 self.var_amt.set(str(it['credits']))
+                self.var_tech.set(str(it.get('tech_level', '')))
+                self.var_iq.set(str(it.get('current_iq', '')))
+                self.var_ctrl.set(bool(it.get('player_control')))
+                self.var_human.set(bool(it.get('is_human')))
                 break
+
+    def _house_at(self):
+        """当前选中的阵营 idx（没有选中返回 None）。"""
+        sel = self.tree.selection()
+        return int(sel[0]) if sel else None
 
     def _apply(self):
         if not self.sess:

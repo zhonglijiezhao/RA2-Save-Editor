@@ -109,8 +109,113 @@ def houses(sess):
             item[key] = int.from_bytes(sess.buf[a:b], 'little', signed=True)
             item[key + '_off'] = a
         item['_econ'] = econ_label
+        # ★P1-1：阵营的"科技等级 / IQ / 玩家控制 / 人机"也在这一块里，一并读出来
+        for f, key in (('tech_level', 'tech_level'),
+                       ('current_iq', 'current_iq'),
+                       ('authored_iq', 'authored_iq'),
+                       ('player_control', 'player_control'),
+                       ('is_human', 'is_human'),
+                       ('left_game', 'left_game')):
+            if f not in fmap:
+                continue
+            a, b, ft = fmap[f]
+            if ft.kind == 'bool':
+                item[key] = bool(sess.buf[a])
+            else:
+                item[key] = int.from_bytes(sess.buf[a:b], 'little', signed=True)
+            item[key + '_off'] = a
         out.append(item)
     return out
+
+
+def set_house_fields(sess, item, tech_level=None, iq=None, player_control=None,
+                     is_human=None, authored_iq=None):
+    """改阵营的科技等级 / IQ / 玩家控制 / 人机标记（全部原地改，长度不变）。
+
+    ★`tech_level` 决定能造什么（原版地编里那栏）；`current_iq` 是 AI 现用 IQ，
+      `authored_iq` 是剧本里写的值 —— 改 IQ 时两个一起改才不会"一读档就被覆盖"。
+    """
+    patched = bytearray(sess.buf)
+    changes = []
+
+    def _i32(key, val, label):
+        if val is None:
+            return
+        off = item.get(key + '_off')
+        if off is None:
+            raise ValueError('这份档没有 %s' % label)
+        if not (-(1 << 31) <= int(val) < (1 << 31)):
+            raise ValueError('%s = %r 超出 i32' % (label, val))
+        old = int.from_bytes(patched[off:off + 4], 'little', signed=True)
+        patched[off:off + 4] = int(val).to_bytes(4, 'little', signed=True)
+        item[key] = int(val)
+        changes.append((label, old, int(val), off))
+
+    def _bool(key, val, label):
+        if val is None:
+            return
+        off = item.get(key + '_off')
+        if off is None:
+            raise ValueError('这份档没有 %s' % label)
+        old = bool(patched[off])
+        patched[off] = 1 if val else 0
+        item[key] = bool(val)
+        changes.append((label, old, bool(val), off))
+
+    _i32('tech_level', tech_level, '科技等级')
+    if iq is not None:
+        _i32('current_iq', iq, 'IQ(current)')
+        _i32('authored_iq', iq, 'IQ(authored)')
+    if authored_iq is not None:
+        _i32('authored_iq', authored_iq, 'IQ(authored)')
+    _bool('player_control', player_control, '玩家控制')
+    _bool('is_human', is_human, '人机')
+    sess.buf = bytes(patched)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+    return changes
+
+
+def visible_area(sess):
+    """→ 可见区域（地图 `[Map] LocalSize`）= {'left','top','width','height'}。
+
+    ★它就在 `sim.playfield_bounds` 里（左/上/宽/高 四个 i32），与存档里的同名副本同源。
+      改它等于改"开局摄像机能看多大范围"——和地图文件无关。
+    """
+    import struct
+    off, _e, _t = sess.walker.resolve(['sim', 'playfield_bounds'])
+    if not sess.buf[off]:
+        return None
+    f, _e2 = sess.walker.struct_fields('PlayfieldBounds', off + 1)
+    m = {n: (a, b, t) for n, a, b, t in f}
+    return {'left': struct.unpack_from('<i', sess.buf, m['off_fc'][0])[0],
+            'top': struct.unpack_from('<i', sess.buf, m['off_100'][0])[0],
+            'width': struct.unpack_from('<i', sess.buf, m['off_104'][0])[0],
+            'height': struct.unpack_from('<i', sess.buf, m['off_108'][0])[0],
+            'size': struct.unpack_from('<i', sess.buf, m['base'][0])[0]}
+
+
+def set_visible_area(sess, left=None, top=None, width=None, height=None):
+    """改可见区域（四个 i32，原地改）。传入的项才改，其余保持。"""
+    import struct
+    off, _e, _t = sess.walker.resolve(['sim', 'playfield_bounds'])
+    if not sess.buf[off]:
+        raise ValueError('这份档没有 playfield_bounds（改不了可见区域）')
+    f, _e2 = sess.walker.struct_fields('PlayfieldBounds', off + 1)
+    m = {n: (a, b, t) for n, a, b, t in f}
+    cur = visible_area(sess)
+    want = {'left': cur['left'] if left is None else int(left),
+            'top': cur['top'] if top is None else int(top),
+            'width': cur['width'] if width is None else int(width),
+            'height': cur['height'] if height is None else int(height)}
+    if want['width'] <= 0 or want['height'] <= 0:
+        raise ValueError('可见区域宽高必须 > 0')
+    patched = bytearray(sess.buf)
+    for key, field in (('left', 'off_fc'), ('top', 'off_100'),
+                       ('width', 'off_104'), ('height', 'off_108')):
+        struct.pack_into('<i', patched, m[field][0], want[key])
+    sess.buf = bytes(patched)
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+    return want
 
 
 def find_house(items, who):
