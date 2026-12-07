@@ -1632,3 +1632,82 @@ def remove_variable(sess, which, i):
 
 
 # ---------------- 标签属性（名字 / repeat / 主触发） ----------------
+
+
+# ---------------- 关联链：查看与拆链 ----------------
+def chain_of(sess, trigger_def, sc=None):
+    """→ (所属标签实例下标 or None, 链头, 链 [头→尾])。
+
+    知识库 `c14-触发系统运行机制` §基本结构：链是 `pTag->FirstTrigger->NextTrigger->…`，
+    整条链共用**一个**标签；`FirstTrigger` 反而是最下级。
+    """
+    sc = sc or scan(sess)
+    tag_idx = None
+    for i, lv in enumerate(sc['tags']):
+        if not lv:
+            continue
+        typ = (sc['tag_types'][lv['type_index']]
+               if lv['type_index'] < len(sc['tag_types']) else None)
+        if not typ or typ['trigger'] is None:
+            continue
+        if trigger_def in tag_chain(sc, typ['trigger']):
+            tag_idx = i
+            break
+    if tag_idx is None:
+        return None, None, []
+    typ = sc['tag_types'][sc['tags'][tag_idx]['type_index']]
+    return tag_idx, typ['trigger'], tag_chain(sc, typ['trigger'])
+
+
+def detach_trigger(sess, trigger_def):
+    """把一条触发**从链上摘下来**（变成自己一条链/或没有链）。
+
+    做三件事：① 让它自己的下级（`linked` 指向它的那条）改指向它的上级，链不断；
+    ② 它的 `linked` 清空（变成链头）；③ 原标签若有别的成员，主触发改指原来的下级，
+    否则把主触发指向它自己（它就是新链头）。
+    """
+    sc = scan(sess)
+    tag_idx, head, chain = chain_of(sess, trigger_def, sc)
+    prev_of = sc['triggers'][trigger_def]['linked']
+    child = next((i for i, t in enumerate(sc['triggers'])
+                  if t['linked'] == trigger_def and i != trigger_def), None)
+    # ① 子 → 父
+    if child is not None:
+        _set_linked(sess, child, prev_of)
+    # ② 自己变链头
+    _set_linked(sess, trigger_def, None)
+    # ③ 标签主触发
+    if tag_idx is not None:
+        typ_def = sc['tags'][tag_idx]['type_index']
+        if sc['tag_types'][typ_def]['trigger'] == trigger_def:
+            _set_tag_main(sess, tag_idx, child)
+    # ④ 它现在没有标签父级了 —— 按知识库，只有"下级触发"可以没标签，
+    #    独立出来的触发必须有自己的标签，否则引擎报"没有标签父级"。
+    new_tag = _create_tag_for_existing(sess, trigger_def)
+    rebuild_tag_lists(sess)
+    ensure_registry(sess)
+    verify_all(sess, '从链中摘出')
+    return {'tag': tag_idx, 'child': child, 'prev': prev_of, 'new_tag': new_tag}
+
+
+def _create_tag_for_existing(sess, trigger_def):
+    """给一条**已存在**的触发配一个新标签（不新建触发）。"""
+    sc = scan(sess)
+    live = next((i for i, lv in enumerate(sc['live_triggers'])
+                 if lv and lv['type_index'] == trigger_def), None)
+    if live is None:
+        raise ValueError('触发 %d 没有实例，无法设标签父级' % trigger_def)
+    tag_id = next_tag_id(sc)
+    t_tag = len(sc['tag_types'])
+    i_tag = len(sc['tags'])
+    trig_id = sc['triggers'][trigger_def]['id']
+    _append_many(sess, [
+        (sc['tag_types_seq_off'], sc['tag_types_end'], len(sc['tag_types']),
+         _tag_type_bytes(tag_id, trig_id, 0, trigger_def)),
+        (sc['tags_seq_off'], sc['tags_end'], len(sc['tags']),
+         _live_tag_bytes(t_tag, [live])),
+        (sc['tag_order_off'], sc['tag_order_off'] + 8 + 8 * len(sc['tag_order']),
+         len(sc['tag_order']), struct.pack('<Q', i_tag)),
+    ])
+    verify_all(sess, '给触发补标签')
+    return t_tag

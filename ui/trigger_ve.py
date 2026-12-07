@@ -90,6 +90,8 @@ class VeraTriggerWindow(tk.Toplevel):
                   command=self._open_vars).pack(side='left', padx=(12, 0))
         tk.Button(sub, text='设为下级…', width=10,
                   command=self._set_parent).pack(side='left', padx=(8, 0))
+        tk.Button(sub, text='从链中摘出', width=11,
+                  command=self._detach).pack(side='left', padx=(6, 0))
 
         body = tk.Frame(self, bg='#ffffff')
         body.pack(fill='both', expand=True, padx=12, pady=(8, 0))
@@ -185,6 +187,8 @@ class VeraTriggerWindow(tk.Toplevel):
         if self._tag_label is None:
             self._tag_label = self._tag_of(t['id'])
         self.lbl_tag.config(text=self._tag_label)
+        if hasattr(self, 'lbl_chain'):
+            self.lbl_chain.config(text=self._chain_text())
         self.tree_ev.delete(*self.tree_ev.get_children())
         for e in t['events']:
             pt = fa2_tables.event_ptype(e['kind'])
@@ -260,6 +264,32 @@ class VeraTriggerWindow(tk.Toplevel):
         self._tag_label = None
         self._after_change('已设为 %s 的下级（还没写盘）'
                            % next(t[1] for t in others if t[0] == dlg.result))
+
+    def _chain_text(self):
+        """关联链：`pTag->FirstTrigger->NextTrigger…`，整条链共用一个标签，
+        且 `FirstTrigger` 反而是最下级（知识库 c14 §基本结构）。"""
+        try:
+            tag_idx, head, chain = vera_trigger.chain_of(self.sess, self.trig['index'])
+        except Exception:                              # noqa: BLE001
+            return ''
+        if not chain:
+            return '关联链：不在任何链上（没有标签父级，引擎会拒载）'
+        ids = [t[1] for t in vera_trigger.trigger_ids(self.sess)]
+        parts = []
+        for d in chain:
+            mark = '主' if d == head else '下'
+            parts.append('%s[%s]' % (mark, ids[d] if d < len(ids) else d))
+        return '关联链（标签 %s）：%s' % (tag_idx, ' → '.join(parts))
+
+    def _detach(self):
+        """把这条触发从链上摘下来，并为它新建一个标签（独立成链）。"""
+        try:
+            r = vera_trigger.detach_trigger(self.sess, self.trig['index'])
+        except Exception as e:                            # noqa: BLE001
+            self._status('摘不了：%s' % e, '#b91c1c')
+            return
+        self._tag_label = None
+        self._after_change('已从链中摘出，并新建标签 %d 给它（还没写盘）' % r['new_tag'])
 
     def _open_vars(self):
         dlg = _VarsDialog(self, self.sess)
@@ -958,6 +988,9 @@ class TagsDialog(tk.Toplevel):
         tk.Button(bar, text='删除标签', width=10,
                   command=self._delete_tag).pack(side='right')
 
+        self.lbl_chain = tk.Label(self, text='', bg='#ffffff', fg='#6b7280',
+                                  font=(FONT_UI, 8), anchor='w')
+        self.lbl_chain.pack(fill='x', padx=12)
         tk.Label(self, text='主触发只读；删除标签会连带删掉它挂着的触发（引擎要求每条触发都得有标签父级）',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8),
                  anchor='w').pack(fill='x', padx=12)

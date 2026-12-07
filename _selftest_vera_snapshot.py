@@ -2430,6 +2430,34 @@ def t_tag_delete():
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
+def t_chain_detach():
+    """关联链：设为下级 → 链变长；从链中摘出 → 自动补标签、两条都在、校验通过。"""
+    import vera_edit
+    import vera_trigger as vt
+    p = _official_save()
+    if not p:
+        raise SkipTest('官方存档不在')
+    try:
+        sess = vera_edit.load(p)
+    except vera_edit.NoSchema:
+        raise SkipTest('没收录官方 v0.4.4 类型表')
+    ids = [i for i, _t in vt.trigger_ids(sess)]
+    if len(ids) < 2:
+        raise SkipTest('触发少于两条')
+    a, b = ids[0], ids[1]
+    vt.set_trigger_linked(sess, a, b)                  # a 变成 b 的下级
+    _tag, _head, chain = vt.chain_of(sess, a)
+    assert a in chain and b in chain, chain
+    assert not vt.validate(sess), vt.validate(sess)
+    r = vt.detach_trigger(sess, a)
+    assert r['new_tag'] is not None
+    _tag2, head2, chain2 = vt.chain_of(sess, a)
+    assert chain2 == [a], ('摘出后应当自成一条链', chain2)
+    assert len(vt.trigger_ids(sess)) == len(ids), '摘出不该增删触发'
+    assert not vt.validate(sess), vt.validate(sess)
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
+
+
 def run():
     tests = [
         ('合成信封往返', t_synthetic_roundtrip),
@@ -2477,6 +2505,7 @@ def run():
         ('标签改名/repeat（可选）', t_tag_edit),
         ('新建/删除标签（可选）', t_tag_delete),
         ('飞行单位（可选）', t_aircraft),
+        ('关联链 设下级/摘出（可选）', t_chain_detach),
     ]
     for name, fn in tests:
         check(name, fn)
