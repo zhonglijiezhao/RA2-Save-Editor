@@ -2471,13 +2471,35 @@ def t_tag_delete():
     assert [t[1] for t in vt.tag_ids(sess)] == tags0, '标签没删干净'
     assert [t[1] for t in vt.trigger_ids(sess)] == trig0, '触发没删干净'
     assert not vt.validate(sess), vt.validate(sess)
-    # 改主触发：跨链改法必须被拒
+    # 改主触发（M3-3 起允许跨链）：默认 adopt 会给旧链补标签 ⇒ 不许甩出孤儿；
+    # adopt=False 时则必须拒绝（一个字节都不许动）。
     if len(vt.tag_ids(sess)) >= 1 and len(vt.trigger_ids(sess)) >= 2:
-        try:
-            vt.set_tag_main(sess, 0, 0)
-            raise AssertionError('跨链改主触发居然通过了')
-        except ValueError:
-            pass
+        sc = vt.scan(sess)
+        pick = None
+        for i, t in enumerate(sc['tags']):
+            if t:
+                typ = sc['tag_types'][t['type_index']]
+                if typ['trigger'] is not None:
+                    pick = (i, typ['trigger'])
+                    break
+        if pick and pick[1] != 0:
+            before = bytes(sess.buf)
+            try:
+                vt.set_tag_main(sess, pick[0], 0, adopt=False)
+            except ValueError:
+                assert bytes(sess.buf) == before, '被拒却动了字节'
+            else:
+                raise AssertionError('会甩出孤儿的改法没被拒（adopt=False）')
+            vt.set_tag_main(sess, pick[0], 0)          # adopt=True 应该成功
+            sc2 = vt.scan(sess)
+            have = set()
+            for t in sc2['tags']:
+                if t:
+                    have |= set(t['triggers'])
+            miss = [i for i, lv in enumerate(sc2['live_triggers'])
+                    if lv and i not in have]
+            assert not miss, '换主触发后这些存活触发没父级：%s' % miss
+            assert not vt.validate(sess), vt.validate(sess)[:3]
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 

@@ -881,7 +881,7 @@ class VeraSaveWindow(tk.Toplevel):
         tk.Button(bar, text='删除触发', width=9,
                   command=self._delete_trigger).pack(side='left', padx=6)
         tk.Label(bar, text='启用/禁用两个位一起改；复刻=连体复制并挂回原标签；'
-                           '新建标签=建标签+空触发',
+                           '新建标签=建标签+空触发；标签…里可换链头',
                  bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8)).pack(side='left', padx=6)
 
     # ---------------- 解析（后台） ----------------
@@ -1466,7 +1466,7 @@ class VeraSaveWindow(tk.Toplevel):
             pass
 
     def _open_tags(self):
-        """标签列表：改名字 / repeat（主触发只读，原因见 TagsDialog 注释）。"""
+        """标签列表：改名字 / repeat / 设主触发（可以跨链，见 TagsDialog）。"""
         if not self.sess:
             return
         try:

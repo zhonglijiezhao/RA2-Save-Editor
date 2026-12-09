@@ -265,6 +265,126 @@ def t_candidates_lazy():
     assert 'teams' not in ix.data
 
 
+# ---------------------------------------------------------------------------
+# 4. 任意换主触发（M3-3）：跨链 / 拆子链 / 拒绝 / 落盘
+# ---------------------------------------------------------------------------
+def _parents_missing(sess):
+    """还有哪些存活触发没有标签父级（引擎会因为这一条直接拒载）。"""
+    sc = vera_trigger.scan(sess)
+    have = set()
+    for t in sc['tags']:
+        if t:
+            have |= set(t['triggers'])
+    return [i for i, lv in enumerate(sc['live_triggers']) if lv and i not in have]
+
+
+def t_tag_main_cross_chain():
+    """A 抢 B 的链头：B 被掏空，A 的旧链靠新标签接住。"""
+    sess = vera_edit.load(need(SMALL))
+    sc = vera_trigger.scan(sess)
+    tags = [(i, t) for i, t in enumerate(sc['tags']) if t]
+    if len(tags) < 2:
+        raise SkipTest('标签不到 2 个')
+    a, ta = tags[0]
+    b, tb = tags[1]
+    main_a = sc['tag_types'][ta['type_index']]['trigger']
+    main_b = sc['tag_types'][tb['type_index']]['trigger']
+    if main_a is None or main_b is None or main_a == main_b:
+        raise SkipTest('两个标签不是各自的链头')
+    n_tag = sum(1 for x in sc['tags'] if x)
+    r = vera_trigger.set_tag_main(sess, a, main_b)
+    assert r['new_tag'] is not None, '旧链头没被补标签（会甩出孤儿）'
+    assert r['lost'], '应该甩掉旧链上的触发'
+    sc2 = vera_trigger.scan(sess)
+    assert sum(1 for x in sc2['tags'] if x) == n_tag + 1, '标签数应该是 +1'
+    miss = _parents_missing(sess)
+    assert not miss, '这些存活触发没有父级：%s' % miss
+    probs = vera_trigger.validate(sess)
+    assert not probs, 'validate 报问题：%s' % (probs[:3],)
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf), '走不到底'
+
+
+def t_tag_main_refuse():
+    """`adopt=False`：会甩出孤儿就拒绝，且一个字节都不许动。"""
+    sess = vera_edit.load(need(SMALL))
+    sc = vera_trigger.scan(sess)
+    tags = [(i, t) for i, t in enumerate(sc['tags']) if t]
+    if len(tags) < 2:
+        raise SkipTest('标签不到 2 个')
+    a, ta = tags[0]
+    b, tb = tags[1]
+    main_b = sc['tag_types'][tb['type_index']]['trigger']
+    before = bytes(sess.buf)
+    try:
+        vera_trigger.set_tag_main(sess, a, main_b, adopt=False)
+    except ValueError:
+        assert bytes(sess.buf) == before, '被拒之后却动了字节'
+        return
+    raise AssertionError('会甩出孤儿的改法没被拒')
+
+
+def t_tag_main_split_child():
+    """拆子链：把链头换到链中间的节点，原链头靠新标签接住。"""
+    sess = vera_edit.load(need(BIG))
+    sc = vera_trigger.scan(sess)
+    pick = None
+    for i, t in enumerate(sc['tags']):
+        if not t:
+            continue
+        typ = sc['tag_types'][t['type_index']]
+        if typ['trigger'] is None:
+            continue
+        ch = vera_trigger.tag_chain(sc, typ['trigger'])
+        if len(ch) >= 2:
+            pick = (i, typ['trigger'], ch)
+            break
+    if not pick:
+        raise SkipTest('这份档没有长度 >= 2 的链')
+    tag_i, main, chain = pick
+    child = chain[1]
+    n_tag = sum(1 for x in sc['tags'] if x)
+    # ★档里本来就有几条没父级的存活触发（可能在删除队列里），所以只比"有没有新增"
+    miss_before = set(_parents_missing(sess))
+    r = vera_trigger.set_tag_main(sess, tag_i, child)
+    assert r['new_tag'] is not None, '原链头没被补标签'
+    sc2 = vera_trigger.scan(sess)
+    assert sum(1 for x in sc2['tags'] if x) == n_tag + 1
+    # 原标签现在只挂 child 及其以下
+    typ2 = sc2['tag_types'][sc2['tags'][r['new_tag']]['type_index']]
+    assert typ2['trigger'] == main, '新标签应挂在原链头 %r 上，实际 %r' % (main, typ2['trigger'])
+    miss = set(_parents_missing(sess)) - miss_before
+    assert not miss, '新增了孤儿触发：%s（原本就有 %d 条没父级）' % (
+        sorted(miss)[:8], len(miss_before))
+    probs = vera_trigger.validate(sess)
+    assert not probs, 'validate 报问题：%s' % (probs[:3],)
+    assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf), '走不到底'
+
+
+def t_tag_main_save():
+    """落盘 → 重新载入：换头结果还在，validate 仍然零问题。"""
+    sess = vera_edit.load(need(SMALL))
+    sc = vera_trigger.scan(sess)
+    tags = [(i, t) for i, t in enumerate(sc['tags']) if t]
+    if len(tags) < 2:
+        raise SkipTest('标签不到 2 个')
+    a, ta = tags[0]
+    b, tb = tags[1]
+    main_b = sc['tag_types'][tb['type_index']]['trigger']
+    n_tag = sum(1 for x in sc['tags'] if x)
+    vera_trigger.set_tag_main(sess, a, main_b)
+    out = os.path.join(os.environ.get('TEMP', '.'), 'selftest_vera_tags_main.sav')
+    with open(out, 'wb') as f:
+        f.write(sess.buf)
+    s2 = vera_edit.load(out)
+    sc2 = vera_trigger.scan(s2)
+    assert sum(1 for x in sc2['tags'] if x) == n_tag + 1, '落盘后标签数不对'
+    typ2 = sc2['tag_types'][sc2['tags'][a]['type_index']]
+    assert typ2['trigger'] == main_b, '落盘后主触发不是 %r' % (main_b,)
+    assert not _parents_missing(s2), '落盘后有孤儿'
+    assert not vera_trigger.validate(s2), '落盘后 validate 有问题'
+    assert vera_edit.verify(s2.schema, s2.buf) == len(s2.buf)
+
+
 def main():
     check('路径点字母双射 0..299', t_waypoint_letter)
     check('ptype 名称/控件分派表', t_ptype_table)
@@ -281,6 +401,10 @@ def main():
     check('复刻触发接进链里', t_clone_keeps_chain)
     check('大档：validate 零问题 + 定义/实例不同构', t_big_validate)
     check('大档：路径点两个副本同步写', t_waypoint_double_write)
+    check('换主触发：跨链抢链头', t_tag_main_cross_chain)
+    check('换主触发：会甩出孤儿就拒绝', t_tag_main_refuse)
+    check('换主触发：拆子链', t_tag_main_split_child)
+    check('换主触发：落盘回读', t_tag_main_save)
 
     print('\n通过 %d 项' % len(OK))
     for s in SKIP:

@@ -985,15 +985,19 @@ class TagsDialog(tk.Toplevel):
         tk.Entry(bar, textvariable=self.var_rep, width=6,
                  font=('Consolas', 9)).pack(side='left', padx=(4, 4))
         tk.Button(bar, text='应用', width=6, command=self._set_repeat).pack(side='left')
+        tk.Button(bar, text='设主触发…', width=10,
+                  command=self._set_main).pack(side='left', padx=(10, 0))
         tk.Button(bar, text='删除标签', width=10,
                   command=self._delete_tag).pack(side='right')
 
         self.lbl_chain = tk.Label(self, text='', bg='#ffffff', fg='#6b7280',
                                   font=(FONT_UI, 8), anchor='w')
         self.lbl_chain.pack(fill='x', padx=12)
-        tk.Label(self, text='主触发只读；删除标签会连带删掉它挂着的触发（引擎要求每条触发都得有标签父级）',
-                 bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8),
-                 anchor='w').pack(fill='x', padx=12)
+        tk.Label(self, text='「设主触发」可以跨链：把那条链整条移交过来，原标签变瘦/变空，'
+                            '本标签原来的链会自动补一个新标签接住（大档上这一步要几十秒）。'
+                            '删除标签会连带删掉它挂着的触发。',
+                 bg='#ffffff', fg='#9ca3af', font=(FONT_UI, 8), anchor='w',
+                 justify='left', wraplength=760).pack(fill='x', padx=12)
 
         foot = tk.Frame(self, bg='#ffffff')
         foot.pack(fill='x', padx=12, pady=(4, 10))
@@ -1065,6 +1069,45 @@ class TagsDialog(tk.Toplevel):
         self._reload()
         self.lbl.config(text='repeat 已改（还没写盘）', fg='#1d4ed8')
 
+    def _ask_main_trigger(self, rows, tag_name):
+        """弹「选一条触发」→ 返回定义下标（测试里可以替换掉，免得卡在模态上）。"""
+        dlg = _ParentDialog(
+            self, rows, title='设主触发',
+            hint='给标签「%s」选一条触发当链头。可以跨链：目标那条链会整条移交给它'
+                 '（原标签变瘦或变空），本标签原来的链会自动补一个新标签接住。'
+                 % tag_name)
+        self.wait_window(dlg)
+        return dlg.result
+
+    def _set_main(self):
+        i = self._idx()
+        if i is None:
+            return
+        sc = vera_trigger.scan(self.sess)
+        rows = [(t['index'], t['id']) for t in sc['triggers']]
+        if not rows:
+            self.lbl.config(text='这份档没有触发，换不了链头', fg='#b45309')
+            return
+        vals = self.tree.item(str(i), 'values')
+        pick = self._ask_main_trigger(rows, vals[1])
+        if pick is None:
+            return
+        self.lbl.config(text='正在改…（大档要几十秒）', fg='#6b7280')
+        self.update_idletasks()
+        try:
+            r = vera_trigger.set_tag_main(self.sess, i, pick)
+        except Exception as e:                            # noqa: BLE001
+            self.lbl.config(text='改不了：%s' % e, fg='#b91c1c')
+            return
+        self.changed = True
+        self._reload()
+        msg = '主触发已改成 %d' % pick
+        if r['new_tag'] is not None:
+            msg += '；旧链补了新标签 #%d（接住 %d 条触发）' % (r['new_tag'], len(r['lost']))
+        if r['stolen']:
+            msg += '；%d 个标签被抢瘦' % len(r['stolen'])
+        self.lbl.config(text=msg + '，还没写盘', fg='#1d4ed8')
+
     def _delete_tag(self):
         i = self._idx()
         if i is None:
@@ -1094,18 +1137,19 @@ class TagsDialog(tk.Toplevel):
 
 
 class _ParentDialog(tk.Toplevel):
-    """选一条"上级触发"。"""
+    """选一条触发：可以当"上级"，也可以当标签的链头。"""
 
-    def __init__(self, master, rows):
+    def __init__(self, master, rows, title='设为下级',
+                 hint='选择上级触发（本触发将挂到它的链上）'):
         tk.Toplevel.__init__(self, master)
-        self.title('设为下级')
+        self.title(title)
         self.configure(bg='#ffffff')
         self.transient(master)
         self.resizable(False, False)
         self.result = None
         self.rows = rows
-        tk.Label(self, text='选择上级触发（本触发将挂到它的链上）', bg='#ffffff',
-                 fg='#374151', font=(FONT_UI, 9)).pack(anchor='w', padx=12, pady=(12, 4))
+        tk.Label(self, text=hint, bg='#ffffff', fg='#374151', font=(FONT_UI, 9),
+                 justify='left', wraplength=420).pack(anchor='w', padx=12, pady=(12, 4))
         self.var = tk.StringVar()
         self.cmb = ttk.Combobox(self, textvariable=self.var, width=40, state='readonly',
                                 values=['%s（定义 %d）' % (t[1], t[0]) for t in rows])

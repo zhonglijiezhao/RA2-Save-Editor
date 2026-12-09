@@ -61,6 +61,17 @@ def _str_blob(text):
     return struct.pack('<Q', len(raw)) + raw
 
 
+def _def_of_live(sc, live_index):
+    """存活实例下标 → 标签定义（`tag_types` 那条 dict）。"""
+    if not (0 <= live_index < len(sc['tags'])) or sc['tags'][live_index] is None:
+        raise ValueError('标签实例 %r 不存在' % (live_index,))
+    ti = sc['tags'][live_index]['type_index']
+    if ti >= len(sc['tag_types']):
+        raise ValueError('标签实例 %r 的 type_index=%r 越界（数据本身有问题）'
+                         % (live_index, ti))
+    return sc['tag_types'][ti]
+
+
 def _read_str_at(sess, off):
     ln = struct.unpack_from('<Q', sess.buf, off)[0]
     return sess.buf[off + 8:off + 8 + ln].decode('utf-8'), off + 8 + ln
@@ -969,8 +980,14 @@ def clone_trigger(sess, src_id, new_id=None, tag_index=None, enable=False):
     return k_type, new_id
 
 
-def _set_tag_main(sess, tag_index, new_index):
-    """把标签定义的主触发改成 new_index（None = 没有主触发）。长度会变，整条重写。"""
+def _set_tag_main(sess, type_index, new_index):
+    """把**标签定义**的主触发改成 new_index（None = 没有主触发）。长度会变，整条重写。
+
+    ★`type_index` 是 `tag_types`（定义）里的下标，**不是** `tags`（存活实例）的下标。
+      两套表长度不同（SOV 那份：定义 253 / 实例 238）且实例乱序，混用会改错别的标签
+      —— 表现是"改完这个标签，另外两条触发突然没了父级"。
+    """
+    tag_index = type_index
     w = sess.walker
     path = _tag_types_path()
     info = w.locate(path)
@@ -1294,63 +1311,129 @@ def _replace_tag_element(sess, idx, new_raw, what='改标签定义'):
 
 
 def set_tag_name(sess, tag_index, name):
-    """改标签名字（`TagType.name: str`，长度可变）。"""
+    """改标签名字（`TagType.name: str`，长度可变）。
+
+    `tag_index` = **存活实例下标**（`tags` 的下标，也就是 UI 表格里的行）；
+    定义下标在内部换算 —— 两张表长度和顺序都不一样。
+    """
     if not name:
         raise ValueError('标签名不能空')
     sc = scan(sess)
-    t = sc['tag_types'][tag_index]
+    t = _def_of_live(sc, tag_index)
     f, _e = sess.walker.struct_fields('TagType', t['start'])
     m = {n: (a, b, tt) for n, a, b, tt in f}
     rel_a, rel_b = m['name'][0] - t['start'], m['name'][1] - t['start']
     raw = bytes(sess.buf[t['start']:t['end']])
     new_raw = raw[:rel_a] + _str_blob(name) + raw[rel_b:]
-    _replace_tag_element(sess, tag_index, new_raw, '改标签名')
+    _replace_tag_element(sess, t['index'], new_raw, '改标签名')
     return name
 
 
 def set_tag_repeat(sess, tag_index, repeat):
-    """改标签的 repeat 类型（i32，原位）。"""
+    """改标签的 repeat 类型（i32，原位）。`tag_index` = 存活实例下标。"""
     sc = scan(sess)
-    t = sc['tag_types'][tag_index]
+    t = _def_of_live(sc, tag_index)
     f, _e = sess.walker.struct_fields('TagType', t['start'])
     m = {n: (a, b, tt) for n, a, b, tt in f}
     _poke(sess, [(m['repeat'][0], struct.pack('<i', int(repeat)))])
     return int(repeat)
 
 
-def set_tag_main(sess, tag_index, trigger_index):
-    """改标签的主触发（链头）—— **只允许在"当前挂着的这组触发"里换头**。
+def set_tag_main(sess, tag_index, trigger_index, adopt=True):
+    """把标签的主触发（链头）换成**任意一条**触发，可以跨链。
 
-    ★为什么不许自由换：引擎要求「每条存活触发都必须有标签父级（或在删除队列里）」。
-      把标签指到另一条链上，原来挂着的触发立刻变成没爹的孩子 ⇒
-      `触发实例 N 没有标签父级` 直接拒载。所以这里先算新链能覆盖哪些触发，
-      覆盖不到全集就拒绝，并告诉调用方缺了谁。
+    ★跨链的真实语义：把目标那条链**整条移交给这个标签**。原来挂着那条链的标签会被
+      掏空 —— 空标签合法，跟"新建还没加事件"一个状态（分类位 0，不进任何表）。
+
+    ★为什么需要 `adopt`：引擎要求「每条存活触发都必须有标签父级（或在删除队列里）」。
+      原来挂在本标签、但新链覆盖不到的触发会变成孤儿 ⇒ 拒载。
+      `adopt=True`（默认）时给**旧链头**补一个新标签 —— 旧链整条跟着它走，一条就够
+      （不是给每个孤儿各建一个，那样会碎成一地）；
+      `adopt=False` 时这种改法直接拒绝（等价于旧行为）。
+
+    ★子链拆分是允许的：把 A 的链头指到 B 链中间的 t2 ⇒ t2 以下归 A、t1 仍归 B。
+      `rebuild_tag_lists` 按「先到先得」分配，各自只剩自己那段，`validate` 也认
+      （`Tag.triggers` 是链反转后的子序列即可）—— 这正是原版"主触发把标签共享给
+      一串从触发"的反向操作。
+
+    返回 `{'tag', 'trigger', 'new_tag', 'lost', 'stolen'}`：
+      `new_tag` = 给旧链头补的标签下标（没补则 None）；
+      `lost`    = 被甩掉、靠新标签接住的活触发下标；
+      `stolen`  = 新链带过来、原本属于别的标签的**标签下标**（那些标签会变瘦/变空）。
     """
     sc = scan(sess)
+    if not (0 <= tag_index < len(sc['tags'])) or sc['tags'][tag_index] is None:
+        raise ValueError('标签下标 %r 不存在' % (tag_index,))
     tag = sc['tags'][tag_index]
+    typ = sc['tag_types'][tag['type_index']]
+    old_main = typ['trigger']
+    if trigger_index is not None:
+        if not (0 <= trigger_index < len(sc['triggers'])):
+            raise ValueError('触发下标 %r 越界' % (trigger_index,))
+        if trigger_index == old_main:
+            return {'tag': tag_index, 'trigger': trigger_index,
+                    'new_tag': None, 'lost': [], 'stolen': []}
     cur = set(tag['triggers'])
+    chain = tag_chain(sc, trigger_index) if trigger_index is not None else []
+    want = _wanted_lives(sc, chain, tag_index)
+    lost = sorted(cur - set(want))
+    if lost and not adopt:
+        raise ValueError(
+            '这样改会让 %d 条触发失去标签父级（当前挂 %d 条，新链只覆盖 %d 条%s）；'
+            '要么勾上"给旧链补新标签"，要么选同一条链里的触发'
+            % (len(lost), len(cur), len(want),
+               ('，缺：' + '、'.join(map(str, lost))) if lost else ''))
+    if lost and old_main is None:
+        raise ValueError('旧链头是空的，却挂着触发 %s —— 数据本身就有问题，先修链'
+                         % lost)
+    tag_of_live = {}
+    for ti, t in enumerate(sc['tags']):
+        if t:
+            for lv in t['triggers']:
+                tag_of_live[lv] = ti
+    stolen = sorted({tag_of_live[lv] for lv in want
+                     if tag_of_live.get(lv, tag_index) != tag_index})
+    _set_tag_main(sess, typ['index'], trigger_index)
+    new_tag = _create_tag_for_existing(sess, old_main) if lost else None
+    rebuild_tag_lists(sess)
+    ensure_registry(sess)
+    verify_all(sess, '改标签主触发')
+    return {'tag': tag_index, 'trigger': trigger_index,
+            'new_tag': new_tag, 'lost': lost, 'stolen': stolen}
+
+
+def _live_index(sc):
+    """→ (定义下标 → [活触发下标], 活触发下标 → 原属标签) 两张反查表。"""
     live_of = {}
     for i, lv in enumerate(sc['live_triggers']):
         if lv is not None:
             live_of.setdefault(lv['type_index'], []).append(i)
-    chain = (tag_chain(sc, trigger_index) if trigger_index is not None else [])
-    want = []
+    orig = {}
+    for ti, t in enumerate(sc['tags']):
+        if t:
+            for lv in t['triggers']:
+                orig.setdefault(lv, ti)
+    return live_of, orig
+
+
+def _wanted_lives(sc, chain, tag_index, live_of=None, orig=None):
+    """一条链按顺序该挂哪些活触发（链尾 → 链头，与 `LiveTag.triggers` 同序）。
+
+    ★每个**定义**只取一个活实例，但**优先取原本就属于这个标签的那个**。
+      为什么：同一个 TriggerType 定义可以有多个存活实例（SOV 那份里定义 133 就有
+      201/220 两个实例，分属 tag#200 与 tag#218）。按"取第一个"分配会让 tag#218
+      的 220 被无端抢走 —— 表现是"改了一个无关标签，另一条触发突然没了父级"。
+    """
+    if live_of is None or orig is None:
+        live_of, orig = _live_index(sc)
+    out = []
     for d in reversed(chain):
-        cand = live_of.get(d)
-        if cand:
-            want.append(cand[0])
-    if set(want) != cur:
-        lost = cur - set(want)
-        raise ValueError(
-            '这样改会让 %d 条触发失去标签父级（当前挂 %d 条，新链只覆盖 %d 条%s）；'
-            '只能用同一条链里的触发当链头'
-            % (len(lost), len(cur), len(want),
-               ('，缺：' + '、'.join(map(str, sorted(lost)))) if lost else ''))
-    _set_tag_main(sess, tag_index, trigger_index)
-    rebuild_tag_lists(sess)
-    ensure_registry(sess)
-    verify_all(sess, '改标签主触发')
-    return trigger_index
+        cands = live_of.get(d) or []
+        if not cands:
+            continue
+        pick = next((c for c in cands if orig.get(c) == tag_index), cands[0])
+        out.append(pick)
+    return out
 
 
 def rebuild_tag_lists(sess):
@@ -1361,10 +1444,7 @@ def rebuild_tag_lists(sess):
     先到先得，抢不到的不写（并报告）。
     """
     sc = scan(sess)
-    live_of = {}
-    for i, lv in enumerate(sc['live_triggers']):
-        if lv is not None:
-            live_of.setdefault(lv['type_index'], []).append(i)
+    live_of, orig = _live_index(sc)
     claims = {}
     conflicts = []
     edits = []
@@ -1375,11 +1455,7 @@ def rebuild_tag_lists(sess):
                if tag['type_index'] < len(sc['tag_types']) else None)
         chain = tag_chain(sc, typ['trigger']) if typ and typ['trigger'] is not None else []
         want = []
-        for d in reversed(chain):
-            cand = live_of.get(d)
-            if not cand:
-                continue
-            lv_i = cand[0]
+        for lv_i in _wanted_lives(sc, chain, ti, live_of, orig):
             if lv_i in claims:
                 conflicts.append((lv_i, claims[lv_i], ti))
                 continue
@@ -1500,7 +1576,7 @@ def delete_tag(sess, live_index, adopt_into=None, drop_empty_orphans=True):
         for d in orphans:
             _set_linked(sess, d, head)
             head = d                       # 新接上去的成为最新链头
-        _set_tag_main(sess, adopt_into, head)
+        _set_tag_main(sess, adopt_def, head)
         sc = scan(sess)
         covered = _covered_defs(sc)
         orphans = [d for d in orphan_defs if d not in covered]
@@ -1680,7 +1756,7 @@ def detach_trigger(sess, trigger_def):
     if tag_idx is not None:
         typ_def = sc['tags'][tag_idx]['type_index']
         if sc['tag_types'][typ_def]['trigger'] == trigger_def:
-            _set_tag_main(sess, tag_idx, child)
+            _set_tag_main(sess, sc['tags'][tag_idx]['type_index'], child)
     # ④ 它现在没有标签父级了 —— 按知识库，只有"下级触发"可以没标签，
     #    独立出来的触发必须有自己的标签，否则引擎报"没有标签父级"。
     new_tag = _create_tag_for_existing(sess, trigger_def)
@@ -1691,7 +1767,13 @@ def detach_trigger(sess, trigger_def):
 
 
 def _create_tag_for_existing(sess, trigger_def):
-    """给一条**已存在**的触发配一个新标签（不新建触发）。"""
+    """给一条**已存在**的触发配一个新标签（不新建触发）。
+
+    返回**新标签在 `tags`（存活实例）里的下标** —— 三处追加时一起 +1，
+    所以这个下标也正好等于追加前 `len(tags)`。
+    ★踩过的坑：以前返回 `len(tag_types)`（定义下标），拿它去索引 `tags` 会越界，
+      而且两个表的长度在 SOV 那份档里差 15（定义 253 / 实例 238）。
+    """
     sc = scan(sess)
     live = next((i for i, lv in enumerate(sc['live_triggers'])
                  if lv and lv['type_index'] == trigger_def), None)
@@ -1710,4 +1792,4 @@ def _create_tag_for_existing(sess, trigger_def):
          len(sc['tag_order']), struct.pack('<Q', i_tag)),
     ])
     verify_all(sess, '给触发补标签')
-    return t_tag
+    return i_tag
