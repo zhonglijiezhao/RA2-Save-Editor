@@ -55,6 +55,10 @@ r"""RA2 存档编辑器 —— 命令行入口 / PyInstaller 入口
         # 例：--vera-setstr in.sav out.sav description "[盟軍 01 - 改过名]"
         # 变长编辑 = 重写自身长度 + 拼接字节；祖先 seq/map 计数不动，写完整份重走校验。
     RA2存档编辑器.exe --vera-money <存档> <输出> <阵营> <金额> [--spent N] [--scenario N]
+    RA2存档编辑器.exe --vera-weapons <存档> [--type 型号] [--family 建筑] [--n 40]
+                                             # ★类型表武器槽（只读）
+    RA2存档编辑器.exe --vera-setweapon <存档> <输出> <类型> <base|elite> <槽号> <武器名|->
+        # 例：--vera-setweapon in.sav out.sav E1 base 0 M1Carbine   （`-` = 清空）
         # ★改 VERA 战役金钱：credits / scenario_credits / spent_credits **三个一起改**
         #   （钱包=新值、基准=新值、已花=0）。结算分 score 不读钱，不动它。
     RA2存档编辑器.exe --putunit <in> <out> <类型> <cx> <cy> [--house 阵营] [--vet 0|1|2]
@@ -598,6 +602,125 @@ def vera_occupancy_cmd(args):
         lines.append('  …（还有 %d 条同类）' % (len(prob) - 40))
     _write_report('\n'.join(lines))
     return 0 if not prob and not trig else 1
+
+
+def vera_weapons_cmd(args):
+    """`--vera-weapons <存档> [--type 型号] [--family 建筑|载具|飞机|步兵] [--n 40]`
+
+    列出类型表里的武器槽（`ProcessedType.weapon_slots`）。只读。
+
+    ★这是**存档里的规则**（合并后的结果），不是 rulesmd：
+      VERA 载入时 `object.weapon_list = slots.base()`，所以这里看到的就是游戏里用的。
+    """
+    import vera_weapon
+    if not args:
+        _write_report('用法: --vera-weapons <存档> [--type 型号] [--family 建筑|载具|飞机|步兵] [--n 40]')
+        return 2
+    src = args[0] if args else ''
+    only = ''
+    fam = ''
+    top = 40
+
+    def _opt(name, cur):
+        if name in args:
+            i = args.index(name)
+            if i + 1 < len(args):
+                return args[i + 1]
+        return cur
+
+    only = _opt('--type', only)
+    fam = _opt('--family', fam)
+    try:
+        top = int(_opt('--n', top))
+    except ValueError:
+        top = 40
+    fam_map = {'建筑': 'Building', '载具': 'Vehicle', '飞机': 'Aircraft', '步兵': 'Infantry'}
+    fam = fam_map.get(fam, fam)
+    try:
+        import vera_edit
+        sess = vera_edit.load(src)
+        rows = vera_weapon.rows(sess, fam or None, only)
+        head = vera_weapon.summary(sess)
+    except Exception as e:                            # noqa: BLE001
+        _write_report('WEAPONS FAIL\n%s' % e)
+        return 2
+    lines = ['WEAPONS PASS', '存档  %s' % os.path.basename(src), head, '']
+    if not rows:
+        lines.append('（没有匹配的类型）')
+    for r in rows[:top]:
+        bits = ['主 %s' % (r['primary'] or '—'),
+                '副 %s' % (r['secondary'] or '—'),
+                '精英 %s / %s' % (r['elite_primary'] or '—', r['elite_secondary'] or '—')]
+        if r['extra']:
+            bits.append('扩展 %s' % '/'.join(r['extra'][:4]))
+        lines.append('%-14s %-9s %s' % (r['name'], r['family'], '  '.join(bits)))
+    if len(rows) > top:
+        lines.append('…（还有 %d 个类型，加 --n 或 --family 收窄）' % (len(rows) - top))
+    _write_report('\n'.join(lines))
+    return 0
+
+
+def vera_setweapon_cmd(args):
+    """`--vera-setweapon <存档> <输出> <类型> <base|elite> <槽号> <武器名|->`
+
+    改一个武器槽（长度可变，写完重走整份校验才落盘）。`-` 表示清空该槽。
+
+    例：--vera-setweapon in.sav out.sav E1 base 0 M1Carbine
+        --vera-setweapon in.sav out.sav HTNK elite 0 -            # 清掉精英主武器
+    """
+    if len(args) < 6:
+        _write_report('用法: --vera-setweapon <存档> <输出> <类型> <base|elite> <槽号> '
+                      '<武器名|->')
+        return 2
+    src, dst, tname, group, sidx, weapon = args[0], args[1], args[2], args[3], args[4], args[5]
+    try:
+        idx = int(sidx)
+    except ValueError:
+        _write_report('槽号要是整数（0..17），收到 %r' % sidx)
+        return 2
+    if weapon == '-':
+        weapon = None
+    try:
+        import vera_edit
+        import vera_weapon
+        sess = vera_edit.load(src)
+        before = None
+        row = vera_weapon.by_name(sess, tname)
+        if row is None:
+            _write_report('SETWEAPON FAIL\n找不到类型 %r' % tname)
+            return 2
+        slot = vera_weapon.slot_of(row, group, idx)
+        before = slot['name'] if slot else None
+        n = vera_weapon.set_many(sess, [(row, group, idx, weapon)])
+        if not n:
+            _write_report('SETWEAPON 无变化\n%s %s %d 本来就是 %s'
+                          % (tname, group, idx, before or '空'))
+            return 0
+        vera_edit.verify(sess.schema, sess.buf)
+        with open(dst, 'wb') as f:
+            f.write(sess.buf)
+    except Exception as e:                            # noqa: BLE001
+        _write_report('SETWEAPON FAIL\n%s: %s' % (type(e).__name__, e))
+        return 2
+    # 回读核对
+    try:
+        s2 = vera_edit.load(dst)
+        r2 = vera_weapon.by_name(s2, tname)
+        got = {s['idx']: s['name'] for s in r2[group] if s['name']}.get(idx)
+        ok = (got or None) == (weapon or None)
+    except Exception as e:                            # noqa: BLE001
+        _write_report('SETWEAPON FAIL（回读挂了：%s）' % e)
+        return 2
+    lines = ['SETWEAPON %s' % ('PASS' if ok else 'FAIL（回读不一致）'),
+             'in      %s' % src, 'out     %s' % dst,
+             '类型    %s（%s）' % (tname, r2['family']),
+             '槽      %s %d' % (group, idx),
+             '原值    %s' % (before or '空'),
+             '新值    %s' % (got or '空'),
+             '规则摘要 置 0（引擎按"转换过的存档"处理，跳过 rules_hash 比对）',
+             '走查    %s' % ('恰好到尾 ✅' if ok else '—')]
+    _write_report('\n'.join(lines))
+    return 0 if ok else 1
 
 
 def vera_move_cmd(args):
@@ -3309,6 +3432,12 @@ def main():
     if '--vera-trigger' in sys.argv:
         i = sys.argv.index('--vera-trigger')
         return vera_trigger_cmd(sys.argv[i + 1:])
+    if '--vera-weapons' in sys.argv:
+        i = sys.argv.index('--vera-weapons')
+        return vera_weapons_cmd(sys.argv[i + 1:])
+    if '--vera-setweapon' in sys.argv:
+        i = sys.argv.index('--vera-setweapon')
+        return vera_setweapon_cmd(sys.argv[i + 1:])
     if '--vera-setstr' in sys.argv:
         i = sys.argv.index('--vera-setstr')
         return vera_setstr_cmd(sys.argv[i + 1:])

@@ -60,6 +60,9 @@ class VeraSaveWindow(tk.Toplevel):
         self.dirty = False
         self._q = queue.Queue()
         self._busy = False
+        self.wpn_ready = False
+        self._wpn_busy = False
+        self.wpn_rows = []
 
         self.title('VERA20K 存档 · %s' % os.path.basename(path))
         self.configure(bg='#ffffff')
@@ -136,6 +139,9 @@ class VeraSaveWindow(tk.Toplevel):
         self.tab_tag = tk.Frame(self.nb, bg='#ffffff')
         self._build_attach_tags(self.tab_tag)
         self.nb.add(self.tab_tag, text='标签挂接')
+        self.tab_wpn = tk.Frame(self.nb, bg='#ffffff')
+        self._build_weapons(self.tab_wpn)
+        self.nb.add(self.tab_wpn, text='武器表')
         self.nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
         self._build_money(self.tab_money)
         self._build_objects(self.tab_obj)
@@ -436,6 +442,149 @@ class VeraSaveWindow(tk.Toplevel):
         self.lbl_tag.config(text='已解除 %d → %s；还没写盘' % (r['id'], r['tag_id']),
                             fg='#1d4ed8')
 
+    # ---- 页签 7：武器表 ----
+    def _build_weapons(self, parent):
+        tk.Label(parent, text='类型表里的武器槽（ProcessedType.weapon_slots）：槽 0/1 就是引擎的 '
+                              'Primary / Secondary，精英版单独一组。这是**合并后的规则**，'
+                              '改完存盘、进游戏重打就生效，不用动 ini。'
+                              '改过之后会把信封的规则摘要置 0（引擎当作「转换过的存档」，'
+                              '跳过摘要比对），否则它可能报「rules differs from the saved game」。',
+                 bg='#ffffff', fg='#6b7280', font=(FONT_UI, 8), justify='left',
+                 wraplength=820).pack(anchor='w', padx=2, pady=(8, 4))
+
+        bar = tk.Frame(parent, bg='#ffffff')
+        bar.pack(fill='x', padx=2, pady=(0, 4))
+        tk.Label(bar, text='类别', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_wfam = tk.StringVar(value='全部')
+        cb = ttk.Combobox(bar, textvariable=self.var_wfam, width=8, state='readonly',
+                          values=('全部', '建筑', '载具', '飞机', '步兵'), font=(FONT_UI, 9))
+        cb.pack(side='left', padx=(4, 10))
+        cb.bind('<<ComboboxSelected>>', lambda _e: self._fill_weapons())
+        tk.Label(bar, text='搜索', bg='#ffffff', fg='#374151',
+                 font=(FONT_UI, 9)).pack(side='left')
+        self.var_wq = tk.StringVar()
+        ent = tk.Entry(bar, textvariable=self.var_wq, width=16, font=('Consolas', 9))
+        ent.pack(side='left', padx=(4, 6))
+        ent.bind('<KeyRelease>', lambda _e: self._fill_weapons())
+        tk.Button(bar, text='编辑…', width=8,
+                  command=self._open_weapon_dlg).pack(side='right', padx=4)
+        self.btn_wedit = bar.winfo_children()[-1]
+
+        wrap = tk.Frame(parent, bg='#e5e7eb')
+        wrap.pack(fill='both', expand=True, padx=2)
+        cols = ('name', 'fam', 'p', 's', 'ep', 'es', 'n')
+        self.tree_wpn = ttk.Treeview(wrap, columns=cols, show='headings', height=14)
+        for c, t, w, a in (('name', '类型', 130, 'w'), ('fam', '类别', 70, 'w'),
+                           ('p', '主武器', 130, 'w'), ('s', '副武器', 120, 'w'),
+                           ('ep', '精英主', 130, 'w'), ('es', '精英副', 110, 'w'),
+                           ('n', '槽数', 60, 'e')):
+            self.tree_wpn.heading(c, text=t)
+            self.tree_wpn.column(c, width=w, anchor=a,
+                                 stretch=(c in ('p', 's', 'ep', 'es')))
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=self.tree_wpn.yview)
+        self.tree_wpn.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.tree_wpn.pack(fill='both', expand=True, padx=1, pady=1, side='left')
+        self.tree_wpn.bind('<Double-1>', lambda _e: self._open_weapon_dlg())
+        self.tree_wpn.bind('<<TreeviewSelect>>', self._on_wpn_pick)
+
+        self.lbl_wpn = tk.Label(parent, text='切到这一页才开始读类型表（大档约 5 秒）',
+                                bg='#ffffff', fg='#6b7280', font=(FONT_UI, 9),
+                                anchor='w')
+        self.lbl_wpn.pack(fill='x', padx=2, pady=(6, 4))
+
+    FAM_TEXT = {'Building': '建筑', 'Vehicle': '载具', 'Aircraft': '飞机',
+                'Infantry': '步兵'}
+
+    def _reload_weapons(self, force=False):
+        """后台读一次类型表（`scan` 有缓存，改完不用重走）。"""
+        if not self.sess:
+            return
+        if self._wpn_busy:
+            return
+        if self.wpn_ready and not force:
+            self._fill_weapons()
+            return
+        self._wpn_busy = True
+        self.lbl_wpn.config(text='正在读类型表（大档约 5 秒）…', fg='#6b7280')
+        sess = self.sess
+
+        def work():
+            try:
+                import vera_weapon as vw
+                vw.scan(sess)
+                self._q.put(('wpn', sess))
+            except Exception as e:                       # noqa: BLE001
+                self._q.put(('wpn_err', e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fill_weapons(self):
+        if not self.sess:
+            return
+        import vera_weapon as vw
+        fam = {'建筑': 'Building', '载具': 'Vehicle', '飞机': 'Aircraft',
+               '步兵': 'Infantry'}.get(self.var_wfam.get())
+        try:
+            rows = vw.rows(self.sess, fam, self.var_wq.get())
+        except Exception as e:                            # noqa: BLE001
+            self.lbl_wpn.config(text='读不了：%s' % e, fg='#b91c1c')
+            return
+        self.wpn_rows = rows
+        self.tree_wpn.delete(*self.tree_wpn.get_children())
+        for i, r in enumerate(rows):
+            self.tree_wpn.insert('', 'end', iid=str(i), values=(
+                r['name'], self.FAM_TEXT.get(r['family'], r['family']),
+                r['primary'] or '—', r['secondary'] or '—',
+                r['elite_primary'] or '—', r['elite_secondary'] or '—',
+                '%d/%d' % (r['n_base'], r['n_elite'])))
+        try:
+            self.lbl_wpn.config(text=vw.summary(self.sess) + '　｜　表格 %d 行'
+                                     % len(rows), fg='#047857')
+        except Exception:                                 # noqa: BLE001
+            self.lbl_wpn.config(text='表格 %d 行' % len(rows), fg='#047857')
+
+    def _wpn_at(self):
+        sel = self.tree_wpn.selection()
+        if not sel or not self.wpn_rows:
+            return None
+        i = int(sel[0])
+        return self.wpn_rows[i] if 0 <= i < len(self.wpn_rows) else None
+
+    def _on_wpn_pick(self, _ev=None):
+        r = self._wpn_at()
+        if not r:
+            return
+        self.lbl_wpn.config(
+            text='%s（%s）主 %s / 副 %s ｜ 精英 %s / %s ｜ turret=%d weapon_count=%d'
+                 % (r['name'], self.FAM_TEXT.get(r['family'], r['family']),
+                    r['primary'] or '—', r['secondary'] or '—',
+                    r['elite_primary'] or '—', r['elite_secondary'] or '—',
+                    r['turret'], r['weapon_count']), fg='#374151')
+
+    def _open_weapon_dlg(self):
+        r = self._wpn_at()
+        if not r:
+            self.lbl_wpn.config(text='先选一个类型', fg='#b45309')
+            return
+        try:
+            from weapon_dlg import WeaponDialog
+        except Exception:                                 # noqa: BLE001
+            from ui.weapon_dlg import WeaponDialog
+        dlg = WeaponDialog(self, self.sess, r['row'], on_close=self._wpn_closed,
+                           on_change=self._wpn_changed)
+        dlg.grab_set()
+        return dlg
+
+    def _wpn_changed(self):
+        self.dirty = True
+        self._fill_weapons()
+
+    def _wpn_closed(self, changed):
+        if changed:
+            self.dirty = True
+            self._fill_weapons()
+
     def _on_tab_changed(self, _ev=None):
         try:
             cur = self.nb.index(self.nb.select())
@@ -447,6 +596,8 @@ class VeraSaveWindow(tk.Toplevel):
             self._reload_links()
         if cur == 5 and self.sess and not self.tree_tag.get_children():
             self._reload_tags()
+        if cur == 6 and self.sess:
+            self._reload_weapons()
 
     def _reload_teams(self):
         if not self.sess:
@@ -761,6 +912,14 @@ class VeraSaveWindow(tk.Toplevel):
                 elif msg[0] == 'err':
                     self._busy = False
                     self.lbl_status.config(text='解析失败：%s' % msg[1], fg='#b91c1c')
+                elif msg[0] == 'wpn':
+                    self._wpn_busy = False
+                    self.wpn_ready = True
+                    if msg[1] is self.sess:
+                        self._fill_weapons()
+                elif msg[0] == 'wpn_err':
+                    self._wpn_busy = False
+                    self.lbl_wpn.config(text='武器表读不了：%s' % msg[1], fg='#b91c1c')
         except queue.Empty:
             pass
         except Exception as e:                           # 单条坏消息不能让轮询停摆
@@ -770,6 +929,7 @@ class VeraSaveWindow(tk.Toplevel):
     def _on_parsed(self, sess, items, objs, cats, trs):
         self._busy = False
         self.sess = sess
+        self.wpn_ready = False
         self.items = items
         self.objects = objs
         self.triggers = trs
@@ -888,10 +1048,25 @@ class VeraSaveWindow(tk.Toplevel):
         self.items = vera_edit.houses(self.sess)
         self.objects, cats = vera_read.objects(self.sess)
         self.triggers = vera_read.triggers(self.sess)
+        # ★武器表的缓存也是绝对偏移 —— 拼接之后必须作废，否则改武器会写到别处
+        try:
+            import vera_weapon as vw
+            vw._CACHE.clear()
+        except Exception:                                 # noqa: BLE001
+            pass
+        self.wpn_ready = False
         self._fill_tree()
         self._fill_objects(cats)
         self._fill_triggers()
         self.cmb_owner['values'] = [it['name'] for it in self.items]
+        try:
+            if self.tree_wpn.get_children():
+                self.tree_wpn.delete(*self.tree_wpn.get_children())
+                self.wpn_rows = []
+                self.lbl_wpn.config(text='对象改过了，切回「武器表」会重新读类型表',
+                                    fg='#b45309')
+        except Exception:                                 # noqa: BLE001
+            pass
 
     # ---------------- 存档名 ----------------
     def _rename(self):

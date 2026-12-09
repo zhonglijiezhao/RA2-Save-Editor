@@ -138,6 +138,8 @@ def envelope(raw):
         raise VeraFormatError('存档在哈希/帧号处提前结束（文件被截断？）')
     env['map_hash'] = _u64(raw, o)
     env['rules_hash'] = _u64(raw, o + 8)
+    # ★偏移记下来：改类型表后要把 rules_hash 置 0（见 vera_edit.set_rules_hash）
+    env['rules_off'] = o + 8
     env['tick'] = _u64(raw, o + 16)
     env['save_timestamp'] = _u64(raw, o + 24)
     o += 32

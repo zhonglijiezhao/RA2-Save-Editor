@@ -282,6 +282,23 @@ def _schema_for(layout):
     return vera_layout.Schema(hit[1])
 
 
+def _schema_for_save(path):
+    """按**这份档自己的 layout** 取类型表。
+
+    ★以前这里硬编码 0xD7451610（官方 0.4.4），玩家把引擎升到 0.4.7 后重新存了一份
+      ALL01UMD，layout 变成 0x9F613D16 —— 拿旧表去走就对不上了。
+      走查类断言本来就该"用什么表走什么档"，所以这里现查。
+    """
+    import vera_snapshot
+    try:
+        env = vera_snapshot.probe(path)
+    except Exception:                                     # noqa: BLE001
+        return None
+    if not env:
+        return None
+    return _schema_for(env['layout'])
+
+
 def t_layout_parse():
     """两份已收录的类型表都要能解析，且根类型/字段对得上。"""
     import vera_layout
@@ -344,10 +361,21 @@ def _air_save():
     if not os.path.isdir(d):
         return None
     # ★按修改时间取最新的那份 —— 目录里还留着更早的 tick163（那次没有飞行单位）
+    #   ★但玩家换引擎版本后，最新的那份可能是**还没收录类型表**的新 layout
+    #     （2026-12-08 就冒出 0xECEBF24E），所以按时间往下找第一份有表的。
+    import vera_schema
+    import vera_snapshot
     cands = [os.path.join(d, n) for n in os.listdir(d)
              if n.startswith('save_') and n.endswith('.bin')]
     cands.sort(key=os.path.getmtime, reverse=True)
-    return cands[0] if cands else None
+    for p in cands[:12]:
+        try:
+            env = vera_snapshot.probe(p)
+        except Exception:                                 # noqa: BLE001
+            continue
+        if env and vera_schema.find(env['layout']):
+            return p
+    return None
 
 
 def _official_save():
@@ -363,9 +391,9 @@ def t_walk_official_eof():
     p = _official_save()
     if not p:
         raise SkipTest('官方存档不在')
-    s = _schema_for(0xD7451610)
+    s = _schema_for_save(p)
     if s is None:
-        raise SkipTest('没收录官方 v0.4.4 类型表')
+        raise SkipTest('没收录这份档的类型表')
     buf = open(p, 'rb').read()
     w = vera_walk.Walker(s, buf)
     end = w.walk()
@@ -396,9 +424,9 @@ def t_read_header_tick():
     p = _official_save()
     if not p:
         raise SkipTest('官方存档不在')
-    s = _schema_for(0xD7451610)
+    s = _schema_for_save(p)
     if s is None:
-        raise SkipTest('没收录官方 v0.4.4 类型表')
+        raise SkipTest('没收录这份档的类型表')
     buf = open(p, 'rb').read()
     w = vera_walk.Walker(s, buf)
     assert w.read_int(['tick']) == 0, w.read_int(['tick'])
@@ -413,9 +441,9 @@ def t_patch_roundtrip():
     p = _official_save()
     if not p:
         raise SkipTest('官方存档不在')
-    s = _schema_for(0xD7451610)
+    s = _schema_for_save(p)
     if s is None:
-        raise SkipTest('没收录官方 v0.4.4 类型表')
+        raise SkipTest('没收录这份档的类型表')
     buf = open(p, 'rb').read()
     w = vera_walk.Walker(s, buf)
     path = ['sim', 'houses', 'states', 0, 'economy', 'credits']
@@ -437,9 +465,9 @@ def t_money_triple():
     p = _official_save()
     if not p:
         raise SkipTest('官方存档不在')
-    s = _schema_for(0xD7451610)
+    s = _schema_for_save(p)
     if s is None:
-        raise SkipTest('没收录官方 v0.4.4 类型表')
+        raise SkipTest('没收录这份档的类型表')
     buf = open(p, 'rb').read()
     w = vera_walk.Walker(s, buf)
     base = ['sim', 'houses', 'states', 0, 'economy']
@@ -1556,10 +1584,21 @@ def _air_save():
     if not os.path.isdir(d):
         return None
     # ★按修改时间取最新的那份 —— 目录里还留着更早的 tick163（那次没有飞行单位）
+    #   ★但玩家换引擎版本后，最新的那份可能是**还没收录类型表**的新 layout
+    #     （2026-12-08 就冒出 0xECEBF24E），所以按时间往下找第一份有表的。
+    import vera_schema
+    import vera_snapshot
     cands = [os.path.join(d, n) for n in os.listdir(d)
              if n.startswith('save_') and n.endswith('.bin')]
     cands.sort(key=os.path.getmtime, reverse=True)
-    return cands[0] if cands else None
+    for p in cands[:12]:
+        try:
+            env = vera_snapshot.probe(p)
+        except Exception:                                 # noqa: BLE001
+            continue
+        if env and vera_schema.find(env['layout']):
+            return p
+    return None
 
 
 def _official_save():
@@ -1575,9 +1614,9 @@ def t_walk_official_eof():
     p = _official_save()
     if not p:
         raise SkipTest('官方存档不在')
-    s = _schema_for(0xD7451610)
+    s = _schema_for_save(p)
     if s is None:
-        raise SkipTest('没收录官方 v0.4.4 类型表')
+        raise SkipTest('没收录这份档的类型表')
     buf = open(p, 'rb').read()
     w = vera_walk.Walker(s, buf)
     end = w.walk()
@@ -1608,9 +1647,9 @@ def t_read_header_tick():
     p = _official_save()
     if not p:
         raise SkipTest('官方存档不在')
-    s = _schema_for(0xD7451610)
+    s = _schema_for_save(p)
     if s is None:
-        raise SkipTest('没收录官方 v0.4.4 类型表')
+        raise SkipTest('没收录这份档的类型表')
     buf = open(p, 'rb').read()
     w = vera_walk.Walker(s, buf)
     assert w.read_int(['tick']) == 0, w.read_int(['tick'])
@@ -1625,9 +1664,9 @@ def t_patch_roundtrip():
     p = _official_save()
     if not p:
         raise SkipTest('官方存档不在')
-    s = _schema_for(0xD7451610)
+    s = _schema_for_save(p)
     if s is None:
-        raise SkipTest('没收录官方 v0.4.4 类型表')
+        raise SkipTest('没收录这份档的类型表')
     buf = open(p, 'rb').read()
     w = vera_walk.Walker(s, buf)
     path = ['sim', 'houses', 'states', 0, 'economy', 'credits']
@@ -1649,9 +1688,9 @@ def t_money_triple():
     p = _official_save()
     if not p:
         raise SkipTest('官方存档不在')
-    s = _schema_for(0xD7451610)
+    s = _schema_for_save(p)
     if s is None:
-        raise SkipTest('没收录官方 v0.4.4 类型表')
+        raise SkipTest('没收录这份档的类型表')
     buf = open(p, 'rb').read()
     w = vera_walk.Walker(s, buf)
     base = ['sim', 'houses', 'states', 0, 'economy']

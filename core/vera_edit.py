@@ -19,6 +19,7 @@
 """
 
 import os
+import struct
 
 import vera_layout
 import vera_schema
@@ -491,6 +492,38 @@ def set_description(sess, text):
     信封里唯一能安全改的；改完在游戏的「载入游戏」列表里就是新名字。
     """
     return set_string(sess, ['description'], text)
+
+
+def set_rules_hash(sess, value=0):
+    """把信封里的 `rules_hash` 置 0（**改过类型表就必需**）。
+
+    ★为什么必须（引擎 `app/persistence/resource_load.rs`）：
+        载入时 `expected = rules.simulation_config_hash()`，然后
+        `if snapshot.rules_hash != expected && snapshot.rules_hash != CONVERTED_RULES_HASH { RulesMismatch }`
+        而 `CONVERTED_RULES_HASH = 0`（`sim/snapshot/migration.rs`）。
+      ⇒ **写 0 = "转换过的存档"，引擎跳过规则摘要比对，直接用存档里带的 processed rules**，
+        这正是我们要的效果（改的就是存档里的规则）。
+
+    ★为什么不能只改类型表、留着原哈希：
+        `config_hash` 里 `art-weapon-flh-v2` 段把**每个类型每个槽的 `elite_weapon_list[i]`
+        是不是 Some** 折进了摘要（`weapon_flh(index, elite)` 取的是 art 里的精英炮口偏移）。
+        所以把一个精英槽从空改成有（或反过来）就可能改变摘要 ⇒ 载入报
+        "rules differs from the saved game"。改 base 槽名一般不影响，但没必要赌。
+
+    置 0 是引擎自己的常规状态（老版本档迁移后就是这么写的），不损失任何东西：
+    世界仍用存档里的 processed rules，下次正常存盘会写回当时的摘要。
+    """
+    off = sess.env.get('rules_off')
+    if off is None:
+        raise ValueError('这份档的信封没解析出 rules_hash 偏移')
+    if off + 8 > len(sess.buf):
+        raise ValueError('rules_hash 偏移 %d 越界' % off)
+    buf = bytearray(sess.buf)
+    struct.pack_into('<Q', buf, off, value)
+    sess.buf = bytes(buf)
+    sess.env['rules_hash'] = value
+    sess.walker = vera_walk.Walker(sess.schema, sess.buf)
+    return value
 
 
 # ---------------- 批量（只动定长字段，不碰结构） ----------------
