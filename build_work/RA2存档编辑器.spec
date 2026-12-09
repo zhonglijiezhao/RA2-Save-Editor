@@ -66,12 +66,13 @@ a = Analysis(
                    'vera_snapshot', 'vera_schema', 'vera_layout', 'vera_walk',
                    'vera_edit', 'vera_read', 'vera_trigger', 'vera_check',
                    'vera_occupancy', 'vera_param', 'ui.vera_editor', 'ui.trigger_ve', 'ui.waypoint_dlg', 'vera_waypoints',
-                   # ★2026-12-07：M2/M3 加的三块（小队 / 挂接 / 标签挂接 / 武器槽）也都是
+                   # ★2026-12-07：M2/M3 加的四块（小队 / 挂接 / 标签挂接 / 武器槽）也都是
                    #   函数内 import，一并列出来 —— 少一个，exe 切到那页就 ModuleNotFoundError。
                    'vera_teams', 'vera_links', 'vera_tag_attach', 'vera_weapon', 'ui.weapon_dlg',
-                   # ★2026-12-07：M2/M3 加的三块（小队 / 挂接 / 标签挂接 / 武器槽）也都是
-                   #   函数内 import，一并列出来 —— 少一个，exe 切到那页就 ModuleNotFoundError。
-                   'vera_teams', 'vera_links', 'vera_tag_attach', 'vera_weapon', 'ui.weapon_dlg',
+                   # ★2026-12-09：P3-1 地图视图（等距自绘 + 对象点 + 点选联动）。
+                   #   `ui/vera_editor.py` 用相对导入 `from .page_veramap import ...`，
+                   #   `page_veramap` 里又 `import vera_map / map_render` —— 都要列。
+                   'vera_map', 'ui.page_veramap',
                    # ★2026-12-05：vera_param（ptype 表/候选/路径点字母）在
                    #   ui/trigger_ve 与 vera_trigger.add_action 里都是函数内 import。
                    'errormsg'],  # ★2026-11-06 坏档人话提示（ui/page_search 顶部 import；

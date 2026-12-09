@@ -34,6 +34,8 @@ from tkinter import filedialog
 from tkinter import messagebox
 from tkinter import ttk
 
+from .page_veramap import VeraMapPage
+
 FONT_UI = 'Microsoft YaHei UI'
 
 CAT_TEXT = {'Unit': '载具', 'Infantry': '步兵', 'Structure': '建筑', 'Aircraft': '飞机'}
@@ -142,6 +144,12 @@ class VeraSaveWindow(tk.Toplevel):
         self.tab_wpn = tk.Frame(self.nb, bg='#ffffff')
         self._build_weapons(self.tab_wpn)
         self.nb.add(self.tab_wpn, text='武器表')
+        # ★地图放最后一个页签：前面的 3/4/5/6 索引被 `_on_tab_changed` 硬编码了，
+        #   插在中间会让小队/挂接/标签页签全错位。
+        self.tab_map = tk.Frame(self.nb, bg='#ffffff')
+        self._map = VeraMapPage(self)
+        self._map.build(self.tab_map)
+        self.nb.add(self.tab_map, text='地图')
         self.nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
         self._build_money(self.tab_money)
         self._build_objects(self.tab_obj)
@@ -598,6 +606,10 @@ class VeraSaveWindow(tk.Toplevel):
             self._reload_tags()
         if cur == 6 and self.sess:
             self._reload_weapons()
+        if cur == 7 and self.sess:
+            self._map.set_data(self.sess, self.objects)
+            if not self._map.ready and not self._map._busy:
+                self._map.reload()
 
     def _reload_teams(self):
         if not self.sess:
@@ -901,6 +913,15 @@ class VeraSaveWindow(tk.Toplevel):
                 self._q.put(('ok', sess, items, objs, cats, trs))
             except Exception as e:                       # noqa: BLE001 —— 线程里必须兜住
                 self._q.put(('err', e))
+                return
+            # ★解析已交付，界面已经可用；接着顺手把地图要用的尺寸算好。
+            #   `map_dims()` 内部 resolve(['sim','session']) 在 85MB 的档上要 11 秒，
+            #   不预热的话玩家第一次点「地图」要干等；放在这条线程里跑，用户无感。
+            try:
+                import vera_map
+                vera_map.terrain_of(sess)
+            except Exception:                            # noqa: BLE001
+                pass
         threading.Thread(target=work, daemon=True).start()
 
     def _poll(self):
@@ -959,6 +980,11 @@ class VeraSaveWindow(tk.Toplevel):
         if items:
             self.tree.selection_set(self.tree.get_children()[0])
             self._on_pick()
+        # ★地图页签只是把数据接过来，**不在这里渲染** —— 玩家没点它就不该花那几秒
+        try:
+            self._map.set_data(sess, objs)
+        except Exception:                                 # noqa: BLE001
+            pass
 
     def _fill_tree(self):
         self.tree.delete(*self.tree.get_children())
@@ -1058,6 +1084,11 @@ class VeraSaveWindow(tk.Toplevel):
         self._fill_tree()
         self._fill_objects(cats)
         self._fill_triggers()
+        # ★地图页签里的对象点也是从 `self.objects` 来的 —— 挪位/克隆之后必须重画
+        try:
+            self._map.set_data(self.sess, self.objects, refresh=True)
+        except Exception:                                 # noqa: BLE001
+            pass
         self.cmb_owner['values'] = [it['name'] for it in self.items]
         try:
             if self.tree_wpn.get_children():
@@ -1110,6 +1141,25 @@ class VeraSaveWindow(tk.Toplevel):
             if o.get('facing') is not None else '',
             o.get('mission', ''), _vet_text(o.get('veterancy')),
             '✓' if o.get('deactivated') else '', o['id']))
+
+    def select_object(self, o):
+        """地图页签点中一个对象 → 切到「对象」页签并选中那一行（双向联动的另一半）。
+
+        ★iid 用的是 `self.objects` 里的**全局下标**，不是过滤后的行号 ——
+          地图上点到的对象可能被当前筛选条件挡住，那就先清筛选再选。
+        """
+        if not o:
+            return
+        try:
+            i = self.objects.index(o)
+        except ValueError:
+            return
+        if str(i) not in self.tree_obj.get_children():
+            self._clear_filter()
+        if str(i) in self.tree_obj.get_children():
+            self.tree_obj.selection_set(str(i))
+            self.tree_obj.see(str(i))
+            self._on_obj_pick()
 
     def _on_obj_pick(self, _ev=None):
         sel = self.tree_obj.selection()
