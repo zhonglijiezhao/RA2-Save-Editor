@@ -3273,7 +3273,7 @@ def shrapnel_cmd(args):
         return 1
     lines.append('已写盘：%s' % out)
     lines.append('进游戏读这一档，打**单位/建筑/树石**看效果（打空地不分裂）。'
-                 '原版实证上限 8（BlimpBombPE），更大没验证过。')
+                 '源码无硬上限（bullet.cpp:1126-1139），实际受射程内可打目标数限制；原版最大 8（BlimpBombPE）。')
     _write_report('\n'.join(lines))
     return 0
 

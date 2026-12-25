@@ -228,6 +228,9 @@ class WeaponsPage(object):
         # ★2026-11-13：TypeClass 全字段（19 项，偏移靠相关性扫描定、两份存档交叉验证）
         ttk.Button(bar3, text='型号属性…', style='Ghost.TButton',
                    command=self._unit_fields_dialog).pack(side='left', padx=(0, 6))
+        # ★2026-12-25 源码核对：多槽武器（Weapons[18]/EliteWeapons[18]，techtype.h:315-323）
+        ttk.Button(bar3, text='多槽武器…', style='Ghost.TButton',
+                   command=self._unit_multi_dialog).pack(side='left', padx=(0, 6))
         self.lbl_unit_msg = tk.Label(in3, text='', bg=T['surface'], fg=T['ink_2'],
                                      font=(ui_theme.FONT_UI, 9), anchor='w',
                                      justify='left', wraplength=ui_theme.px(330))
@@ -511,6 +514,87 @@ class WeaponsPage(object):
                 self.status.set('已改 %s 的武器：%s' % (r['type'], '；'.join(bits)[:90]))
             except Exception:
                 _swallow()
+
+    def _unit_multi_dialog(self):
+        """多槽武器对话框（Weapons[18]/EliteWeapons[18]，ra2-decomp techtype.h:315-323）。
+
+        TurretCount>0 的类型（FV/YTNK/YAGGUN 等）武器来自 Weapon1..N；其余类型走 Primary/Secondary。
+        只写改动的槽（定长 u32 原地写），改的是型号。
+        """
+        T = ui_theme.T
+        r = getattr(self, '_unit_cur', None)
+        if not r or not self.doc:
+            messagebox.showwarning('提示', '请先在左边选一个单位')
+            return
+        m = r.get('multi')
+        if not m:
+            messagebox.showwarning('提示', '这个型号读不到多槽武器区')
+            return
+        try:
+            wnames = sorted({w['name'] for w in self.doc.weapon_objects()})
+        except Exception:
+            wnames = []
+        win = tk.Toplevel(self)
+        win.title('多槽武器 — %s' % r['type'])
+        win.configure(bg=T['surface'])
+        tc, wc = m['turret_count'], m['weapon_count']
+        tk.Label(win, text='%s ｜ TurretCount=%d  WeaponCount=%d  IsChargeTurret=%d  ClearAllWeapons=%d'
+                 % (r['type'], tc, wc, int(m['is_charge']), int(m['clear_all'])),
+                 bg=T['surface'], fg=T['ink'],
+                 font=(ui_theme.FONT_UI, 9, 'bold')).grid(
+            row=0, column=0, columnspan=4, sticky='w', padx=10, pady=(8, 2))
+        tk.Label(win, text='TurretCount>0 时武器来自 Weapon1..N（Weapons[0..N-1]）；否则是 Primary/Secondary。'
+                           '「应用」只写改动的槽（定长 u32）。',
+                 bg=T['surface'], fg=T['muted'], font=(ui_theme.FONT_UI, 8)).grid(
+            row=1, column=0, columnspan=4, sticky='w', padx=10, pady=(0, 6))
+        n = wc if tc > 0 else 2
+        n = max(1, min(n, self.doc.UNIT_WEAPON_MAX))
+        vars_ = {}
+        row_i = 2
+        for side, arr in (('Weapon', m['weapons']), ('EliteWeapon', m['elites'])):
+            for i in range(n):
+                a = arr[i]
+                tk.Label(win, text='%s%d' % (side, i + 1), bg=T['surface'], fg=T['muted'],
+                         font=(ui_theme.FONT_UI, 9)).grid(
+                    row=row_i, column=0, sticky='w', padx=(10, 4), pady=2)
+                v = tk.StringVar(value=a['name'] or '')
+                ttk.Combobox(win, textvariable=v, width=26, values=wnames).grid(
+                    row=row_i, column=1, sticky='w', padx=4, pady=2)
+                tk.Label(win, text='槽 %d' % i, bg=T['surface'], fg=T['muted_soft'],
+                         font=(ui_theme.FONT_UI, 8)).grid(
+                    row=row_i, column=2, sticky='w', padx=4)
+                key = ('w' if side == 'Weapon' else 'e') + str(i)
+                vars_[key] = (v, a['name'] or '')
+                row_i += 1
+        msg = tk.Label(win, text='', bg=T['surface'], fg=T['ink_2'],
+                       font=(ui_theme.FONT_UI, 9))
+        msg.grid(row=row_i, column=0, columnspan=4, sticky='w', padx=10, pady=(4, 0))
+        row_i += 1
+
+        def apply_all():
+            changed = []
+            try:
+                for key, (v, old) in vars_.items():
+                    new = (v.get() or '').strip()
+                    if not new or new == old:
+                        continue
+                    res = self.doc.set_unit_weapon(r['type'], key, new, also_elite=False)
+                    changed.extend(res['changes'])
+            except Exception as e:
+                messagebox.showerror('写入失败', str(e), parent=win)
+                return
+            msg.config(text=('已改 %d 个槽（尚未保存）' % len(changed)) if changed else '没有改动')
+            self.refresh_units()
+
+        ttk.Button(win, text='应用', style='Primary.TButton', command=apply_all).grid(
+            row=row_i, column=0, columnspan=2, sticky='w', padx=10, pady=(6, 10))
+        ttk.Button(win, text='关闭', style='Ghost.TButton', command=win.destroy).grid(
+            row=row_i, column=2, sticky='w', padx=4, pady=(6, 10))
+        try:
+            win.transient(self.winfo_toplevel())
+            win.grab_set()
+        except Exception:
+            _swallow()
 
     def _unit_fields_dialog(self):
         """「型号属性」对话框：把 TypeClass 里已知的字段一次列全（★2026-11-13）。

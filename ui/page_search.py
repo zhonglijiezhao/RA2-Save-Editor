@@ -44,6 +44,10 @@ import ui_theme
 
 
 class SearchPage(object):
+    # ★2026-12-25（玩家要求）：列表只显示最近 10 个，别再一口气铺 200 行；
+    #   总数照旧在标题/状态栏显示，想找更早的档用「打开存档…」直接选。
+    LIST_SHOW_MAX = 10
+
     def _tab_search(self, nb):
         f = ttk.Frame(nb, padding=8)
         _ph = ui_theme.page_header(f, '明文搜索', '在明文里搜字符串 / 偏移')
@@ -95,12 +99,14 @@ class SearchPage(object):
 
         _collect(d)
         files.sort(key=lambda x: -os.path.getmtime(x[0]))
-        for i, (p, disp) in enumerate(files[:200]):
+        _n_show = min(len(files), self.LIST_SHOW_MAX)
+        for i, (p, disp) in enumerate(files[:_n_show]):
             self.tree.insert('', 'end', iid=p, values=(disp, '', ''),
                              tags=('odd',) if i % 2 else ())
-        self.status.set('共 %d 个存档（按时间倒序）' % len(files))
+        self.status.set('共 %d 个存档，显示最近 %d 个（按时间倒序）'
+                        % (len(files), _n_show))
         try:
-            self.lbl_list_count.config(text='%d 个' % len(files))
+            self.lbl_list_count.config(text='显示 %d / 共 %d 个' % (_n_show, len(files)))
         except Exception:
             _swallow()
         self._scan_meta(list(self.tree.get_children())[:12])

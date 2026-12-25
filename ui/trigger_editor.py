@@ -195,6 +195,10 @@ class TriggerEditor(tk.Toplevel):
         self.btn_clrflag = ttk.Button(r3, text='清标志', width=7,
                                       command=self.clear_celltag_flags)
         self.btn_clrflag.pack(side='right', padx=(4, 0))
+        # ★2026-12-25 源码核对：TriggerClass::IsTripped（node+84，每事件 1 bit）
+        self.btn_clrtrip = ttk.Button(r3, text='清触发位', width=9,
+                                      command=self.clear_tripped)
+        self.btn_clrtrip.pack(side='right', padx=(4, 0))
 
         # ===== 事件设置（§174：可多条，与地编一致） =====
         ev = ttk.Labelframe(self, text='事件设置（可多条 · 同一触发内的多个事件恒为 AND）',
@@ -505,6 +509,13 @@ class TriggerEditor(tk.Toplevel):
             state += ' · CellTag ✓ · %s' % self._attach_text(det)
         if det['ticks']:
             state += ' · 计时 %g 秒' % (det['ticks'] / 15.0)
+        # ★2026-12-25 源码核对：TriggerClass::IsTripped / TagClass::IsToDie / IsCurrentlySprung
+        if det.get('tripped'):
+            state += ' · 已触发事件位 0x%X' % det['tripped']
+        if det.get('tag_to_die'):
+            state += ' · ⚠ 标签已标记删除（IsToDie）'
+        if det.get('tag_sprung'):
+            state += ' · 标签正在 Spring（IsCurrentlySprung）'
         # ★§159/§160：运行期状态（CellTag 节点消失 = 已执行的唯一可靠指纹）
         try:
             _rs = self.doc.trigger_runtime_state(sid)
@@ -1299,6 +1310,41 @@ class TriggerEditor(tk.Toplevel):
             messagebox.showerror('写入失败', str(e), parent=self)
             return
         self.after_change('清 CellTag 标志 %s → (0, 0)' % (r['old'],))
+
+    def clear_tripped(self):
+        """清空运行期「已触发事件位」TriggerClass::IsTripped（node+84，每事件 1 bit）。"""
+        if self._blocked_in_new() or not self._cur:
+            return
+        try:
+            det = self.doc.trigger_detail(self._cur)
+        except Exception as e:
+            messagebox.showerror('读取失败', str(e), parent=self)
+            return
+        if not det.get('has_node'):
+            messagebox.showinfo(
+                '无需清理',
+                '这条触发在本档里没有运行实例（TriggerClass），没有可清的已触发位。\n\n'
+                '一次性触发执行完后，引擎会删掉它的运行实例（状态行显示「已执行…标签已销毁」）。\n'
+                '想让它重新触发，不是清这里，而是重建实例：\n'
+                '  · 触发页「更多 ▾ → 修复缺组件触发…」，或\n'
+                '  · 「挂接」页的「🧩 补建挂接节点」。',
+                parent=self)
+            return
+        tr = int(det.get('tripped') or 0)
+        if tr == 0:
+            messagebox.showinfo('本来就是 0', '已触发事件位已经是 0，不用清。', parent=self)
+            return
+        if not messagebox.askyesno(
+                '清空已触发事件位',
+                '已触发事件位 = 0x%X（为 1 的事件在引擎眼里算"已满足"）。\n'
+                '清 0 后所有事件会重新参与判定。确定清空吗？' % tr, parent=self):
+            return
+        try:
+            r = self.doc.clear_trigger_tripped(self._cur)
+        except Exception as e:
+            messagebox.showerror('写入失败', str(e), parent=self)
+            return
+        self.after_change('已清触发位 0x%X → 0' % r['old'])
 
     def _attach_text(self, det):
         """CellTag 挂接说明 —— 挂接点**不一定都是建筑**（单元标记常常是空地格）。

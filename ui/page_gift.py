@@ -1368,12 +1368,23 @@ class GiftPage(object):
             lbl.config(text='这栋读不了：%s' % e)
             return
         head = '%s (%d,%d)：' % (r['type'], b['x'], b['y'])
+        # ★2026-12-25 源码核对：BuildingClass::How_Many_Survivors 残兵估算
+        extra = ''
+        try:
+            sv = self.doc.building_survivors(b['base'])
+            if sv:
+                extra = ' · 残兵约 %d（%s）' % (
+                    sv['count'],
+                    'Crewed=no' if not sv['crewed'] else
+                    ('占领÷2' if sv['captured'] else 'divisor %d' % sv['divisor']))
+        except Exception:
+            extra = ''
         if (r['power'] or 0) > 0:
-            lbl.config(text=head + '发电建筑（不适用）')
+            lbl.config(text=head + '发电建筑（不适用）' + extra)
         elif r['on']:
-            lbl.config(text=head + '耗能/工作 = 1（通电）')
+            lbl.config(text=head + '耗能/工作 = 1（通电）' + extra)
         else:
-            lbl.config(text=head + '耗能/工作 = 0（断电）')
+            lbl.config(text=head + '耗能/工作 = 0（断电）' + extra)
 
     def mv_set_power(self, on):
         """把选中格建筑的「耗能/工作」写成 on（True=通电 / False=断电）。

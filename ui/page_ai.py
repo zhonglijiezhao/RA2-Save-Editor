@@ -1737,8 +1737,8 @@ class AiPage(object):
                 '改特遣部队种数',
                 '特遣部队 %s「%s」\n\n成员种数 %d → %d\n\n'
                 '只写 +0xB0 这 4 个字节，不动槽位内容。\n'
-                '⚠ 删项时引擎是否按种数截断读取尚未验证 —— 保险做法是同时把多余槽位的'
-                '「数量」改成 0（用上面那行）。' % (tf_id, tf['name'], cur, n)):
+                '已证实（ra2-decomp taskforc.cpp/team.cpp 等循环都是 i < ClassCount）：'
+                '引擎按种数截断读取，多余槽位不会被读。' % (tf_id, tf['name'], cur, n)):
             return
         try:
             info = ai_objects.set_taskforce_size(self.doc, tf_id, n)

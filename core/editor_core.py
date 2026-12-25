@@ -537,22 +537,32 @@ TIME_MARK = bytes.fromhex('c4607200')
 LOGIC_FPS = 15
 
 # ---- 新写触发（2026-10-14 五轮实验 + V1/V2/V4 游戏内实测通过）----
-TRIG_INSTANCE_GUID = bytes.fromhex('91152dc02a0ad211aca7006008055bb5')  # C02D1591 触发实例
-TRIG_TAGOBJ_GUID = bytes.fromhex('33e4f654ed09d211aca5006008055bb5')    # 54F6E433 标签对象
+# ★★2026-12-25 源码核对（ra2-decomp `src/ra2_i.cpp:55-58` 的 CLSID 常量）：
+#   · C02D1591 = **TriggerTypeClass**（触发**定义**，地图 [Triggers] 一行一条；本文件旧称「触发实例」）
+#   · C02D1590 = **TriggerClass**    （触发**运行实例**；本文件旧称「TagNode」）
+#   · 54F6E433 = **TagTypeClass**    （标签**定义**，地图 [Tags] 一行一条；旧称「标签对象」）
+#   · 54F6E432 = **TagClass**        （标签**运行实例**；旧称「CellTag」）
+#   旧常量名/旧称呼保留（大量调用点与自检按它写），新注释/UI 一律用源码名。
+#   字段对照：TriggerTypeClass `_IsEnabled/IsEnabledOnEasy/Medium/Hard/IsToInherit/House/LinkedTo/FirstEvent/FirstAction`
+#   （include/trigtype.h:71-95）；TriggerClass `Class/LinkedTo/House/Timer/IsTripped/IsActive`（include/trigger.h:66-86）；
+#   TagTypeClass `HeapID/Persistence/FirstTrigger`（include/tagtype.h:58-70）；
+#   TagClass `Class/Trigger/AttachCount/CellID/IsToDie/IsCurrentlySprung`（include/tag.h:66-79）。
+TRIG_INSTANCE_GUID = bytes.fromhex('91152dc02a0ad211aca7006008055bb5')  # C02D1591 = TriggerTypeClass（触发定义）
+TRIG_TAGOBJ_GUID = bytes.fromhex('33e4f654ed09d211aca5006008055bb5')    # 54F6E433 = TagTypeClass（标签定义）
 TRIG_OBJ_SIZE = 200
 TAG_OBJ_SIZE = 184
 
-# ---- 触发「集群」的另两个成员：TagNode / CellTag（2026-10-14 定案）----
+# ---- 触发「集群」的另两个成员：TagNode(TriggerClass) / CellTag(TagClass)（2026-10-14 定案）----
 # ★★★ 游戏地编写入的权威档（触发C为地编写入.sav）证明：一个可用触发 = **六件套**
-#     [标签 184B][CellTag 76B][实例 200B][TagNode 92B]（各带 4B 组计数，同区 0x13xxxxxx 键）
-#     + 事件/行为对象。少了 TagNode/CellTag ⇒ 行为触发链断裂：
+#     [标签定义 TagTypeClass 184B][标签实例 TagClass 76B][触发定义 TriggerTypeClass 200B][触发实例 TriggerClass 92B]
+#     （各带 4B 组计数，同区 0x13xxxxxx 键）+ 事件/行为对象。少了运行实例（旧称 TagNode/CellTag）⇒ 行为触发链断裂：
 #     实测「只有电厂自爆生效，地图点亮/胜利都不生效」；补齐后 10 秒点亮、30 秒胜利（玩家实测）。
-#   · CellTag +56 = 标签键、+60 = TagNode 键、+64 = 挂接数（无挂接 = 0）；
-#   · TagNode +56 = 触发实例键、+80 = 「流逝时间」等待帧数（秒 × 15）、+88 最低位 = 启用状态；
+#   · TagClass(旧 CellTag) +56 = 标签定义键、+60 = TriggerClass 键、+64 = 挂接数（无挂接 = 0）；
+#   · TriggerClass(旧 TagNode) +56 = 触发定义键、+80 = 「流逝时间」等待帧数（秒 × 15）、+88 最低位 = 启用状态(IsActive)；
 #   · 组内顺序 = 追加到组尾，与权威档一致。
-TRIG_NODE_GUID = bytes.fromhex('90152dc02a0ad211aca7006008055bb5')   # C02D1590 TagNode
+TRIG_NODE_GUID = bytes.fromhex('90152dc02a0ad211aca7006008055bb5')   # C02D1590 = TriggerClass（触发运行实例，旧称 TagNode）
 TRIG_NODE_SIZE = 92
-TRIG_CELLGUID = bytes.fromhex('32e4f654ed09d211aca5006008055bb5')   # 54F6E432 CellTag
+TRIG_CELLGUID = bytes.fromhex('32e4f654ed09d211aca5006008055bb5')   # 54F6E432 = TagClass（标签运行实例，旧称 CellTag）
 TRIG_CELL_SIZE = 76
 # ★2026-10-17：**新开局的档里没有 TagNode/CellTag 可克隆** —— 用"空壳模板"从零造。
 #   类常量（`+20..+35` 四个 vtable 指针、TagNode `+76`）跨档恒定、由引擎写入；
@@ -571,10 +581,24 @@ TIMER_TABLE_TAIL = bytes.fromhex('00000000' '14000000' '14000000' '0a000000')
 NODE_TRIGKEY_OFF = 56        # TagNode → 触发实例键
 NODE_TICKS_OFF = 80          # TagNode → 等待帧数（秒 × LOGIC_FPS）
 NODE_FLAG_OFF = 88           # TagNode → 启用状态（最低位 1=启用 / 0=禁用）
+# ★★2026-12-25 源码核对（ra2-decomp include/trigger.h:66-86，TriggerClass 字段顺序
+#   Class/LinkedTo/House/IsToDelete/Timer/IsTripped/IsActive）：
+#   +56=Class  +60=LinkedTo  +64=House  +68=IsToDelete(bool)
+#   +72=Timer.Started  +76=Timer.Timer(当前帧)  +80=Timer.DelayTime(=等待帧数，即本文件 ticks)
+#   +84=IsTripped(int，每事件 1 bit，Flag_Event_Tripped/Is_Event_Tripped 见 trigger.cpp:265-280)
+#   +88=IsActive(bool，最低位；高位残留别动)
+NODE_LINKED_OFF = 60         # TriggerClass::LinkedTo（运行期实例链，0=链尾）
+NODE_HOUSE_OFF = 64          # TriggerClass::House（事件所属方，0=未设）
+NODE_TRIPPED_OFF = 84        # TriggerClass::IsTripped（每事件 1 bit 的已触发掩码）
 NODE_SPARE76 = 0x007C9452    # TagNode +76：权威档同字段值（引擎似会重算，取实测通过件原值）
 CELL_TAGKEY_OFF = 56         # CellTag → 标签键
 CELL_NODEKEY_OFF = 60        # CellTag → TagNode 键
 CELL_COUNT_OFF = 64          # CellTag → 挂接数（无挂接 = 0）
+# ★★2026-12-25 源码核对（ra2-decomp include/tag.h:66-79，TagClass 字段顺序
+#   Class/Trigger/AttachCount/CellID/IsToDie/IsCurrentlySprung）：
+#   +56=Class  +60=Trigger  +64=AttachCount  +68=CellID(u16 x, u16 y)  +72=IsToDie(bool)  +73=IsCurrentlySprung(bool)
+CELL_TODIE_OFF = 72          # TagClass::IsToDie（已标记删除）
+CELL_SPRUNG_OFF = 73         # TagClass::IsCurrentlySprung（正在 Spring，防重入）
 NODEGRP_BASE_KEY = 0x133FD000   # TagNode/CellTag 键所在区（同区未用键 +0x1000 起）
 
 # 触发记录的字段偏移（★相对**记录起点** = 触发实例对象 + 56 处的 ID 字符串）：
@@ -593,8 +617,10 @@ TRIG_REC_LINK_OFF = 132
 #   会莫名其妙变成别人链上的从触发。
 TRIG_OBJ_LINK_OFF = TRIG_REC_INST_BACK + TRIG_REC_LINK_OFF
 TRIG_REC_IDX_OFF = 172       # 触发/标签对象：集群内**序号**（0 基，必须与位置一致）
-TRIG_REC_FLAG_COPY = 123     # 记录 +123 = 启用状态的**副本**（与 TagNode+88 同步写）
-TRIG_REC_QUAD_OFF = 120      # 记录 +120..123 = 难度位 01 01 01 + 启用副本
+TRIG_REC_FLAG_COPY = 123     # 记录 +123 = TriggerTypeClass::_IsEnabled（**定义层启用位**）
+                             #   源码：新建 TriggerClass 时若 !_IsEnabled 则 IsActive=false（trigger.cpp:71）
+                             #   ⇒ 对已有运行实例不生效（读档 raw 恢复），运行期要看 IsActive（+88）
+TRIG_REC_QUAD_OFF = 120      # 记录 +120..124 = 难度位(Easy/Medium/Hard) + 定义层启用(_IsEnabled) + 继承(IsToInherit)
 TRIG_REC_QUAD = b'\x01\x01\x01'
 
 # CONTENTS 分块（★★★ 游戏行为，2026-10-14 实测：进档弹框的根因就在分块）
@@ -3342,6 +3368,23 @@ class SaveDoc(object):
         return int.from_bytes(
             self.plain[c + self.CELLTAG_COUNT_OFF:c + self.CELLTAG_COUNT_OFF + 4], 'little')
 
+    def clear_trigger_tripped(self, sid):
+        """清空这条触发的运行期「已触发事件位」（TriggerClass::IsTripped，node+84）。
+
+        ★2026-12-25 源码核对（ra2-decomp include/trigger.h:84、src/trigger.cpp:265-280）：
+          `IsTripped` 是每个事件 1 bit 的掩码；`Should_Spring` 里 `Is_Event_Tripped(index)`
+          为真的事件直接算「已满足」（trigger.cpp:192）。清 0 = 让所有事件重新参与判定。
+        返回 {'old','new','off'}；没有运行期实例时抛 RuntimeError。
+        """
+        o = self.trigger_objects(sid)
+        nd = o.get('node')
+        if nd is None:
+            raise RuntimeError('这条触发没有运行期实例（TriggerClass），没有可清的已触发位')
+        off = nd + NODE_TRIPPED_OFF
+        old = int.from_bytes(self.plain[off:off + 4], 'little')
+        self.plain[off:off + 4] = (0).to_bytes(4, 'little')
+        return {'old': old, 'new': 0, 'off': off}
+
     def trigger_runtime_state(self, sid):
         """这条触发在本档里的**运行期状态**（只读推断，§159/§160 实测）。
 
@@ -3357,6 +3400,8 @@ class SaveDoc(object):
         st = {'has_tag': False, 'has_node': False, 'attached': 0, 'remain': None,
               'executed': False, 'ev_fired': False, 'tag_byte': 0,
               'live': None, 'leak': None, 'suppress': None, 'busy': None,
+              'tripped': None, 'house_key': None, 'linked_key': None,
+              'sprung': None, 'to_die': None,
               'blocked_by': None,       # ★§SOV07：上级被禁用 ⇒ 本条永不触发
               'verdict': '', 'text': ''}
         try:
@@ -3427,12 +3472,22 @@ class SaveDoc(object):
             _nd = o['node']
             st['ticks'] = int.from_bytes(
                 pl[_nd + NODE_TICKS_OFF:_nd + NODE_TICKS_OFF + 4], 'little')
+            # ★2026-12-25 源码核对（TriggerClass 字段，见常量区）：
+            st['tripped'] = int.from_bytes(
+                pl[_nd + NODE_TRIPPED_OFF:_nd + NODE_TRIPPED_OFF + 4], 'little')
+            st['house_key'] = int.from_bytes(
+                pl[_nd + NODE_HOUSE_OFF:_nd + NODE_HOUSE_OFF + 4], 'little')
+            st['linked_key'] = int.from_bytes(
+                pl[_nd + NODE_LINKED_OFF:_nd + NODE_LINKED_OFF + 4], 'little')
             if st['ticks'] == 0 and o_tag['cell'] is not None:
                 _ck = int.from_bytes(pl[o_tag['cell'] + 16:o_tag['cell'] + 20], 'little')
                 st['in_timer'] = _ck in self._timer_key_set()
                 st['fired'] = bool(st['in_timer'] and str(st.get('repeat')) == '0')
         if o_tag['cell'] is not None and o_tag['cell'] + self.TAG_RAW_BYTE_OFF + 1 <= len(pl):
             st['tag_byte'] = int(pl[o_tag['cell'] + self.TAG_RAW_BYTE_OFF])
+            if o_tag['cell'] + CELL_SPRUNG_OFF < len(pl):
+                st['to_die'] = bool(pl[o_tag['cell'] + CELL_TODIE_OFF])
+                st['sprung'] = bool(pl[o_tag['cell'] + CELL_SPRUNG_OFF])
         try:
             fl = self.celltag_flags(tsid)
         except Exception:
@@ -3685,7 +3740,11 @@ class SaveDoc(object):
             if 1 in types and attached >= 2:
                 return ('⚠ 已知 BUG：持久性 1 + **进入事件（1）** 挂到 %d 个对象上 ⇒ '
                         '条件全满足也**永不执行**。\n'
-                        '机制（§160/§161 实测）：持久 1 等的是「CellTag 的**剩余挂载数减到 0**」，'
+                        '机制（ra2-decomp src/tag.cpp:222-265）：SEMIPERSISTENT 只在 '
+                        'AttachCount == 1 时才 Spring；挂多个时条件成立只会 det=true 把当前对象'
+                        '解挂（AttachCount -1，逐个解挂），剩 1 个时才可能执行 —— '
+                        '进入事件挂多个建筑时表现为永远轮不到执行。\n'
+                        '旧实测口径（§160/§161）：持久 1 等的是「CellTag 的**剩余挂载数减到 0**」，'
                         '而只有挂载对象被摘除（离场）才会让它 -1；进入不会摘对象，'
                         '计数恒为 %d ⇒ 永远到不了 0。\n'
                         '社区通行写法：每栋各挂一条「持久 0 · 事件 1 进入 → 行为 56 设置局部变量 N」，'
@@ -4854,14 +4913,15 @@ class SaveDoc(object):
                 elif all(b in (0, 1) for b in pl[r.off + 120:r.off + 124]) \
                         and (TRIG_CLASS_GUID2 in pl[r.off:r.off + 200]
                              or self.TRIG_CLASS_GUID_FAM0 in pl[r.off:r.off + 200]):
-                    # ③ 最后兜底：200B 记录里的 `+123` 只是地图 `[Triggers]` 禁用位的**副本**。
-                    #   没有运行期节点时它不会影响游戏行为（2026-11-12 玩家实测：只改它 "禁用无效"），
+                    # ③ 最后兜底：200B 记录里的 `+123` 是 `TriggerTypeClass::_IsEnabled`
+                    #   （**定义层启用位**，源码 trigtype.h:82 / trigger.cpp:71-79）。
+                    #   没有运行期实例时它不会立即影响游戏行为（2026-11-12 玩家实测：只改它 "禁用无效"），
                     #   所以照旧允许写（老流程/老自检依赖它），但备注必须说清楚。
                     r.flag_off = r.off + 123
                     r.enabled = bool(pl[r.off + 123])
                     r.can_toggle = True
-                    r.note = ('⚠ 仅地图定义副本 +123 = %d（该触发无运行期节点，'
-                              '改它游戏里未必生效）' % pl[r.off + 123])
+                    r.note = ('⚠ 仅定义层启用位 +123 = %d（该触发无运行期实例，'
+                              '改它对已有实例未必生效）' % pl[r.off + 123])
                 else:
                     r.flag_off = None
                     r.enabled = None
@@ -4890,8 +4950,9 @@ class SaveDoc(object):
         ★★两种落点（2026-11-12 定案）：
           · **老格式**：记录体内含类 GUID `243509BA-…` ⇒ 启用位 = GUID 前 8 字节（记录内，1 字节）；
           · **新格式**（200B 记录，类 GUID `91152DC0` / `C02D1590`）：启用位 =
-            该触发的运行期节点 **TagNode +88** 的最低一位（记录外，u32）。
-            记录里的 `+123` 只是地图 `[Triggers]` 禁用位的**副本**，改它游戏里毫无反应。
+            该触发的运行期实例 **TriggerClass::IsActive（旧称 TagNode +88）** 的最低一位（记录外，u32）。
+            记录里的 `+123` 是 `TriggerTypeClass::_IsEnabled`（**定义层启用位**）：新建运行实例时
+            才决定初始 IsActive（trigger.cpp:71-79），对已有实例改它无效 —— 运行期要改 IsActive。
         """
         fo = getattr(rec, 'flag_off', None)
         if fo is not None and 0 <= fo < len(self.plain):
@@ -10540,6 +10601,89 @@ class SaveDoc(object):
         self._blds = sorted(out.values(), key=lambda d: d['base'])
         return self._blds
 
+    # ---- 残兵数量（★2026-12-25 源码核对：ra2-decomp src/building.cpp:6519-6540）----
+    # BuildingClass::How_Many_Survivors()：
+    #   if (IsSurvivorless || !Class->IsCrew) return 0;
+    #   divisor = Allied/Soviet/ThirdSurvivorDivisor（按 House->ActLike 0/1/2）
+    #   if (divisor == 0) return 0;
+    #   if (IsCaptured) divisor *= 2;
+    #   count = Class->GetRefund(House, false) / divisor;  clamp 到 1..5
+    # ActLike 来自 HouseTypeClass::Side（house.cpp:464-472）：
+    #   SIDE_GDI→Allied(0) / SIDE_NOD→Soviet(1) / SIDE_CIVILIAN→Third(2)
+    #   ⇒ 标准 10 阵营：盟军 5 国 = 0、苏军 4 国 = 1、YuriCountry = 2。
+    SURVIVOR_ACTLIKE = {
+        'Americans': 0, 'Alliance': 0, 'French': 0, 'Germans': 0, 'British': 0,
+        'Africans': 1, 'Arabs': 1, 'Confederation': 1, 'Russians': 1,
+        'YuriCountry': 2,
+    }
+    SURVIVOR_DIV_KEY = ('AlliedSurvivorDivisor', 'SovietSurvivorDivisor',
+                        'ThirdSurvivorDivisor')
+
+    def building_survivors(self, base):
+        """按源码公式估算一栋建筑被摧毁时的残兵数量（BuildingClass::How_Many_Survivors）。
+
+        源码 ra2-decomp `src/building.cpp:6519-6540`：
+          · `!Class->IsCrew`（rules `Crewed=no`）或 IsSurvivorless ⇒ 0
+          · `divisor` = rules [General] `Allied/Soviet/ThirdSurvivorDivisor`（默认 200/100/300）
+          · `IsCaptured`（+0x6AF）⇒ `divisor *= 2`
+          · `count = Class->GetRefund(House, false) / divisor`，clamp 到 1..5
+        ★近似（注明）：GetRefund 的 `Cost_Multiplier` / `Factory_Plant_Cost_Multiplier` 按 1.0；
+          `Soylent` 非 0 用 Soylent，否则用 `Cost`；人类玩家口径再乘 `[General] RefundPercent`
+          （默认 50%）。`IsSurvivorless` 的存档偏移未定位，按 False 处理（只在 Destroy(forced) 置位）。
+        返回 dict 或 None（找不到建筑 / 非标准阵营 / 读不到 rules）。
+        """
+        b = next((x for x in self.buildings() if x['base'] == base), None)
+        if b is None:
+            return None
+        tname = b['type']
+        rules = self._rules_all() or {}
+        kv = rules.get(tname) or rules.get(tname.upper()) or {}
+        if not kv:
+            return None
+        crewed = str(kv.get('Crewed', 'no')).strip().lower() in ('yes', 'true', '1')
+        hk = self.house_keys() or {}
+        short = next((k for k, v in hk.items() if v == b['house']), None)
+        act = self.SURVIVOR_ACTLIKE.get(short)
+        if act is None:
+            return None
+        gen = rules.get('General') or {}
+        try:
+            divisor = int(str(gen.get(self.SURVIVOR_DIV_KEY[act],
+                                       ('200', '100', '300')[act])).strip())
+        except Exception:
+            divisor = (200, 100, 300)[act]
+        try:
+            soy = int(str(kv.get('Soylent', '0')).strip())
+        except Exception:
+            soy = 0
+        try:
+            cost = int(str(kv.get('Cost', '0')).strip())
+        except Exception:
+            cost = 0
+        try:
+            refund_pct = float(str(gen.get('RefundPercent', '50%')).strip().rstrip('%')) / 100.0
+        except Exception:
+            refund_pct = 0.5
+        captured = bool(b.get('captured'))
+
+        def _cnt(refund):
+            if not crewed or divisor == 0:
+                return 0
+            d = divisor * (2 if captured else 1)
+            if d == 0:
+                return 0
+            c = int(refund) // d
+            return 1 if c < 1 else (5 if c > 5 else c)
+
+        base_refund = soy if soy else cost
+        return {'type': tname, 'crewed': crewed, 'act_like': act, 'short': short,
+                'divisor': divisor, 'captured': captured, 'soylent': soy, 'cost': cost,
+                'refund_ai': base_refund,
+                'refund_human': int(base_refund * refund_pct),
+                'count_ai': _cnt(base_refund),
+                'count_human': _cnt(int(base_refund * refund_pct)),
+                'count': _cnt(int(base_refund * refund_pct))}
+
     # ---------------- 建筑「生长动画」状态（§170 十四档定稿，2026-10-22） ----------------
     # 一句话：**"显示不全"有两种成因** ——
     #   ①`+0x534=1` 但 `+0x6E4=0`（完成标记成立、动画结束标记没写）⇒ 卡住
@@ -11793,9 +11937,18 @@ class SaveDoc(object):
         return len(slots)
 
     # ---------- 空气墙：无主的占用标记（2026-11-01 新增） ----------
-    CELL_STRUCT_ACC = 0x138        # ★占用标记，**只有最低 1 个字节**
-    #   0x01..0x0F 步兵 / 0x10 树石 / 0x20 载具 / 0x80 建筑
-    CELL_STRUCT_ACC_BITS = 0xBF
+    CELL_STRUCT_ACC = 0x138        # ★占用标记 = CellClass::Flag.Occupy.Composite（1 字节，union 4B）
+    # ★★2026-12-25 源码核对（ra2-decomp include/cell.h:131-143、unit.cpp:3208、infantry.cpp:1676,1702、
+    #   cell.cpp:543,2140-2142）：
+    #   Flag.Occupy 的位：0x01 Center / 0x02 NW / 0x04 NE / 0x08 SW / 0x10 SE（5 个 spot 位，单位/步兵占位）
+    #                     / 0x20 Vehicle / 0x40 Monolith（树石·障碍物） / 0x80 Building
+    #   引擎真正读的位：
+    #     · 载具 UnitClass::Can_Enter_Cell：`flags & 0x3F`（Center/NW/NE/SW/SE/Vehicle）
+    #     · 步兵 InfantryClass::Can_Enter_Cell：Vehicle(0x20) → MOVE_MOVING_BLOCK；`(flag & 0x1C)==0x1C` → MOVE_NO
+    #     · Closest_Free_Spot：Vehicle(0x20) 与 Monolith(0x40)
+    #     · 放置建筑：`Flag.Composite & 0x3F`
+    #   ⇒ 挡路的位 = 0x3F | 0x40 = **0x7F**（旧掩码 0xBF 漏了 Monolith 0x40、多算了 Building 0x80）
+    CELL_STRUCT_ACC_BITS = 0x7F
 
     def air_wall_cells(self):
         """扫描全部格槽，找出"空气墙"格 → `(槽数, [{'x','y','mask','off'}…])`。
@@ -11803,15 +11956,18 @@ class SaveDoc(object):
         判据：**`+0x138` 占用标记非零，但 `+0xF8` 占用对象键为 0**。
         也就是格子上空无一人、却仍然登记着"被占用"。
 
-        ★为什么这会变成空气墙（2026-11-01 玩家多轮实测定案）：
-          载具寻路读这个占用标记 ⇒ 认为过不去；步兵不读 ⇒ 照常通过。
-          所以症状是"只挡载具、步兵没事"。
+        ★为什么这会变成空气墙（2026-11-01 玩家多轮实测定案 + 2026-12-25 源码核对）：
+          载具 `UnitClass::Can_Enter_Cell`（unit.cpp:3208）读 `flags & 0x3F` ⇒ 过不去；
+          步兵 `InfantryClass::Can_Enter_Cell`（infantry.cpp:1676,1702）也读
+          （Vehicle 位 0x20 → MOVE_MOVING_BLOCK；`(flag & 0x1C)==0x1C` → MOVE_NO），
+          但普通步兵占位（spot 位 0x01..0x10）不挡步兵 ⇒ 常见症状是"只挡载具、步兵没事"。
           典型来源：超时空传送、铁幕、时空兵下车、单位被吸收 —— 走的时候
           漏了清这个标记，格子就永远立着一块看不见的墙。
 
-        ★★`+0x138` 只清最低那 1 个字节：引擎的格子拷贝函数
+        ★★`+0x138` 只清最低那 1 个字节：`Flag` 是 union（`unsigned` 位域 4 字节，
+          `unsigned char Composite` 取低字节）。引擎的格子拷贝函数
           （gamemd 0x566066 / 0x566878）是 `mov dl,[esi+0x138]` →
-          `mov [edi+0x138],dl`，只搬 1 字节 ⇒ 上面 3 字节属于别的属性。
+          `mov [edi+0x138],dl`，只搬 1 字节 ⇒ 高 3 字节是 union 的 padding/未用位。
           整 4 字节清零会误伤它们（实测那几个"+0x138 = 2 亿量级"的格子，
           低字节其实是 0x00，根本不是空气墙）。
         """
@@ -14958,7 +15114,7 @@ class SaveDoc(object):
     def set_projectile_shrapnel(self, name, count):
         """改某个抛射体在**存档里**的分裂数量。**定长 u32 写，明文长度不变。**
 
-        `count`：0 = 关闭分裂；1..32 = 命中后生成几个子武器。
+        `count`：0 = 关闭分裂；1..255 = 命中后生成几个子武器。
         → `{'name','off','old','new','changed'}`；越界抛 `ValueError`。
 
         ★为什么必须改存档（2026-10-29 玩家实测 + 探测）：
@@ -14974,9 +15130,12 @@ class SaveDoc(object):
           本方法只动数量，是为了"最小改动"；指针现在能算了（`type_addr_map`）。
           但要注意**成环 = 无限递归**（见 `set_projectile_shrapnel_weapon` 的说明）。
 
-        ★实测上限参考：原版最大的 `ShrapnelCount` 是 8（`BlimpBombPE`，轰炸机炸弹）。
-          这里硬拦 32（防手抖），但 8 以上没有实证，改完先存档 → 进游戏 → 打**单位/建筑/树**验证
-          （打空地永远不分裂，那是原版判定）。
+        ★上限（2026-12-25 源码核对，ra2-decomp `src/bullet.cpp:1126-1139`）：
+          `ShrapnelCount` 是 `int`，**源码没有硬上限**：正数直接当数量用；负数按
+          「-configured - 距离/格」算（<=0 直接返回）。实际只受 `weapon->Range` 内可打目标数限制
+          （`:1152-1180`，`if (fired == count) return;`）。
+          原版最大实测值是 8（`BlimpBombPE`）；这里放宽到 255（防手抖），改完先存档 → 进游戏 →
+          打**单位/建筑/树**验证（打空地永远不分裂，那是原版判定）。
         """
         n = str(name).strip()
         hit = [x for x in self.projectile_objects() if x['name'] == n]
@@ -14992,8 +15151,8 @@ class SaveDoc(object):
             raw = int(float(count))
         except Exception:
             raise ValueError('count 要传整数（0=关闭分裂），收到 %r' % (count,))
-        if not (0 <= raw <= 32):
-            raise ValueError('count 只能 0..32（0=关闭，原版最大实证值是 8），收到 %s' % raw)
+        if not (0 <= raw <= 255):
+            raise ValueError('count 只能 0..255（0=关闭；源码无硬上限，受射程内可打目标数限制），收到 %s' % raw)
         off = hit[0]['off'] + self.PROJECTILE_SHRAPNEL_CNT_OFF
         old = struct.unpack_from('<i', self.plain, off)[0]
         if old == raw:
@@ -15063,6 +15222,63 @@ class SaveDoc(object):
                          ('elite_secondary', 0xAC4, '精英副武器'))
     # rules 段里出现这些键才算"战斗单位"（House / 中立 / 装饰段一个都没有）
     UNIT_WEAPON_RULEKEYS = ('Primary', 'Secondary', 'ElitePrimary', 'EliteSecondary')
+    # ★★2026-12-25 源码核对（ra2-decomp include/techtype.h:315-323）：
+    #   TechnoTypeClass 里有 `TurretCount / WeaponCount / IsChargeTurret / TurretWeapon[18] /
+    #   AlternativeFLH[5] / Weapons[18] / ClearAllWeapons / EliteWeapons[18]`（MAX_WEAPONS=18），
+    #   不是只有 4 个槽。偏移用 SAVE18BE 的 FV(WeaponCount=17,TurretCount=4) / YTNK(6,1) /
+    #   YAGGUN(6,1) 反查：0x81C=TurretCount、0x820=WeaponCount、0x824=IsChargeTurret(bool)、
+    #   0x828=TurretWeapon[18]、0x8AC=Weapons[0].Weapon（步长 0x1C，与 +0x8C8=Weapons[1] 对得上）、
+    #   0xAA4=ClearAllWeapons(bool)、0xAA8=EliteWeapons[0].Weapon。
+    #   ★`WeaponCount` 在 `TurretCount==0` 的类型上是未初始化垃圾（techtype.cpp:678 只读 INI 默认值，
+    #     构造函数不初始化）⇒ 只有 `TurretCount>0` 时才把 WeaponCount 当数用。
+    #   `TurretCount>0` 的类型武器来自 Weapon1..N（Weapons[0..N-1]），否则才是 Primary/Secondary。
+    UNIT_WEAPON_TURRETCNT_OFF = 0x81C
+    UNIT_WEAPON_WCNT_OFF = 0x820
+    UNIT_WEAPON_ISCHARGE_OFF = 0x824
+    UNIT_WEAPON_TURRET_OFF = 0x828
+    UNIT_WEAPON_WEAPONS_OFF = 0x8AC
+    UNIT_WEAPON_CLEARALL_OFF = 0xAA4
+    UNIT_WEAPON_ELITES_OFF = 0xAA8
+    UNIT_WEAPON_STEP = 0x1C
+    UNIT_WEAPON_MAX = 18
+
+    def unit_weapon_slots(self, off):
+        """读一个单位型号对象（`off` = unit_type_objects 的起点）的完整武器槽。
+
+        返回 `{'turret_count','weapon_count','is_charge','clear_all','turret_weapon',
+                'weapons':[{'index','addr','name'}×18], 'elites':[...]×18}`。
+        语义见上方常量区注释（ra2-decomp include/techtype.h:315-323）。
+        """
+        pl = self.plain
+        if off is None or off + self.UNIT_WEAPON_ELITES_OFF + self.UNIT_WEAPON_STEP * self.UNIT_WEAPON_MAX > len(pl):
+            return None
+        tc = struct.unpack_from('<i', pl, off + self.UNIT_WEAPON_TURRETCNT_OFF)[0]
+        wc = struct.unpack_from('<i', pl, off + self.UNIT_WEAPON_WCNT_OFF)[0]
+        # TurretCount==0 时 WeaponCount 是垃圾值 ⇒ 不用它，按 Primary/Secondary 两个槽
+        if not (0 <= tc <= self.UNIT_WEAPON_MAX):
+            tc = 0
+        if tc > 0:
+            wc = wc if (0 <= wc <= self.UNIT_WEAPON_MAX) else 0
+        else:
+            wc = 2
+        is_charge = bool(pl[off + self.UNIT_WEAPON_ISCHARGE_OFF])
+        clear_all = bool(pl[off + self.UNIT_WEAPON_CLEARALL_OFF])
+        tw = list(struct.unpack_from('<%di' % self.UNIT_WEAPON_MAX, pl, off + self.UNIT_WEAPON_TURRET_OFF))
+        amap = self.type_addr_map()
+
+        def _nm(v):
+            o = amap.get(v & 0xFFFFFFFF)
+            return o[0] if o and len(o) == 1 else None
+
+        weapons, elites = [], []
+        for i in range(self.UNIT_WEAPON_MAX):
+            a = struct.unpack_from('<I', pl, off + self.UNIT_WEAPON_WEAPONS_OFF + i * self.UNIT_WEAPON_STEP)[0]
+            e = struct.unpack_from('<I', pl, off + self.UNIT_WEAPON_ELITES_OFF + i * self.UNIT_WEAPON_STEP)[0]
+            weapons.append({'index': i, 'addr': a, 'name': _nm(a)})
+            elites.append({'index': i, 'addr': e, 'name': _nm(e)})
+        return {'turret_count': tc, 'weapon_count': wc, 'is_charge': is_charge,
+                'clear_all': clear_all, 'turret_weapon': tw,
+                'weapons': weapons, 'elites': elites}
 
     def unit_weapon_list(self, include_empty=False):
         """可改武器的**单位型号**（步兵/载具）→ list of dict：
@@ -15116,6 +15332,7 @@ class SaveDoc(object):
                     continue
                 out.append({'type': name, 'cn': kv.get('Name', ''), 'off': off,
                             'key': k, 'slots': slots,
+                            'multi': self.unit_weapon_slots(off),
                             'uiname': _info.get('uiname') or '',
                             'in_game': name.upper() in in_game})
             out.sort(key=lambda r: (not r['in_game'], r['type'].upper()))
@@ -15143,8 +15360,28 @@ class SaveDoc(object):
                            % (type_name, len(rows)))
         row = rows[0]
         rels = {k: o for k, o, _l in self.UNIT_WEAPON_SLOTS}
+        multi = row.get('multi') or {}
+        # ★2026-12-25 源码核对：多槽名 w0..w17 / e0..e17（Weapons[i] / EliteWeapons[i]）
+        if isinstance(slot, str) and len(slot) >= 2 and slot[0] in ('w', 'e') and slot[1:].isdigit():
+            idx = int(slot[1:])
+            if not (0 <= idx < self.UNIT_WEAPON_MAX):
+                raise KeyError('多槽号只能 0..%d' % (self.UNIT_WEAPON_MAX - 1))
+            base = (self.UNIT_WEAPON_WEAPONS_OFF if slot[0] == 'w'
+                    else self.UNIT_WEAPON_ELITES_OFF)
+            rels[slot] = base + idx * self.UNIT_WEAPON_STEP
         if slot not in rels:
-            raise KeyError('槽位要是 %s 之一' % '、'.join(rels))
+            raise KeyError('槽位要是 %s 或 w0..w17 / e0..e17 之一' % '、'.join(rels))
+
+        def _slot_name(s):
+            if s in row['slots']:
+                return row['slots'][s]['name']
+            if multi:
+                arr = multi['weapons'] if s.startswith('w') else multi['elites']
+                idx = int(s[1:])
+                if 0 <= idx < len(arr):
+                    return arr[idx]['name']
+            return None
+
         addr, who = self.obj_addr(weapon)
         if not addr:
             raise KeyError('存档里没有唯一的武器对象「%s」%s'
@@ -15158,12 +15395,19 @@ class SaveDoc(object):
                 # 没有 E 版才退回同一个 —— 这样"换成谭雅武器"后老兵/精英也一致。
                 e_addr, _e_who = self.obj_addr(str(weapon) + 'E')
                 targets.append((es, rels[es], e_addr or addr))
+        elif also_elite and slot.startswith('w') and slot[1:].isdigit():
+            es = 'e' + slot[1:]
+            e_rel = self.UNIT_WEAPON_ELITES_OFF + int(slot[1:]) * self.UNIT_WEAPON_STEP
+            cur_e = struct.unpack_from('<I', self.plain, row['off'] + e_rel)[0]
+            if cur_e:
+                e_addr, _e_who = self.obj_addr(str(weapon) + 'E')
+                targets.append((es, e_rel, e_addr or addr))
         changes = []
         for s, rel, put in targets:
             o = row['off'] + rel
             old = struct.unpack_from('<I', self.plain, o)[0]
             changes.append({'slot': s, 'off': o, 'old': old,
-                            'old_name': row['slots'][s]['name'],
+                            'old_name': _slot_name(s),
                             'new': put, 'new_name': self.resolve_ptr(put) or weapon,
                             'changed': old != put})
             if not dry_run and old != put:
@@ -15766,10 +16010,11 @@ class SaveDoc(object):
             启用位 = 该触发运行期节点 **TagNode +88 的最低位**（u32）。
             地编禁用后重开的档：+88 = 0；启用 = 1（地图里本来就禁用的
             `01000032` / `01000100` 也是 0，3/3 吻合）。
-          · ⚠ 记录里的 `+123` 只是地图 `[Triggers]` 禁用位的**副本**，**改它游戏里毫无反应**
-            —— 旧实现把它当启用位写，玩家实测「禁用无效」就是栽在这。
+          · 记录里的 `+123` 是 `TriggerTypeClass::_IsEnabled`（**定义层启用位**）：新建 TriggerClass
+            时才决定初始 IsActive（trigger.cpp:71-79）；读档是 raw 恢复、不跑构造函数 ⇒
+            对已有运行实例改它无效（旧实现把它当启用位写 ⇒ 玩家实测「禁用无效」就是栽在这）。
             新格式下本方法会顺手把 +123 一起同步（与地编禁用后引擎写出的档一致），
-            但**起作用的是 TagNode+88**。
+            但**立即起作用的是 TriggerClass::IsActive（旧称 TagNode+88）**。
         ⚠ 定位不到时**拒绝写入** —— 宁可不给，也不乱写。
         """
         if rec.kind != '触发':
@@ -15786,7 +16031,7 @@ class SaveDoc(object):
         if in_record:
             self.plain[a] = 1 if on else 0
             if a == rec.off + 123:
-                rec.note = ('仅写了地图定义副本 +123 = %d（无运行期节点 ⇒ 游戏里未必生效）'
+                rec.note = ('仅写了定义层启用位 +123 = %d（无运行期实例 ⇒ 游戏里未必生效）'
                             % self.plain[a])
             else:
                 rec.note = '启用位@+%d = %d' % (a - rec.off, self.plain[a])
@@ -18173,16 +18418,19 @@ class SaveDoc(object):
         d = {'sid': sid, 'name': rec.name, 'index': None, 'rec_off': rec.off,
              'owner': self.trigger_owner_name(rec), 'disabled': None,
              'tag_owner': tag_owner, 'shared_tag': bool(tag_owner),
-             'easy': None, 'normal': None, 'hard': None,
+             'easy': None, 'normal': None, 'hard': None, 'inherit': None,
              'repeat': None, 'repeat_text': '', 'event': None, 'actions': [],
              'has_node': o['node'] is not None, 'has_cell': o['cell'] is not None,
              'ticks': None, 'attached': 0, 'editable': o['inst'] is not None,
+             'linked_key': None, 'house_key': None, 'tripped': None,
+             'tag_to_die': None, 'tag_sprung': None,
              'note': ''}
         p = self.rec_off_word = rec.off + self.TRIG_FLAG_WORD_OFF
-        w = bytes(pl[p:p + 4])
-        if len(w) == 4:
+        w = bytes(pl[p:p + 5])
+        if len(w) >= 4:
             d['easy'], d['normal'], d['hard'] = bool(w[0]), bool(w[1]), bool(w[2])
             d['disabled'] = (w[3] == 0)
+            d['inherit'] = bool(w[4]) if len(w) >= 5 else None
         try:
             d['repeat'] = self.trigger_repeat_type(sid)
         except Exception:
@@ -18193,8 +18441,21 @@ class SaveDoc(object):
             d['index'] = int.from_bytes(pl[o['inst'] + self.TRIG_SEQ_OFF:
                                               o['inst'] + self.TRIG_SEQ_OFF + 4], 'little')
             if o['node'] is not None:
-                d['ticks'] = int.from_bytes(pl[o['node'] + NODE_TICKS_OFF:
-                                               o['node'] + NODE_TICKS_OFF + 4], 'little')
+                _nd = o['node']
+                d['ticks'] = int.from_bytes(pl[_nd + NODE_TICKS_OFF:
+                                               _nd + NODE_TICKS_OFF + 4], 'little')
+                # ★2026-12-25 源码核对：TriggerClass 运行期字段（见常量区注释）
+                d['linked_key'] = int.from_bytes(pl[_nd + NODE_LINKED_OFF:
+                                                    _nd + NODE_LINKED_OFF + 4], 'little')
+                d['house_key'] = int.from_bytes(pl[_nd + NODE_HOUSE_OFF:
+                                                   _nd + NODE_HOUSE_OFF + 4], 'little')
+                d['tripped'] = int.from_bytes(pl[_nd + NODE_TRIPPED_OFF:
+                                                 _nd + NODE_TRIPPED_OFF + 4], 'little')
+        if o['cell'] is not None:
+            _cl = o['cell']
+            if _cl + CELL_SPRUNG_OFF < len(pl):
+                d['tag_to_die'] = bool(pl[_cl + CELL_TODIE_OFF])
+                d['tag_sprung'] = bool(pl[_cl + CELL_SPRUNG_OFF])
         if o['cell_key'] is not None:
             # ★★2026-10-27（玩家："添加行为会卡，然后闪退"）：
             #   这里只需要"这一格挂接了 N 个对象"，以前却去调 `attach_overview()` ——
@@ -18379,20 +18640,28 @@ class SaveDoc(object):
         self.invalidate_caches(rescan=True)
         return {'old': old, 'new': name}
 
-    def set_trigger_flags(self, sid, disabled=None, easy=None, normal=None, hard=None):
-        """禁用 / 简单 / 普通 / 困难 —— 写记录帧 +120..+123 这 4 个字节。
+    def set_trigger_flags(self, sid, disabled=None, easy=None, normal=None, hard=None,
+                          inherit=None):
+        """禁用 / 简单 / 普通 / 困难 / 继承 —— 写记录帧 +120..+124 这 5 个字节。
 
         ★启用位（+123）已与地图 `[Triggers]` DISABLED 字段 **82/82** 反相对拍；
-          +120/+121/+122 按地图字段顺序（EASY, NORMAL, HARD）对应"简单/普通/困难"，
-          ⚠ 这三位的**先后顺序尚未游戏内验证**（现有档全是 1/1/1）。
+          +120/+121/+122 按地图字段顺序（EASY, NORMAL, HARD）对应"简单/普通/困难"。
+        ★★2026-12-25 源码核对（ra2-decomp `include/trigtype.h:76-85`）：
+          `TriggerTypeClass` 字段顺序 = `IsEnabledOnEasy → IsEnabledOnMedium → IsEnabledOnHard
+          → _IsEnabled → IsToInherit`，且 `Read_INI`/`Write_INI`（trigtype.cpp:301-332,385-393）
+          的逗号顺序也是 Easy/Medium/Hard/DISABLED/Inherit ⇒
+          **+120=Easy、+121=Medium、+122=Hard、+123=_IsEnabled、+124=IsToInherit**（已确认，不再是"未验证"）。
+          `+123` 是**定义层启用位**（新建 TriggerClass 时生效）；立即生效的启用位是
+          `TriggerClass::IsActive`（旧称 TagNode+88），由 `toggle_trigger()` 负责。
+          `+124 IsToInherit`：带此触发的标签是否传给替换原拥有者的对象。
         """
         rec = self.trigger_rec(sid)
         if rec is None:
             raise RuntimeError('找不到触发 %s' % sid)
         p = rec.off + self.TRIG_FLAG_WORD_OFF
-        w = list(self.plain[p:p + 4])
-        nop = self.plain[p:p + 4]
-        if len(w) != 4:
+        w = list(self.plain[p:p + 5])
+        nop = bytes(self.plain[p:p + 5])
+        if len(w) != 5:
             raise RuntimeError('标志字越界，已拒绝写入')
         if easy is not None:
             w[0] = 1 if easy else 0
@@ -18402,21 +18671,24 @@ class SaveDoc(object):
             w[2] = 1 if hard else 0
         if disabled is not None:
             w[3] = 0 if disabled else 1
-        self.plain[p:p + 4] = bytes(w)
-        # ★★2026-11-12：`+120..+122` 是难度位（地编口径），`+123` 只是地图禁用位的**副本**。
+        if inherit is not None:
+            w[4] = 1 if inherit else 0
+        self.plain[p:p + 5] = bytes(w)
+        # ★★2026-11-12：`+120..+122` 是难度位（地编口径），`+123` 是定义层启用位 `_IsEnabled`。
         #   「禁用」真正生效的落点交给 `toggle_trigger()`（老格式 = GUID 前 8 字节；
-        #   新格式 = TagNode+88），这里不再把 `+123` 当启用位记到 rec.flag_off 上。
+        #   新格式 = TriggerClass::IsActive / 旧称 TagNode+88），这里不再把 `+123` 当启用位记到 rec.flag_off 上。
         if disabled is not None:
             try:
                 self.toggle_trigger(rec, not bool(disabled))
             except Exception as _e:
                 rec.enabled = bool(w[3])
                 rec.flag_off = None
-                rec.note = str('只写了地图定义副本 +%d = %d（运行期启用位不可写：%s）'
+                rec.note = str('只写了定义层启用位 +%d = %d（运行期启用位不可写：%s）'
                                % (p + 3 - rec.off, w[3], _e)).splitlines()[0]
         else:
-            rec.note = '难度位@+120..+122 = %d/%d/%d' % (w[0], w[1], w[2])
-        return {'old': bytes(nop), 'new': bytes(w)}
+            rec.note = ('难度位@+120..+122 = %d/%d/%d · 继承@+124 = %d'
+                        % (w[0], w[1], w[2], w[4]))
+        return {'old': nop, 'new': bytes(w)}
 
     # ---------- 行为（可多条，链表） ----------
     def trigger_action_list(self, sid):
@@ -18753,7 +19025,8 @@ class SaveDoc(object):
                 warns.append('复制行为失败（类型 %s）：%s' % (a['type'], e))
         if d['disabled'] is not None:
             self.set_trigger_flags(newsid, disabled=d['disabled'], easy=d['easy'],
-                                   normal=d['normal'], hard=d['hard'])
+                                   normal=d['normal'], hard=d['hard'],
+                                   inherit=d.get('inherit'))
         self.invalidate_caches(rescan=True)
         return {'sid': newsid, 'name': name, 'warnings': warns,
                 'actions': len(acs)}

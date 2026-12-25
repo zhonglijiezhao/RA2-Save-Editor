@@ -7,7 +7,7 @@
 - 平台：Windows（Python + tkinter，纯标准库，**不需要装任何第三方库**）
 - 语言：界面与文档为中文
 - 许可：**MIT**（见 [LICENSE](LICENSE)；游戏素材声明见 [NOTICE.md](NOTICE.md)）
-- 当前版本：**v1.9.5**（内部构建 `p396`）
+- 当前版本：**v1.9.5**（内部构建 `p493`）
 - **下载（最新）**：https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/latest
 - 本版直达：[v1.9.5](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/tag/v1.9.5)
 
@@ -180,5 +180,7 @@ python -m PyInstaller --distpath ../build_dist_pNN RA2存档编辑器.spec
 ## 8. 致谢与参考
 
 存档格式（CFB / LZO / 触发六件套 / 各类对象字段）全部靠本机实测 + 反汇编确认，
-判据优先级：**本机实测 > 本机硬证据（反汇编 / 逐字节 diff）> ModEnc > 论坛帖子**。
-感谢 ModEnc、Project Perfect Mod、FinalAlert 2 社区多年积累的格式资料。
+判据优先级：**本机实测 > 本机硬证据（反汇编 / 逐字节 diff）> 反编译源码 > ModEnc > 论坛帖子**。
+
+- **[ra2-decomp](https://github.com/gibbo101/ra2-decomp)** — 《尤里的复仇》`gamemd.exe` 1.001 的全量匹配反编译源码（`src/`、`include/` 为 GPL-3.0-or-later + EA 附加条款，其余 MIT）。本工具用它对照存档字段、触发/标签生命周期、武器槽与格子占用的引擎实现，修正了多处早期靠实测归纳的结论（详见 `docs/源码核对-ra2decomp-20261225.md`）。仅作事实查证，未搬运其代码。
+- 感谢 ModEnc、Project Perfect Mod、FinalAlert 2 社区多年积累的格式资料。
