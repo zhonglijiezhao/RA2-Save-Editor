@@ -273,6 +273,52 @@ def main():
     ck(m3.get('bfb') == [] and m3.get('units') == 0,
        '无 fallback、无多余单位（bfb=%s units=%s）' % (m3.get('bfb'), m3.get('units')))
 
+    print('⑦ 坦克碉堡 NATBNK 未显示 + 回收站 YAGRND 动画带冰（雪地版）')
+    # ⑦-a：建筑 art 段 NewTheater=yes ⇒ 名下动画 SHP 也换剧场字母（Ares 文档）。
+    #   回收站 active anim `YAGRND_D` 段只写了 image=YAGRND_B（该段自身无
+    #   NewTheater）⇒ 以前直接选 YAGRND_B.SHP＝雪地版（带冰柱）；强制按建筑的
+    #   NewTheater 走 ⇒ YNGRND_B(无) → YGGRND_B（通用版，无冰）。
+    _td = tr.THEATER_DEFS['NEWURBAN']
+    _art = tr._vfs_ini(vfs, 'artmd.ini')
+    _yimg = (_art.get('yagrnd_d') or {}).get('image') or 'YAGRND_B'
+    _snow = tr._sprite_of(vfs, _td, _yimg, _art.get('yagrnd_b') or {})
+    _gen = tr._sprite_of(vfs, _td, _yimg,
+                         dict(_art.get('yagrnd_b') or {}, newtheater='yes'))
+    ck(_snow is not None and _gen is not None and _gen is not _snow
+       and _gen['frames'][0]['pixels'] != _snow['frames'][0]['pixels'],
+       'YAGRND_B：不替换取雪地版 / 强制 NewTheater 取通用版 YGGRND_B（两者不同）')
+    # ⑦-b：SAVE0029 有 17 座 NATBNK + 3 座 YAGRND 的真实存档
+    _s2 = r'E:/YURI/SAVE0029.SAV'
+    if not os.path.isfile(_s2):
+        print('  [SKIP] 缺 SAVE0029.SAV 样本（跳过 NATBNK/YAGRND 渲染断言）')
+    else:
+        from core.editor_core import SaveDoc
+        _doc = SaveDoc(_s2)
+        _bk = [b for b in (_doc.buildings() or [])
+               if b.get('type') in ('NATBNK', 'YAGRND')]
+        _xs = [b['x'] for b in _bk]
+        _ys = [b['y'] for b in _bk]
+        _mp0 = _doc.terrain_from_save('NEWURBAN')
+        _sub = {k: v for k, v in (_mp0.get('terrain') or {}).items()
+                if min(_xs) - 6 <= k[0] <= max(_xs) + 6
+                and min(_ys) - 6 <= k[1] <= max(_ys) + 6}
+        _mp2 = {'terrain': _sub, 'theater': 'NEWURBAN',
+                'size': (max(_xs) - min(_xs) + 13, max(_ys) - min(_ys) + 13),
+                'decl_size': None}
+        _w4, _h4, _buf4, _m4 = tr.render_true_map(
+            GAME, '', vfs=vfs, mp=_mp2, scale=1, draw_overlays=False,
+            draw_trees=False, units=None,
+            buildings=[{'x': b['x'], 'y': b['y'], 'type': b['type'],
+                        'house': b['house']} for b in _bk],
+            draw_entities=True)
+        ck(_m4.get('bfb') == [],
+           '坦克碉堡 NATBNK 不再落 fallback 方块（bfb=%s）' % (_m4.get('bfb'),))
+        ck(_m4.get('blds') == 20,
+           '20 栋建筑全部入画（17 NATBNK + 3 YAGRND；实际 %s）' % _m4.get('blds'))
+        ck(_m4.get('baux') == 57,
+           '附加层：NATBNK 3 层/座（Bib+SpecialAnim A/B）+ YAGRND 2 层/座 ⇒ 57（实际 %s）'
+           % _m4.get('baux'))
+
     print('\n结果：%d 通过 / %d 失败' % (len(OK), len(FAIL)))
     return 1 if FAIL else 0
 

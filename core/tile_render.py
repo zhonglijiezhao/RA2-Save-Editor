@@ -814,9 +814,21 @@ def _sprite_of(vfs, tdef, image, art_sec):
     if not img:
         return None
 
+    # ★2026-12-26（SAVE4823 上 4 座 NAMISL 落 fallback 方块）：G 版占位文件可能是
+    #   **空壳**（`NGMISL.SHP` 152B、6 帧全 None，同 `NATBNK.SHP`）—— 取到全空帧
+    #   不算命中，继续下一个候选（`NAMISL.SHP` 自己才有图 8328B）。全部候选都是
+    #   空壳时回退首个存在的（坦克碉堡 NATBNK 主体本来就只有空壳，交给 `_put`
+    #   用 SpecialAnim 层当静态外观）。
+    first_any = [None]
+
     def _try(name):
         s = _vfs_shp(vfs, name)
-        return s
+        if not s:
+            return None
+        if first_any[0] is None:
+            first_any[0] = s
+        fr = s.get('frames') or ()
+        return s if any(f is not None for f in fr) else None
 
     if str((art_sec or {}).get('newtheater', '')).strip().lower() in ('yes', 'true', '1') \
             and len(img) >= 2:
@@ -838,7 +850,7 @@ def _sprite_of(vfs, tdef, image, art_sec):
         s = _try(cand)
         if s:
             return s
-    return None
+    return first_any[0]
 
 
 def _blit_runs(buf, stride, W, H, x0, y0, runs):
@@ -1590,21 +1602,40 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
         #   · 找不到 SHP / 变体名不存在（如 ActiveAnimDamaged）静默跳过
         _BANIM_KEYS = ('activeanim', 'activeanimtwo', 'activeanimthree', 'activeanimfour',
                        'idleanim', 'turretanim')
+        # ★2026-12-26（玩家：坦克碉堡未显示）：`NATBNK.SHP` 6 帧全是空帧（138×126 无
+        #   任何像素）—— 碉堡的墙/带黄黑条纹的平台全写在 SpecialAnim 系列
+        #   （`SpecialAnim=NATBNK_A` 下沿 + `SpecialAnimTwo=NATBNK_B` 平台；A2/B2 无文件）。
+        #   ⇒ 主体全空帧的 building 用 SpecialAnim 层当静态外观（正常建筑不画，
+        #   免得把光棱塔充能态之类的 SpecialAnim 当成常态层）。
+        _BSPECIAL_KEYS = ('specialanim', 'specialanimtwo', 'specialanimthree',
+                          'specialanimfour')
 
         def _building_parts(asec, rsec):
-            """建筑附加部件 → `{'bib': shp|None, 'anims': [(key, shp)], 'turret_vxl': bool}`。"""
+            """建筑附加部件 → `{'bib','anims','specials','turret_vxl','barrel_vxl',...}`。"""
             def _name(k):
                 return str(asec.get(k) or rsec.get(k) or '').strip()
+
+            # ★Ares 文档（Alternate Theater Art For BuildingTypes）：「BuildingTypes
+            #   whose artmd.ini entry has NewTheater=yes ⇒ 其 SHP 文件名第 2 字母按
+            #   剧场替换」—— 名下的动画 SHP 一并适用（回收站 YAGRND 带冰＝雪地版：
+            #   ActiveAnim 的 `YAGRND_D` 段 `Image=YAGRND_B`，而 `[YAGRND_B]` 段自身
+            #   没写 NewTheater ⇒ 之前没换字母，直接取了 `YAGRND_B.SHP`（雪地原版，
+            #   带冰柱）；按建筑段 NewTheater 强制替换 → YNGRND_B(无) → YGGRND_B（通用）✓）。
+            nt = _yn(asec.get('newtheater')) or _yn(rsec.get('newtheater'))
 
             def _load(nm):
                 if not nm:
                     return None
                 asec_a = art_e.get(nm.lower()) or {}
-                s = _sprite_of(vfs, tdef, asec_a.get('image') or nm, asec_a)
+                sect = asec_a
+                if nt and not _yn(asec_a.get('newtheater')):
+                    sect = dict(asec_a)
+                    sect['newtheater'] = 'yes'
+                s = _sprite_of(vfs, tdef, asec_a.get('image') or nm, sect)
                 return s if (s and s.get('frames')) else None
 
-            out = {'bib': _load(_name('bibshape')), 'anims': [], 'turret_vxl': '',
-                   'barrel_vxl': '', 'turret_dx': 0, 'turret_dy': 0}
+            out = {'bib': _load(_name('bibshape')), 'anims': [], 'specials': [],
+                   'turret_vxl': '', 'barrel_vxl': '', 'turret_dx': 0, 'turret_dy': 0}
             for k in _BANIM_KEYS:
                 nm = _name(k)
                 if not nm:
@@ -1639,6 +1670,14 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 s = _load(nm)
                 if s:
                     out['anims'].append((k, s))
+            seen_special = set()
+            for k in _BSPECIAL_KEYS:
+                s = _load(_name(k))
+                if s and id(s) not in seen_special:
+                    # natbnk_a2/b2 的 art 段 image 都指回 NATBNK_A/B（同一张 SHP）
+                    # ⇒ 按 sprite 对象去重，免得同一层叠两遍虚增 baux
+                    seen_special.add(id(s))
+                    out['specials'].append((k, s))
             return out
 
         def _plan(tname, cls):
@@ -1699,6 +1738,9 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 n_units += 1
                 return
             fr = _entity_frames(kind, layout, shp, facing)
+            if fr is None and kind == 'building' and layout and layout.get('specials'):
+                # ★主体 SHP 全空帧（坦克碉堡 NATBNK）：静帧外观 = SpecialAnim 层
+                fr = (0, None, None)
             if fr is None:
                 fb.append((rx, ry))
                 return
@@ -1724,13 +1766,21 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                     if bfr:
                         ent_items.append((rx + ry, rx, ax, ay, bib, bfr, None, epal))
                         n_baux += 1
-            ent_items.append((rx + ry, rx, ax, ay, shp, body, shadow, epal))
+            if body is not None:
+                ent_items.append((rx + ry, rx, ax, ay, shp, body, shadow, epal))
             if kind == 'building' and layout:
                 for _bk, eshp in (layout.get('anims') or ()):
                     efr = eshp['frames'][0] if eshp['frames'] else None
                     if efr:
                         ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
                         n_baux += 1
+                if body is None:
+                    # 主体全空帧 ⇒ SpecialAnim 层当静态外观（NATBNK_A 下沿 + _B 平台）
+                    for _sk, eshp in (layout.get('specials') or ()):
+                        efr = eshp['frames'][0] if eshp['frames'] else None
+                        if efr:
+                            ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
+                            n_baux += 1
                 tv = layout.get('turret_vxl')
                 if tv:
                     # 体素炮塔 + 体素炮管（GTGCANBARL）先按 depth 合成一张再叠
