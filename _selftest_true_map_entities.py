@@ -163,6 +163,10 @@ def main():
     ck(len(meta1.get('ufb') or []) >= 1, '体素/无贴图单位进 fallback（%d 个）'
        % len(meta1.get('ufb') or []))
     ck(len(meta1.get('bfb') or []) == 0, '建筑全部有 SHP（bfb=0）')
+    ck(meta1.get('baux') == 10,
+       '建筑附加动画层 = 10（ActiveAnim/IdleAnim，同画布叠画）：实际 %s' % meta1.get('baux'))
+    ck(meta1.get('btur_vxl') == 1,
+       '体素炮塔建筑 = 1（GTGCAN：TurretAnimIsVoxel）：实际 %s' % meta1.get('btur_vxl'))
     nd = _diff(buf0, buf1)
     ck(nd > 500, '带实体 vs 无实体 像素差 %d > 500（实体确实画上）' % nd)
     # 采样某个已贴图单位中心附近：带实体版颜色集合不同于无实体版

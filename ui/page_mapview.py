@@ -1245,8 +1245,10 @@ class MapViewPage(object):
                 self._mv_render_true()
                 tm = st.get('tm') or {}
                 if self.mv_units.get():
-                    self.status.set('已显示真实单位 %d 个 / 建筑 %d 栋（体素/无贴图 %d 个画方块）'
+                    self.status.set('已显示真实单位 %d 个 / 建筑 %d 栋（附加动画 %d 层；体素炮塔缺 %d、'
+                                    '体素/无贴图单位 %d 个画方块）'
                                     % (tm.get('units', 0), tm.get('blds', 0),
+                                       tm.get('baux', 0), tm.get('btur_vxl', 0),
                                        len(tm.get('ufb') or []) + len(tm.get('bfb') or [])))
                 else:
                     self.status.set('已隐藏单位/建筑（SHP 精灵层）')
@@ -1836,8 +1838,9 @@ class MapViewPage(object):
             _uinfo = ''
             try:
                 if self.mv_units.get():
-                    _uinfo = ' · 单位 %s/建筑 %s（未贴图 %s）' % (
-                        tm.get('units', 0), tm.get('blds', 0),
+                    _uinfo = ' · 单位 %s/建筑 %s（附加动画 %s 层；体素炮塔缺 %s、未贴图 %s）' % (
+                        tm.get('units', 0), tm.get('blds', 0), tm.get('baux', 0),
+                        tm.get('btur_vxl', 0),
                         len(tm.get('ufb') or []) + len(tm.get('bfb') or []))
             except Exception:
                 _swallow()
@@ -1925,6 +1928,7 @@ class MapViewPage(object):
                     'ovl': meta.get('ovl', 0), 'trees': meta.get('trees', 0),
                     'tanim': meta.get('tanim', 0),
                     'units': meta.get('units', 0), 'blds': meta.get('blds', 0),
+                    'baux': meta.get('baux', 0), 'btur_vxl': meta.get('btur_vxl', 0),
                     'ufb': meta.get('ufb') or [], 'bfb': meta.get('bfb') or [],
                     'ovl_fb': meta.get('ovl_fallback') or [],
                     'tree_fb': meta.get('tree_fallback') or []}

@@ -1380,7 +1380,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     ent_items = []           # (sum, rx, ax, ay, shp, body, shadow, pal)
     unit_fallback = []       # 没有可用 SHP（VXL 载具/无素材）或帧解不出的单位
     bld_fallback = []
-    n_units = n_blds = 0
+    n_units = n_blds = n_baux = n_btur_vxl = 0
     if draw_entities and (units or buildings):
         art_e = _vfs_ini(vfs, 'artmd.ini')
         rules_e = _vfs_ini(vfs, 'rulesmd.ini')
@@ -1399,6 +1399,48 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             return str(v or '').strip().lower() in ('yes', 'true', '1')
 
         plan_cache = {}
+
+        # 建筑附加 SHP 部件（2026-12-26 修「巨炮/防空炮只显示底座 + 好多建筑显示不全」）：
+        #   · `BibShape=`（art）：地基垫，画在主体之前（同画布，同锚点）
+        #   · `ActiveAnim` / `Two` / `Three` / `Four`（art）：常态运作层动画（如
+        #     GATECH_A 雷达、NARADR_A 旋转天线、GAREFNL1..4 灯、YAPOWR_A/B 电球）
+        #   · `IdleAnim`（art）：空闲层（未开工/空闲时的那一层，如 YAPOWR_C）
+        #   · `TurretAnim`（rules 段）：炮塔。`TurretAnimIsVoxel=yes` 是体素模型
+        #     （GTGCANTUR/FLAKTUR.vxl，不在 SHP 管线里 ⇒ 记 btur_vxl 跳过），
+        #     否则按 SHP 第 0 帧叠上（SHP 炮塔的多向帧从 0 起）
+        #   · 这批动画 SHP 与原版建筑主体**同一画布尺寸**（逐类型核过：GATECH
+        #     346×300、GAREFN 210×196、GAWEAP 266×224、YAPOWR 174×142…）⇒
+        #     直接同锚点叠画；`ActiveAnimZAdjust/YSort` 只影响 z 深度、不改 2D 位置
+        #     （全部 186 处非零偏移里 X/Y 没有一个非零）
+        #   · 找不到 SHP / 变体名不存在（如 ActiveAnimDamaged）静默跳过
+        _BANIM_KEYS = ('activeanim', 'activeanimtwo', 'activeanimthree', 'activeanimfour',
+                       'idleanim', 'turretanim')
+
+        def _building_parts(asec, rsec):
+            """建筑附加部件 → `{'bib': shp|None, 'anims': [(key, shp)], 'turret_vxl': bool}`。"""
+            def _name(k):
+                return str(asec.get(k) or rsec.get(k) or '').strip()
+
+            def _load(nm):
+                if not nm:
+                    return None
+                asec_a = art_e.get(nm.lower()) or {}
+                s = _sprite_of(vfs, tdef, asec_a.get('image') or nm, asec_a)
+                return s if (s and s.get('frames')) else None
+
+            out = {'bib': _load(_name('bibshape')), 'anims': [], 'turret_vxl': False}
+            for k in _BANIM_KEYS:
+                nm = _name(k)
+                if not nm:
+                    continue
+                if k == 'turretanim' and _yn(asec.get('turretanimisvoxel')
+                                             or rsec.get('turretanimisvoxel')):
+                    out['turret_vxl'] = True      # .vxl 炮塔交给体素渲染（这里跳过）
+                    continue
+                s = _load(nm)
+                if s:
+                    out['anims'].append((k, s))
+            return out
 
         def _plan(tname, cls):
             """→ `(shp, kind, layout)` 或 None（无 SHP / 体素单位）。按 (类型, 类) 缓存。"""
@@ -1422,12 +1464,12 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                         elif cls == 'vehicle':
                             res = (shp, 'vehicle', _unit_layout(asec))
                         else:
-                            res = (shp, 'building', None)
+                            res = (shp, 'building', _building_parts(asec, rsec))
             plan_cache[k] = res
             return res
 
         def _put(rx, ry, tname, cls, house, facing, fb):
-            nonlocal n_units, n_blds
+            nonlocal n_units, n_blds, n_baux, n_btur_vxl
             pl = _plan(tname, cls)
             if not pl:
                 fb.append((rx, ry))
@@ -1441,7 +1483,23 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             lv = _cell_lv(rx, ry)
             ax = (TILE_W // 2) * (rx - ry)
             ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
-            ent_items.append((rx + ry, rx, ax, ay, shp, body, shadow, _pal_of(house)))
+            epal = _pal_of(house)
+            if kind == 'building' and layout:
+                bib = layout.get('bib')
+                if bib:
+                    bfr = bib['frames'][0] if bib['frames'] else None
+                    if bfr:
+                        ent_items.append((rx + ry, rx, ax, ay, bib, bfr, None, epal))
+                        n_baux += 1
+            ent_items.append((rx + ry, rx, ax, ay, shp, body, shadow, epal))
+            if kind == 'building' and layout:
+                for _bk, eshp in (layout.get('anims') or ()):
+                    efr = eshp['frames'][0] if eshp['frames'] else None
+                    if efr:
+                        ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
+                        n_baux += 1
+                if layout.get('turret_vxl'):
+                    n_btur_vxl += 1
             if cls == 'building':
                 n_blds += 1
             else:
@@ -1579,6 +1637,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             'files': len(tmp_cache),
             'ovl': len(ovl_items), 'trees': len(tree_items), 'tanim': n_tanim,
             'units': n_units, 'blds': n_blds,
+            'baux': n_baux, 'btur_vxl': n_btur_vxl,
             'ufb': unit_fallback, 'bfb': bld_fallback,
             'ovl_fallback': ovl_fallback, 'tree_fallback': tree_fallback,
             'missing': [k for k, v in tmp_cache.items() if v is None][:10],
