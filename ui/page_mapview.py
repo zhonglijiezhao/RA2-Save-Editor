@@ -1059,19 +1059,38 @@ class MapViewPage(object):
         marks = self._mv_marks_data()
         if not marks or len(marks) > 5000:
             return 0
-        col = self._mv_mark_color_map(marks)
-        # 倍率小 ⇒ 只画 1~2px 的点；放大后补十字，密集区也能数清
-        r = 1 if s <= 3 else (2 if s < 9 else 3)
+        rx = max(4.0, min(sx * 0.48, 22.0))
+        ry = max(2.5, min(s * 0.42, 12.0))
+        lw = max(1, int(round(rx / 8.0)))
+        xw = max(1, int(round(rx / 8.0)))
+        seen = set()
         for m in marks:
+            pos = (int(m['x']), int(m['y']))
+            if pos in seen:
+                continue
+            seen.add(pos)
             mx, my = self._mv_cell(m['x'], m['y'])          # ★旋转：存档坐标 → 显示坐标
             cx, cy = mx * sx + sx / 2.0, my * s + s / 2.0
-            cc = col.get(m['cell_key'], '#FF7A00')
-            c.create_rectangle(cx - r, cy - r, cx + r, cy + r,
-                               outline=cc, width=1, tags=('cellmark',))
-            if s >= 9:                # 放大后补个十字，密集区也能数清
-                c.create_line(cx - r - 2, cy, cx + r + 2, cy, fill=cc, tags=('cellmark',))
-                c.create_line(cx, cy - r - 2, cx, cy + r + 2, fill=cc, tags=('cellmark',))
+            self._mv_draw_cellmark_shape(c, cx, cy, rx, ry, lw, xw)
         return len(marks)
+
+    def _mv_draw_cellmark_shape(self, c, cx, cy, rx, ry, lw, xw):
+        """地编同款单元标记：绿圈椭圆（#37BF1E 边、#AF3516 红底）+ 内部黄色 X 叉（#F0E020）。
+
+        造型、配色与尺寸比例取自玩家给的参考地编截图（原图标记外径约 30×17px），
+        叉线端点收在椭圆半径 78% 处（与绿圈之间留一圈红底，同参考图），比旧版 3px 青小十字醒目得多。
+        """
+        m = ui_theme.MAP
+        fill = m.get('cm_fill', '#AF3516')
+        ring = m.get('cm_ring', '#37BF1E')
+        cross = m.get('cm_x', '#F0E020')
+        c.create_oval(cx - rx, cy - ry, cx + rx, cy + ry,
+                      fill=fill, outline=ring, width=lw, tags=('cellmark',))
+        ex, ey = 0.78 * rx, 0.78 * ry
+        c.create_line(cx - ex, cy - ey, cx + ex, cy + ey,
+                      fill=cross, width=xw, tags=('cellmark',))
+        c.create_line(cx - ex, cy + ey, cx + ex, cy - ey,
+                      fill=cross, width=xw, tags=('cellmark',))
 
     def _mv_on_marks(self):
         """勾选变化 ⇒ **只重画标记层**（不重绘整图：大图全量要 2 秒以上）。"""
@@ -1084,12 +1103,13 @@ class MapViewPage(object):
             n_tag = len({m['cell_key'] for m in marks})
             if not bool(self.mv_marks.get()):
                 self.status.set('单元标记：已隐藏（叠加 ▾ 里可再打开）')
-            elif tot and int(self.mv_state.get('scale') or 1) < 2:
-                self.status.set('单元标记：共 %d 个（%d 条 CellTag）—— 当前倍率太小画不出，'
+            elif (tot and not self._mv_tm_on()
+                  and int(self.mv_state.get('scale') or 1) < 2):
+                self.status.set('单元标记：共 %d 个（%d 条 CellTag）—— 当前网格倍率太小画不出，'
                                 '放大到 2 倍以上就能看到' % (tot, n_tag))
             else:
-                self.status.set('单元标记：显示 %d 个（%d 条 CellTag，同一 CellTag 同色）'
-                                % (tot, n_tag))
+                self.status.set('单元标记：显示 %d 格（%d 条 CellTag，绿圈红底黄叉）'
+                                % (len({(m['x'], m['y']) for m in marks}), n_tag))
         except Exception as e:
             self.status.set('切换单元标记失败：%s' % e)
 
@@ -2132,15 +2152,18 @@ class MapViewPage(object):
         marks = self._mv_marks_data()
         if not marks or len(marks) > 5000:
             return 0
-        col = self._mv_mark_color_map(marks)
-        r = 3
+        z = max(1, int(self._mv_tm_geom().get('zoom') or 1))
+        rx, ry = 15.0 * z, 8.5 * z           # 参考图原尺寸：外径约 30×17px（z=1）
+        lw = max(2, int(round(1.5 * z)))      # 整数线宽（Tk 画布浮点线宽会断续）
+        xw = max(2, int(round(1.5 * z)))
+        seen = set()
         for m in marks:
+            pos = (int(m['x']), int(m['y']))
+            if pos in seen:
+                continue
+            seen.add(pos)
             cx, cy = self._mv_tm_c(m['x'], m['y'])
-            cc = col.get(m['cell_key'], '#FF7A00')
-            c.create_rectangle(cx - r, cy - r, cx + r, cy + r,
-                               outline=cc, width=1, tags=('cellmark',))
-            c.create_line(cx - r - 2, cy, cx + r + 2, cy, fill=cc, tags=('cellmark',))
-            c.create_line(cx, cy - r - 2, cx, cy + r + 2, fill=cc, tags=('cellmark',))
+            self._mv_draw_cellmark_shape(c, cx, cy, rx, ry, lw, xw)
         return len(marks)
 
     def _mv_tm_draw_terrain(self, c):
