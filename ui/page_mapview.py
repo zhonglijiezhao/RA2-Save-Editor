@@ -80,9 +80,10 @@ class MapViewPage(object):
         ttk.Label(_note,
                   text='显示（视图区）：路径点 / 单元标记 / 单位 / 树·石 / 覆盖物 勾选横排（真图默认**全开**：'
                        '单位+建筑、树/石、覆盖物都按真实贴图画进底图；想关哪层手动取消即可）。'
-                       '路径点**以存档为准**（引擎读档走存档）：绿圆白字 = 存档里的号、画在存档坐标；'
-                       '橙圈 +「号*」= 地图 [Waypoints] 里同号坐标不同（两边不一致，看绿圆）；'
-                       '灰空心圈 = 只有地图有、存档里没有的号。\n'
+                       '路径点**以存档为准**（引擎读档走存档；标记仿地编 FinalAlert 2）：绿椭圆 + 绿旗 + '
+                       '蓝底黄字编号牌 = 存档里的号、画在存档坐标；'
+                       '橙外圈 +「号*」= 地图 [Waypoints] 里同号坐标不同（两边不一致，看绿旗）；'
+                       '灰旗灰牌 = 只有地图有、存档里没有的号。\n'
                        '★真图（默认视图）下勾「单位」= 把存档里的**单位与建筑**按真实 SHP 精灵画进底图'
                        '（所属方 16 级换色、影子帧、朝向帧；体素载具（Voxel=yes）与`TurretAnimIsVoxel`'
                        '建筑炮塔按 VXL 体素模型画出——含炮塔/炮管部件）；取消勾选即整层撤掉。\n'
@@ -836,15 +837,63 @@ class MapViewPage(object):
         st['wpdata'] = (mp, only)
         return st['wpdata']
 
+    def _mv_draw_wp_mark(self, c, cx, cy, n, u=1.0, kind='save'):
+        """★2026-12-26（玩家：「路径点非常难辨认 仿照地编中的设计」）：FA2 版路径点标记。
+
+        照 FinalAlert 2 的样子（玩家截图）：**绿椭圆**圈住该格 + **绿旗**（深色描边、
+        杆在右旗面在左）+ **蓝底黄字编号牌**压在格心（牌子盖住椭圆下半，同地编）。
+        以前是「绿圆白字」（圆小、白字糊在浅绿上、在亮地形里与单位标记混成一片）。
+          kind='save'    ：存档坐标上的号（权威，亮色）
+          kind='diverge' ：地图 [Waypoints] 同号坐标不同 ⇒ 外圈再加橙椭圆 + 右侧「号*」
+          kind='only'    ：只有地图有、存档没有 ⇒ 灰旗灰牌（不抢眼）
+        编号文字锚点恒为 `(cx, cy)`（格中心）—— 自检与信息栏按这个坐标定位。
+        """
+        m = ui_theme.MAP
+        dim = (kind == 'only')
+        ring = m['wp_dim'] if dim else m['wp_ring']
+        flag = m['wp_dim'] if dim else m['wp_flag']
+        edge = m['wp_dim_bg'] if dim else m['wp_edge']
+        bg = m['wp_dim_bg'] if dim else m['wp_bg']
+        fg = m['wp_dim_fg'] if dim else m['wp_fg']
+        u = max(0.75, min(2.2, float(u)))
+        rx, ry = 10.0 * u, 5.0 * u
+        lw = max(1, int(round(u)))
+        if kind == 'diverge':
+            c.create_oval(cx - rx - 3.0 * u, cy - ry - 3.0 * u,
+                          cx + rx + 3.0 * u, cy + ry + 3.0 * u,
+                          outline=m['wp_warn'], width=lw, tags=('wp',))
+        c.create_oval(cx - rx, cy - ry, cx + rx, cy + ry,
+                      outline=ring, width=lw, tags=('wp',))
+        pole, fw, fh = 13.0 * u, 11.0 * u, 7.0 * u
+        top = cy - ry - pole
+        c.create_line(cx, cy - ry, cx, top, fill=edge,
+                      width=max(1, int(round(1.2 * u))), tags=('wp',))
+        c.create_rectangle(cx - fw, top, cx - 0.5 * u, top + fh,
+                           fill=flag, outline=edge, width=1, tags=('wp',))
+        txt = str(n)
+        fp = max(8, int(round(10.0 * u)))
+        bw = max(14.0 * u, len(txt) * 6.6 * u + 7.0 * u)
+        bh = max(13.0 * u, fp + 4.0 * u)
+        c.create_rectangle(cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0,
+                           fill=bg, outline=edge, width=1, tags=('wp',))
+        c.create_text(cx, cy, text=txt, fill=fg,
+                      font=('Consolas', -fp, 'bold'), tags=('wp',))
+        if kind == 'diverge':
+            c.create_text(cx + rx + 4.0 * u, cy - ry - pole * 0.5, text='%d*' % n,
+                          fill=m['wp_warn'], anchor='w',
+                          font=('Consolas', -max(8, int(round(9.0 * u))), 'bold'),
+                          tags=('wp',))
+
     def _mv_draw_waypoints(self, c):
         """画路径点。**以存档为准**（引擎读档走存档），地图 [Waypoints] 只作对照。
 
         ★★§SOV14（2026-11-04 玩家："把路径点 35 移动到 16,104 好像无效"）：
-          以前绿圆画的是**地图 [Waypoints]** 的坐标 ⇒ 只改存档时圆点留在老地方，
+          以前标记画的是**地图 [Waypoints]** 的坐标 ⇒ 只改存档时标记留在老地方，
           看着就像"没生效"。现在：
-            · 绿底白字圆 = **存档里有的号**，画在**存档坐标**（引擎实际用的位置）；
-            · 橙圈套在外面 + `号*` = 地图里同号但坐标不同（两边不一致，以绿圆为准）；
-            · 灰空心圈 + 灰号 = **只有地图有、存档里没有**的号（填参数时看着有，引擎未必认）。
+            · 绿旗 + 绿椭圆 + 蓝底黄字编号牌（地编同款，见 `_mv_draw_wp_mark`）
+              = **存档里有的号**，画在**存档坐标**（引擎实际用的位置）；
+            · 橙外圈 + `号*` = 地图里同号但坐标不同（两边不一致，以绿旗为准）；
+            · 灰旗灰牌 = **只有地图有、存档里没有**的号（填参数时看着有，引擎未必认）。
         """
         st = self.mv_state
         if self._mv_tm_on():
@@ -857,29 +906,17 @@ class MapViewPage(object):
             sv = dict(self.doc.waypoints_save() or {}) if self.doc else {}
         except Exception:
             sv = {}
-        r = max(5.0, min(13.0, s * 0.62))
-        fs = max(6, min(11, int(s * 0.52)))
+        u = max(0.75, min(1.8, s / 10.0))
         # ① 存档里的点（权威）
         for n, (x0, y0) in sorted(sv.items()):
             x, y = self._mv_cell(x0, y0)
             if not (0 <= x < W and 0 <= y < H):
                 continue
             cx, cy = x * sx + sx / 2.0, y * s + s / 2.0
-            c.create_oval(cx - r, cy - r, cx + r, cy + r,
-                          fill=ui_theme.MAP['wp'], outline=ui_theme.T['on_dark'], width=1,
-                          tags=('wp',))
-            c.create_text(cx, cy, text=str(n), fill=ui_theme.T['on_dark'],
-                          font=('Consolas', fs, 'bold'), tags=('wp',))
             p = mp.get(n)
-            if p and (int(p[0]), int(p[1])) != (int(x0), int(y0)):
-                c.create_oval(cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2,
-                              outline=ui_theme.T['warn'], width=1, tags=('wp',))
-                if s >= 8:
-                    c.create_text(cx, cy - r - 8, text='%d*' % n,
-                                  fill=ui_theme.T['warn'],
-                                  font=('Consolas', 7), tags=('wp',))
-        # ② 只有地图有、存档里没有的号（灰空心圈）
-        _grey = ui_theme.T.get('muted_soft') or ui_theme.T['muted']
+            div = p is not None and (int(p[0]), int(p[1])) != (int(x0), int(y0))
+            self._mv_draw_wp_mark(c, cx, cy, n, u, 'diverge' if div else 'save')
+        # ② 只有地图有、存档里没有的号（灰旗灰牌）
         for n, (x0, y0) in sorted(mp.items()):
             if n in sv:
                 continue
@@ -887,11 +924,7 @@ class MapViewPage(object):
             if not (0 <= x < W and 0 <= y < H):
                 continue
             cx, cy = x * sx + sx / 2.0, y * s + s / 2.0
-            c.create_oval(cx - r, cy - r, cx + r, cy + r,
-                          outline=_grey, width=1, tags=('wp',))
-            if s >= 10:
-                c.create_text(cx, cy + r + 7, text='%d' % n, fill=ui_theme.T['muted'],
-                              font=('Consolas', 7), tags=('wp',))
+            self._mv_draw_wp_mark(c, cx, cy, n, u, 'only')
 
 
     # ---------------- ★§SOV12 单元标记（CellTag 挂接点）：显示 / 列表 / 删除 ----------------
@@ -1485,7 +1518,7 @@ class MapViewPage(object):
                                    fill=ui_theme.MAP['building'], outline='', stipple='gray50')
         # ★§267：单位标记改成与地图模式同一套画法（默认关 + ≥5 倍才画），
         #   原来"一直画蓝椭圆"的行为撤掉 —— 小比例下几百个单位糊成一片，看不出东西。
-        # ★§266：路径点（与地图模式同一套画法：绿圆=地图定义，蓝框=只有存档有）
+        # ★§266：路径点（与地图模式同一套画法：地编同款绿旗+蓝底黄字编号牌；灰=只有地图有）
         if bool(self.mv_wp.get() if hasattr(self, 'mv_wp') else True):
             try:
                 self._mv_draw_waypoints(c)
@@ -1979,35 +2012,22 @@ class MapViewPage(object):
     def _mv_tm_draw_waypoints(self, c):
         st = self.mv_state
         z = int((st.get('tm') or {}).get('zoom') or 1)
+        u = min(2.2, 1.0 + 0.4 * (z - 1))      # z=1:1.0 2:1.4 3:1.8 4:2.2
         mp, _only = self._mv_wp_points()
         try:
             sv = dict(self.doc.waypoints_save() or {}) if self.doc else {}
         except Exception:
             sv = {}
-        r = max(5.0, 3.0 * z + 2)
-        fs = max(7, min(11, 7 + z))
         for n, (x0, y0) in sorted(sv.items()):
             cx, cy = self._mv_tm_c(x0, y0)
-            c.create_oval(cx - r, cy - r, cx + r, cy + r,
-                          fill=ui_theme.MAP['wp'], outline=ui_theme.T['on_dark'], width=1,
-                          tags=('wp',))
-            c.create_text(cx, cy, text=str(n), fill=ui_theme.T['on_dark'],
-                          font=('Consolas', fs, 'bold'), tags=('wp',))
             p = mp.get(n)
-            if p and (int(p[0]), int(p[1])) != (int(x0), int(y0)):
-                c.create_oval(cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2,
-                              outline=ui_theme.T['warn'], width=1, tags=('wp',))
-                c.create_text(cx, cy - r - 8, text='%d*' % n,
-                              fill=ui_theme.T['warn'], font=('Consolas', 7), tags=('wp',))
-        _grey = ui_theme.T.get('muted_soft') or ui_theme.T['muted']
+            div = p is not None and (int(p[0]), int(p[1])) != (int(x0), int(y0))
+            self._mv_draw_wp_mark(c, cx, cy, n, u, 'diverge' if div else 'save')
         for n, (x0, y0) in sorted(mp.items()):
             if n in sv:
                 continue
             cx, cy = self._mv_tm_c(x0, y0)
-            c.create_oval(cx - r, cy - r, cx + r, cy + r,
-                          outline=_grey, width=1, tags=('wp',))
-            c.create_text(cx, cy + r + 7, text='%d' % n, fill=ui_theme.T['muted'],
-                          font=('Consolas', 7), tags=('wp',))
+            self._mv_draw_wp_mark(c, cx, cy, n, u, 'only')
 
     def _mv_tm_draw_markers(self, c):
         try:
@@ -3220,7 +3240,7 @@ class MapViewPage(object):
             return head
         # 有地图：路径点（两组）/ 单位 / 该格建筑详情 + 落位判定
         # ★§SOV14：路径点**以存档为准**报（地图那份只作对照），否则改完存档点这一格
-        #   会说"没有路径点"，和画布上的绿圆对不上。
+        #   会说"没有路径点"，和画布上的绿旗标记对不上。
         try:
             sv = dict(self.doc.waypoints_save() or {}) if self.doc else {}
             mp_w, _only = self._mv_wp_points()
