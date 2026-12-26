@@ -284,27 +284,56 @@ class MapViewPage(object):
         #   都是**低频参数**（默认不用改），原来占 2 行整 ⇒ 收进一个「放置方式 ▾」二级菜单。
         #   菜单按钮挂在**建筑行**末尾（那行 570/628，放得下）⇒ 「放置」区少一整行。
         #   ⚠ tk.Menu 里要用 tk.Checkbutton（ttk 的勾选在 tk.Menu 里点不动）。
-        #   ★§289 布局约束：建筑行 628px 是硬上限 ⇒ 菜单按钮文案压到 4 字（「放置方式」会超 24px）。
-        #     鼠标悬停有提示文字（tooltip），点开菜单第一项也写着「触发法」。
+        #   ★2026-12-26（玩家「菜单右边有大片空白处 在窗口最大化时 可将二级菜单直接在右边显示出来」）：
+        #     右侧空白够宽（如最大化）时直接内联平铺所有功能项，隐藏「方式 ▾」；
+        #     窄窗口放不下时自动收回「方式 ▾」菜单（见 `_mv_reflow_actions`）。
+        self.mv_via = tk.BooleanVar(value=True)
+        self._mv_ev_var = tk.StringVar(value='流逝时间 1 秒')
         _mb3 = ttk.Menubutton(r, text='方式 ▾', style='Ghost.TButton')
         _m3 = tk.Menu(_mb3, tearoff=0)
-        # ★2026-12-26（玩家「全屏下菜单向右排列」）：低频菜单按钮靠行尾
+        _mb3['menu'] = _m3
         _mb3.pack(side='right', padx=(6, 0))
-        try:
-            _tip = tk.Toplevel(_mb3)
-            _tip.withdraw()
-            _tip.overrideredirect(True)
-            tk.Label(_tip, text='放置方式：触发法 / 事件 / 修旧楼 / 耗能开关',
-                     bg=ui_theme.T['canvas'], fg=ui_theme.T['ink'],
-                     font=(ui_theme.FONT_UI, 8)).pack()
-            # ★Toplevel 是顶层窗口，不能 .place()（会抛 AttributeError），用 geometry 定位；
-            #   放按钮上方（y_root-28），避免挡住下方弹出的下拉菜单。
-            _mb3.bind('<Enter>', lambda e: (_tip.geometry('+%d+%d' % (e.x_root + 4, e.y_root - 28)),
-                                             _tip.deiconify()))
-            _mb3.bind('<Leave>', lambda e: _tip.withdraw())
-            _mb3.bind('<Button-1>', lambda e: _tip.withdraw())
-        except Exception:
-            pass
+
+        inline_b = ttk.Frame(r, style=SUF)
+        self._mv_mode_inline = inline_b
+        ttk.Checkbutton(inline_b, text='触发法', variable=self.mv_via,
+                        style='Surface.TCheckbutton').pack(side='left', padx=(0, 4))
+        ttk.Label(inline_b, text='事件', style=MU).pack(side='left', padx=(0, 2))
+        self.mv_ev = ttk.Combobox(inline_b, width=12, state='readonly',
+                                  values=('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'))
+        self.mv_ev.current(0)                       # ★默认 1 秒：实测唯一稳的那条
+        self.mv_ev.pack(side='left', padx=(0, 6))
+        self.mv_ev.bind('<<ComboboxSelected>>',
+                        lambda e: self._mv_ev_var.set(self.mv_ev.get()))
+        self._mv_ev_var.trace_add('write',
+                                  lambda *a: self.mv_ev.set(self._mv_ev_var.get()))
+        st_obj = ttk.Style(self)
+        st_obj.configure('MvInline.TButton', padding=(6, 1))
+        for _txt, _tip_txt, _cmd in (
+                ('修完成态', '修成完成态（选中格）：旧楼补完成态动画', self.mv_fix_anim),
+                ('查卡楼', '扫描全档卡住的建筑', self.mv_scan_anim),
+                ('补动画', '补齐建筑动画 (anim)', self.mv_add_anim),
+                ('通电', '通电（选中格）：开启建筑耗能/工作', lambda: self.mv_set_power(True)),
+                ('断电', '断电（选中格）：关闭建筑耗能/工作', lambda: self.mv_set_power(False)),
+                ('查断电', '扫描全档断电的建筑', self.mv_scan_power)):
+            _b = ttk.Button(inline_b, text=_txt, command=_cmd, style='MvInline.TButton')
+            _b.pack(side='left', padx=(0, 4))
+            self._mv_attach_tip(_b, _tip_txt)
+
+        # 窄窗口兜底的菜单：用原生 add_checkbutton/add_radiobutton/add_command，
+        # 不再往 tk.Menu 里 pack 子控件（Windows 下原生菜单项才能稳定显示与勾选）。
+        _m3.add_checkbutton(label='⚡ 触发法（引擎自己造）', variable=self.mv_via,
+                            onvalue=True, offvalue=False)
+        for _ev in ('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'):
+            _m3.add_radiobutton(label='事件：' + _ev, value=_ev, variable=self._mv_ev_var)
+        _m3.add_separator()
+        _m3.add_command(label='⏩ 修成完成态（选中格）', command=self.mv_fix_anim)
+        _m3.add_command(label='🔍 扫描全档卡住的建筑', command=self.mv_scan_anim)
+        _m3.add_command(label='✨ 补齐建筑动画(anim)', command=self.mv_add_anim)
+        _m3.add_separator()
+        _m3.add_command(label='⚡ 通电（选中格）', command=lambda: self.mv_set_power(True))
+        _m3.add_command(label='⛔ 断电（选中格）', command=lambda: self.mv_set_power(False))
+        _m3.add_command(label='🔍 扫描全档断电', command=self.mv_scan_power)
 
         r = ttk.Frame(b3, style=SUF)
         r.pack(fill='x', pady=(4, 0))
@@ -342,35 +371,25 @@ class MapViewPage(object):
         _mb['menu'] = _m
         _mb.pack(side='right', padx=(5, 0))
 
-        # ★2026-10-17 玩家定案：放置建筑默认走**触发法**（引擎自己造 ⇒ 有动画、模型完整、
-        #   不可建地形会被拒）；★2026-10-21 不勾=直接落成也已游戏内验收。
-        #   （菜单本体在上面的建筑行末尾；这里只是把控件对象建出来）
-        self.mv_via = tk.BooleanVar(value=True)
-        _via_chk = tk.Checkbutton(_m3, text='⚡ 触发法（引擎自己造）',
-                                  variable=self.mv_via, onvalue=True, offvalue=False)
-        _via_chk.pack()
-        _m3.add_separator()
-        # 事件下拉：菜单里放一排「流逝时间 1 秒 / 任何事件(立即) / 流逝时间 5 秒」单选命令
-        _ev_holder = tk.Frame(_m3, bg=ui_theme.T['surface'])
-        _ev_holder.pack(fill='x')
-        ttk.Label(_ev_holder, text='事件：', style='Muted.TLabel').pack(side='left', padx=(6, 2))
-        self.mv_ev = ttk.Combobox(_ev_holder, width=13, state='readonly',
-                                  values=('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'))
-        self.mv_ev.current(0)                       # ★默认 1 秒：实测唯一稳的那条
-        self.mv_ev.pack(side='left')
-        _m3.add_separator()
-        # ★2026-10-22 §169/§183：修旧楼（放置时已自动播建造动画，这里只修"旧楼"）
-        _m3.add_command(label='⏩ 修成完成态（选中格）', command=self.mv_fix_anim)
-        _m3.add_command(label='🔍 扫描全档卡住的建筑', command=self.mv_scan_anim)
-        _m3.add_command(label='✨ 补齐建筑动画(anim)', command=self.mv_add_anim)
-        _m3.add_separator()
-        # ── ★2026-11-17：建筑「耗能/工作」（= 地编建筑选项的 POWERED_ON）──
-        #   0 = 这栋不能生产单位、不能用武器、不播工作动画（发电建筑照样发电）。
-        #   写完要**另存**才生效；引擎会按电力重算，所以三字节必须一起写（见 core 注释）。
-        _m3.add_command(label='⚡ 通电（选中格）', command=lambda: self.mv_set_power(True))
-        _m3.add_command(label='⛔ 断电（选中格）', command=lambda: self.mv_set_power(False))
-        _m3.add_command(label='🔍 扫描全档断电', command=self.mv_scan_power)
-        _mb3['menu'] = _m3
+        # 单位行「更多 ▾」内联版：宽屏直接平铺在右侧，窄屏收回「更多 ▾」
+        inline_u = ttk.Frame(r, style=SUF)
+        self._mv_more_inline = inline_u
+        st_obj.configure('MvInline.TButton', padding=(6, 1))
+        for _txt, _tip_txt, _cmd in (
+                ('刷单位…', '刷单位（小队法）', self.mv_spawn_team),
+                ('学习模板', '学习模板（从本档学）', self.mv_learn_sig),
+                ('模板库…', '查看单位模板库', self.mv_show_sig),
+                ('规则目录…', '选择规则目录', self.mv_pick_rules)):
+            _b = ttk.Button(inline_u, text=_txt, command=_cmd, style='MvInline.TButton')
+            _b.pack(side='left', padx=(0, 4))
+            self._mv_attach_tip(_b, _tip_txt)
+
+        # 自适应展开/收起（右侧空白够宽就平铺，不够宽才收进二级菜单）
+        self._mv_inline_mode_on = None
+        self._mv_inline_more_on = None
+        for _row in (self._mv_mode_inline.master, self._mv_more_inline.master):
+            _row.bind('<Configure>', self._mv_reflow_actions, add='+')
+        self.after_idle(self._mv_reflow_actions)
 
         # ── ④ 选中格：单位级操作（按格，不做框选）★§268 ──
         _s, b4 = ui_theme.section(f, '选中格', '单位操作')
@@ -809,6 +828,78 @@ class MapViewPage(object):
             _swallow()
         st['gdata'] = (bld, unit, wp)
         return st['gdata']
+
+    def _mv_attach_tip(self, widget, text):
+        """轻量悬停提示（Toplevel 用 geometry 定位，放按钮上方避开下拉/下方内容）。"""
+        try:
+            tip = tk.Toplevel(widget)
+            tip.withdraw()
+            tip.overrideredirect(True)
+            tk.Label(tip, text=text, bg=ui_theme.T['surface'], fg=ui_theme.T['ink'],
+                     relief='solid', bd=1, padx=6, pady=2,
+                     font=(ui_theme.FONT_UI, 9)).pack()
+            def _enter(e, w=widget, t=tip):
+                x = w.winfo_rootx()
+                y = w.winfo_rooty() - 26
+                t.geometry('+%d+%d' % (x, y))
+                t.deiconify()
+            def _leave(e, t=tip):
+                t.withdraw()
+            widget.bind('<Enter>', _enter, add='+')
+            widget.bind('<Leave>', _leave, add='+')
+            widget.bind('<Button-1>', _leave, add='+')
+        except Exception:
+            _swallow()
+
+    def _mv_reflow_actions(self, event=None):
+        """放置区两行右侧内联控件自适应：右侧空白够宽就平铺，窄了收回 ▾ 菜单。
+
+        用「左侧控件右边界 + 内联组宽度」实测判断（不写死窗口像素阈值），
+        并留滞回区间防止临界宽度来回抖动。只在内联显隐状态变化时才改 pack。
+        """
+        for attr, key in (('_mv_mode_inline', '_mv_inline_mode_on'),
+                          ('_mv_more_inline', '_mv_inline_more_on')):
+            inline = getattr(self, attr, None)
+            if inline is None or not inline.winfo_exists():
+                continue
+            row = inline.master
+            w = row.winfo_width()
+            if w < 50:
+                continue
+            mb = next((ch for ch in row.winfo_children()
+                       if isinstance(ch, ttk.Menubutton)), None)
+            if mb is None:
+                continue
+            mapped = bool(row.winfo_ismapped())
+            left_end, est_left = 0, 0
+            for ch in row.winfo_children():
+                if ch in (inline, mb):
+                    continue
+                try:
+                    if ch.pack_info().get('side') != 'left':
+                        continue
+                    est_left += ch.winfo_reqwidth() + 10
+                    if mapped and ch.winfo_width() > 1:
+                        left_end = max(left_end, ch.winfo_x() + ch.winfo_width())
+                except Exception:
+                    _swallow()
+            if left_end <= 0:
+                left_end = est_left
+            inline_w = inline.winfo_reqwidth()
+            cur = getattr(self, key, None)
+            if cur is True:
+                show = (w - left_end) >= (inline_w + 12)
+            else:
+                show = (w - left_end) >= (inline_w + 48)
+            if show == cur:
+                continue
+            if show:
+                mb.pack_forget()
+                inline.pack(side='right', padx=(6, 0))
+            else:
+                inline.pack_forget()
+                mb.pack(side='right', padx=(6, 0))
+            setattr(self, key, show)
 
     def _mv_wp_points(self):
         """路径点两组数据 → `(地图定义的, 只有存档才有的)`，键是号、值是 (x, y)。
@@ -2483,6 +2574,7 @@ class MapViewPage(object):
             return
         try:
             c.delete('selbox')
+            c.delete('goto')          # 选中格变了，上一次跳转准星一并清掉（避免残留盖住路径点编号）
         except Exception:
             _swallow()
         sel = st.get('sel')
@@ -2865,8 +2957,12 @@ class MapViewPage(object):
         self._mv_center_on(*self._mv_cell(x, y))     # ★旋转：存档坐标 → 显示坐标
         self.status.set('视图已居中到 (%d,%d)' % (x, y))
 
-    def mv_goto(self, x, y, why=''):
-        """选中 (x,y) 并居中；越界/没开档返回 False（由调用方给提示）。"""
+    def mv_goto(self, x, y, why='', marker=True):
+        """选中 (x,y) 并居中；越界/没开档返回 False（由调用方给提示）。
+
+        marker=False 时不画格心黄色准星：跳到路径点/刚写完路径点时，准星圆环+十字
+        正好压在蓝底编号牌正中央把编号盖掉（路径点本身已有绿旗绿牌，居中即可一眼看到）。
+        """
         st = getattr(self, 'mv_state', None)
         if not st:
             return False
@@ -2884,22 +2980,23 @@ class MapViewPage(object):
         self._mv_refresh_sel()          # ★只换选中框：跳转不再等 2 秒重绘
         _ux, _uy = self._mv_cell(x, y)  # ★旋转：居中/准星都按显示坐标画
         self._mv_center_on(_ux, _uy)
-        # 跳转后画个醒目的十字准星（下次重绘就清掉 —— 正好只标"这一次跳转"）
-        try:
-            s = self._mv_scale_now()
-            c = self.mv_canvas
-            if self._mv_tm_on():
-                cx, cy = self._mv_tm_c(x, y)
-                r = max(9.0, 2.5 * int(self._mv_tm_geom().get('zoom') or 1))
-            else:
-                cx, cy = (_ux + 0.5) * s * self._mv_xscale(), (_uy + 0.5) * s
-                r = max(9.0, s * 1.8)
-            c.create_line(cx - r, cy, cx + r, cy, fill='#FFD400', width=2, tags=('goto',))
-            c.create_line(cx, cy - r, cx, cy + r, fill='#FFD400', width=2, tags=('goto',))
-            c.create_oval(cx - r * 0.55, cy - r * 0.55, cx + r * 0.55, cy + r * 0.55,
-                          outline='#FFD400', width=2, tags=('goto',))
-        except Exception:
-            _swallow()
+        # 跳转后画个醒目的十字准星（选中别处或下次重绘时清掉）
+        if marker:
+            try:
+                s = self._mv_scale_now()
+                c = self.mv_canvas
+                if self._mv_tm_on():
+                    cx, cy = self._mv_tm_c(x, y)
+                    r = max(9.0, 2.5 * int(self._mv_tm_geom().get('zoom') or 1))
+                else:
+                    cx, cy = (_ux + 0.5) * s * self._mv_xscale(), (_uy + 0.5) * s
+                    r = max(9.0, s * 1.8)
+                c.create_line(cx - r, cy, cx + r, cy, fill='#FFD400', width=2, tags=('goto',))
+                c.create_line(cx, cy - r, cx, cy + r, fill='#FFD400', width=2, tags=('goto',))
+                c.create_oval(cx - r * 0.55, cy - r * 0.55, cx + r * 0.55, cy + r * 0.55,
+                              outline='#FFD400', width=2, tags=('goto',))
+            except Exception:
+                _swallow()
         try:
             self.mv_gx.set(str(x))
             self.mv_gy.set(str(y))
@@ -2960,7 +3057,7 @@ class MapViewPage(object):
                    ' …' if len(have) > 14 else ''))
             return
         x, y = pos
-        if self.mv_goto(x, y, '路径点 %d' % n):
+        if self.mv_goto(x, y, '路径点 %d' % n, marker=False):
             self.status.set('路径点 %d（%s）在 (%d,%d)，视图已居中' % (n, where, x, y))
 
     def _mv_mark_text(self, x, y):
@@ -3033,7 +3130,7 @@ class MapViewPage(object):
                 self.mv_gwp.set(str(n))
             except Exception:
                 _swallow()
-            self.mv_goto(x, y, '路径点 %d' % n)
+            self.mv_goto(x, y, '路径点 %d' % n, marker=False)
             self.status.set('(%d,%d) 已经有路径点了（%s 号）⇒ 不重复新建'
                             % (x, y, '、'.join(str(v) for v in same)))
             return
@@ -3085,7 +3182,7 @@ class MapViewPage(object):
             self.mv_gwp.set(str(n))
         except Exception:
             _swallow()
-        self.mv_goto(x, y, '新路径点 %d' % n)
+        self.mv_goto(x, y, '新路径点 %d' % n, marker=False)
         extra = []
         if want is not None and n != want:
             extra.append('%d 号已经被占了，改用空号 %d' % (want, n))
@@ -3177,7 +3274,7 @@ class MapViewPage(object):
                 self._mv_draw_waypoints(self.mv_canvas)
         except Exception:
             _swallow()
-        self.mv_goto(res[0], res[1])         # 跳到新位置，让玩家看到
+        self.mv_goto(res[0], res[1], marker=False)   # 跳到新位置；不画准星免得盖住刚写的路径点编号
         self.status.set('已把 %d 号路径点写到 (%d,%d)%s%s'
                         % (n, res[0], res[1],
                            '（原来 (%d,%d)）' % tuple(old) if old else '（新建）',
