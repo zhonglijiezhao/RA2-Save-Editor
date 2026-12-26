@@ -1862,6 +1862,14 @@ class MapViewPage(object):
             st['size0'] = (int(_W0), int(_H0))
         except Exception:
             _swallow()
+        # ★2026-12-26（玩家：点哪个建筑都提示「空（无建筑）」）：真图分支以前只在旧
+        #   色块 `mv_render` 末尾才建 `st['occ']` ⇒ 默认真图下 `_mv_info_text` 的
+        #   `st['occ'].get((x, y))` 恒为 None（明明 check_cell 说与 ATESLA 占格重叠）。
+        #   这里按原始存档坐标补建（与旧分支同口径：occupancy(st['blds'])）。
+        try:
+            st['occ'] = mr.occupancy(st['blds'])
+        except Exception:
+            _swallow()
         z = max(1, min(4, int(st.get('scale') or 1)))
         st['scale'] = z
         # 覆盖物 / 地形对象（树/石）：用 SHP 真实贴图画进底图（开关沿用页面上的「覆盖物」「树/石」）

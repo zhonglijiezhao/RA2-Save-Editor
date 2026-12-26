@@ -1898,8 +1898,12 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     # 覆盖物：底图之后、按引擎格序（盘按类型分流：墙/围栏=unit、矿=theater、桥/岩石=iso）
     for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
         _blit_runs(buf, stride, w, h, x0 - min_x, y0 - min_y, _frame_runs(fr, fr_pal))
-    # 地形对象：影子先压暗，再画本体
-    for _s, _rx, ax, ay, shp, body, shadow, tpal in tree_items:
+    # 地形对象（树/石）与单位/建筑**同一条深度队列**：引擎按 (rx+ry, rx) 统一排序，
+    #   树在建筑前面（格子更靠下/靠右）时树盖住建筑。之前树全画完再画单位建筑
+    #   ⇒ 建筑永远压住树（2026-12-26 玩家：应该是树遮挡坦克碉堡）。
+    #   每项「先影后体」（影子只压暗，与树同法）。
+    for _s, _rx, ax, ay, shp, body, shadow, _pal in sorted(
+            tree_items + ent_items, key=lambda e: (e[0], e[1])):
         if shadow:
             _blit_shadow(buf, stride, w, h,
                          ax + shadow['x'] - shp['w'] // 2 - min_x,
@@ -1908,18 +1912,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
         _blit_runs(buf, stride, w, h,
                    ax + body['x'] - shp['w'] // 2 - min_x,
                    ay + body['y'] - shp['h'] // 2 - min_y,
-                   _frame_runs(body, tpal))
-    # 单位 / 建筑：按深度序逐个「先影后体」（影子只压暗，与树同法）
-    for _s, _rx, ax, ay, shp, body, shadow, epal in ent_items:
-        if shadow:
-            _blit_shadow(buf, stride, w, h,
-                         ax + shadow['x'] - shp['w'] // 2 - min_x,
-                         ay + shadow['y'] - shp['h'] // 2 - min_y,
-                         _frame_mask_runs(shadow))
-        _blit_runs(buf, stride, w, h,
-                   ax + body['x'] - shp['w'] // 2 - min_x,
-                   ay + body['y'] - shp['h'] // 2 - min_y,
-                   _frame_runs(body, epal))
+                   _frame_runs(body, _pal))
     if scale > 1:
         out = bytearray(w * h * scale * scale * 3)
         ow = w * scale

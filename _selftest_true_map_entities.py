@@ -319,6 +319,40 @@ def main():
            '附加层：NATBNK 3 层/座（Bib+SpecialAnim A/B）+ YAGRND 2 层/座 ⇒ 57（实际 %s）'
            % _m4.get('baux'))
 
+    print('⑧ 遮挡顺序：树与单位/建筑共用深度序（树在建筑前面时应盖住建筑）')
+    _bx, _by = 160, 186
+    _sub8 = {k: v for k, v in S['mp']['terrain'].items()
+             if _bx - 10 <= k[0] <= _bx + 10 and _by - 10 <= k[1] <= _by + 12}
+    _mp8 = {'terrain': _sub8, 'theater': 'NEWURBAN', 'size': (21, 23),
+            'decl_size': None}
+    _bl8 = [{'x': _bx, 'y': _by, 'type': 'NATBNK', 'house': 'Russians'}]
+    _tr8 = [(_bx, _by + 1, 'TREE03'), (_bx - 1, _by + 1, 'TREE03')]
+
+    def _green_in_box(trs):
+        w8, h8, buf8, m8 = tr.render_true_map(
+            GAME, '', vfs=vfs, mp=_mp8, scale=1, overlays=None,
+            terrain_objs=trs, draw_overlays=False, draw_trees=bool(trs),
+            units=None, buildings=_bl8, draw_entities=True)
+        ox8, oy8 = m8['offset']
+        lv8 = int((_sub8.get((_bx, _by)) or (0, 0, 0))[2] or 0)
+        cx8 = 30 * (_bx - _by) - ox8
+        cy8 = 15 * (_bx + _by) + 30 - 15 * lv8 - 15 - oy8
+        n8 = 0
+        for yy in range(cy8 - 66, cy8 - 12):
+            for xx in range(cx8 - 55, cx8 + 55):
+                if 0 <= xx < w8 and 0 <= yy < h8:
+                    o8 = (yy * w8 + xx) * 3
+                    r8, g8, b8 = buf8[o8], buf8[o8 + 1], buf8[o8 + 2]
+                    if g8 > r8 + 18 and g8 > b8 + 18:
+                        n8 += 1
+        return n8
+
+    _g0 = _green_in_box(None)
+    _g1 = _green_in_box(_tr8)
+    ck(_g0 == 0, '不带树时碉堡上半区无绿色像素（基准，实际 %d）' % _g0)
+    ck(_g1 > 10,
+       '树 (by+1，s 更大) 在碉堡前面 ⇒ 树冠盖住碉堡上半区（绿像素 %d）' % _g1)
+
     print('\n结果：%d 通过 / %d 失败' % (len(OK), len(FAIL)))
     return 1 if FAIL else 0
 
