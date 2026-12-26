@@ -297,9 +297,12 @@ class MapViewPage(object):
             tk.Label(_tip, text='放置方式：触发法 / 事件 / 修旧楼 / 耗能开关',
                      bg=ui_theme.T['canvas'], fg=ui_theme.T['ink'],
                      font=(ui_theme.FONT_UI, 8)).pack()
-            _mb3.bind('<Enter>', lambda e: (_tip.deiconify(),
-                                             _tip.place(x=e.x_root + 10, y=e.y_root + 24)))
+            # ★Toplevel 是顶层窗口，不能 .place()（会抛 AttributeError），用 geometry 定位；
+            #   放按钮上方（y_root-28），避免挡住下方弹出的下拉菜单。
+            _mb3.bind('<Enter>', lambda e: (_tip.geometry('+%d+%d' % (e.x_root + 4, e.y_root - 28)),
+                                             _tip.deiconify()))
             _mb3.bind('<Leave>', lambda e: _tip.withdraw())
+            _mb3.bind('<Button-1>', lambda e: _tip.withdraw())
         except Exception:
             pass
 
