@@ -83,7 +83,52 @@ for title, body in sections:
         need = row.winfo_reqwidth()
         ck(need <= have, '[%s] 第 %d 行 %d ≤ %d（余 %d）'
            % (title, k + 1, need, have, have - need))
-ck(total_rows >= 7, '四张卡共 %d 行控件（原来 8 行散排）' % total_rows)
+ck(total_rows >= 6, '四张卡共 %d 行控件（★2026-12-26 压缩后 6 行；原来 8 行散排）' % total_rows)
+
+# ★★2026-12-26（玩家「菜单要缩小、地图显示要加大」）：
+#   「视图」区的「显示 / 定位」两行收进了**可折叠面板**「显示与定位 ▸」，
+#   「放置」区的「触发法 / 事件 / 修旧楼 / 耗能开关」收进了「方式 ▾」二级菜单。
+#   ⇒ 这两条断言改口径：① 折叠面板**默认收起**（省高度），
+#     ② 展开后所有控件仍在（功能没丢）。
+_pnl = None
+
+
+def _find_collapse(w, depth=0):
+    """在整棵控件树里找「显示与定位」折叠按钮（深度有限，防跑飞）。"""
+    global _pnl
+    if _pnl is not None or depth > 6:
+        return
+    try:
+        kids = w.winfo_children()
+    except Exception:
+        return
+    for c in kids:
+        try:
+            if c.winfo_class() == 'TButton' and str(c.cget('text')).startswith('显示与定位'):
+                _pnl = c
+                return
+        except Exception:
+            pass
+        _find_collapse(c, depth + 1)
+
+
+_find_collapse(page)
+ck(_pnl is not None, '有「显示与定位」折叠面板')
+if _pnl is not None:
+    ck(str(_pnl.cget('text')).endswith('▸'),
+       '折叠面板默认收起（▸）：%s' % str(_pnl.cget('text')))
+    # 展开后：定位行控件必须还在（app.mv_gx / _cb_mv_gwp / mv_center_sel 都得能用）
+    _pnl.invoke()
+    for _ in range(4):
+        app.update()
+    ck(str(_pnl.cget('text')).endswith('▾'),
+       '点开后变 ▾（展开）：%s' % str(_pnl.cget('text')))
+    ck(hasattr(app, 'mv_gx') and hasattr(app, 'mv_gy'), '展开后 X / Y 输入框还在')
+    ck(hasattr(app, '_cb_mv_gwp'), '展开后路径点下拉还在')
+    ck(hasattr(app, 'mv_center_sel'), '展开后「居中」还在')
+    _pnl.invoke()                       # 收回，保持默认状态
+    for _ in range(2):
+        app.update()
 
 # ── ③ 三个 ▾ 菜单都在，且项数对 ──
 menus = {}
@@ -100,9 +145,10 @@ for title, body in sections:
                 menus[label] = None
 # ★★§SOV13（2026-11-04 玩家：「路径点、单元标记、单位、树石这些选项，不用叠加，
 #   直接向右边排列显示」）⇒ 原来的「叠加 ▾」整个撤掉，4 个勾选摊平成一行。
-ck(set(menus) == {'更多 ▾', '修旧楼 ▾'},
-   '两个折叠菜单（叠加 ▾ 已摊平）：%s' % sorted(menus))
-for label, want in (('更多 ▾', 4), ('修旧楼 ▾', 3)):
+# ★2026-12-26：「修旧楼 ▾」并入「方式 ▾」（放置方式二级菜单）。
+ck(set(menus) == {'更多 ▾', '方式 ▾'},
+   '两个折叠菜单（叠加 ▾ 已摊平、修旧楼 ▾ 已并入方式 ▾）：%s' % sorted(menus))
+for label, want in (('更多 ▾', 4), ('方式 ▾', 6)):
     menu = menus.get(label)
     n = 0
     if menu is not None:

@@ -481,6 +481,60 @@ def note_box(parent, header=None, label='说明'):
     return box, btn
 
 
+def collapse_panel(parent, label, hint=''):
+    """可折叠面板：标题行常驻（占 1 行），内容区默认收起，点标题展开。
+
+    ★为什么要有（2026-12-26 玩家「菜单要缩小 / 分二级菜单、地图显示要加大」）：
+      地图页原有 4 个分区共 10 行控件，在 1280×820 窗口里吃掉 400px 高度，
+      画布只剩 194px —— 地图几乎看不见。纵向压无可压（再压就一行都放不下），
+      只能把**低频**控件收进可展开的面板：标题行一直可见，用到时点开。
+
+    返回 (outer, body)：内容往 `body` 里 pack；`outer` 本身占 1 行标题的高度。
+    """
+    outer = tk.Frame(parent, bg=T['surface'], bd=0, highlightthickness=0)
+    open_ = tk.BooleanVar(value=False)
+
+    head = tk.Frame(outer, bg=T['surface'])
+    head.pack(fill='x')
+
+    body = tk.Frame(outer, bg=T['surface'])
+
+    # ★按钮用主色（Ghost.TButton 的 ink_2 太淡，玩家看不出能点）⇒ 自成一套样式：
+    #   收起时是「细边框 + 主色文字」，展开时边框转深。
+    st = ttk.Style(outer)
+    try:
+        st.configure('Collapse.TButton', width=0, padding=(8, 2), borderwidth=1,
+                     relief='solid', background=T['surface'], foreground=T['ink'],
+                     bordercolor=T['line'])
+        st.map('Collapse.TButton',
+               background=[('active', T['surface_3'])],
+               foreground=[('active', T['ink'])],
+               bordercolor=[('active', T['line_soft'])])
+    except Exception:
+        pass
+
+    btn = ttk.Button(head, text='%s ▸' % label, style='Collapse.TButton')
+    btn.pack(side='left')
+    tk.Label(head, text=hint, bg=T['surface'], fg=T['muted_soft'],
+             font=(FONT_UI, 8), anchor='w').pack(side='left', padx=(6, 0))
+    # 尾部插槽：调用方可以把常驻控件（如下拉框）挂到标题行右边，不额外占高度
+    tail = tk.Frame(head, bg=T['surface'])
+    tail.pack(side='left', fill='x', expand=True)
+
+    def _toggle():
+        open_.set(not open_.get())
+        if open_.get():
+            # body 排在 head 之后（outer 里 head 先 pack，body 后 pack 自然在其下）
+            body.pack(fill='x', pady=(3, 0))
+            btn.config(text='%s ▾' % label)
+        else:
+            body.pack_forget()
+            btn.config(text='%s ▸' % label)
+
+    btn.config(command=_toggle)
+    return outer, body, tail
+
+
 def card(parent, title=None, pad=12):
     """白面卡片：1px 边框，可选标题行。返回 (外框, 内容区)。"""
     outer = tk.Frame(parent, bg=T['line'], bd=0, highlightthickness=0)

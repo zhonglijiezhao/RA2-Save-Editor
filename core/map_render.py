@@ -215,7 +215,8 @@ def parse_map(path, use_cache=True):
                                 'x': int(f[3]), 'y': int(f[4]), 'tag': f[6]})
             except Exception:
                 _swallow()
-    _out = {'path': path, 'size': size, 'theater': theater, 'terrain': terrain,
+    _out = {'path': path, 'size': size, 'decl_size': size, 'theater': theater,
+            'terrain': terrain,
             'has_terrain': bool(terrain), 'structures': structs, 'info': info,
             'name': name}
     if _key is not None:

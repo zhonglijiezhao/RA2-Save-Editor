@@ -7,7 +7,7 @@
 - 平台：Windows（Python + tkinter，纯标准库，**不需要装任何第三方库**）
 - 语言：界面与文档为中文
 - 许可：**MIT**（见 [LICENSE](LICENSE)；游戏素材声明见 [NOTICE.md](NOTICE.md)）
-- 当前版本：**v1.9.5**（内部构建 `p493`）
+- 当前版本：**v1.9.5**（内部构建 `p501`）
 - **下载（最新）**：https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/latest
 - 本版直达：[v1.9.5](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/tag/v1.9.5)
 

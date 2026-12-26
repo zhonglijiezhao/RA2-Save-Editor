@@ -188,9 +188,11 @@ app.update()
 before = view_center_cell(app)
 # ★2026-11-07：缩放现在走 130ms 合并重绘（连点只画最后一帧）。这份老自检
 #   没有跑主循环，定时器不会触发 ⇒ 这里把「延迟重绘」换成同步重绘，测的仍是锚点。
-def _sync_render(anchor=None, delay=130):
+def _sync_render(anchor=None, delay=130, keep=None):
     app.mv_render()
-    if anchor:
+    if keep:
+        app._mv_keep_spot(*keep)
+    elif anchor:
         app._mv_center_on(*anchor)
 app._mv_schedule_render = _sync_render
 app.mv_zoom(1)

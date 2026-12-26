@@ -158,8 +158,9 @@ spec.loader.exec_module(m)
 app = m.App()
 app.withdraw()
 app._set_doc(SaveDoc(SAV))
-chk(hasattr(app, 'mv_src_save') and app.mv_src_save.get() is False,
-    '勾选框「地形取自存档」存在且默认关', getattr(app, 'mv_src_save', None))
+chk(hasattr(app, 'mv_src_save') and app.mv_src_save.get() is True,
+    '「地形数据源」默认存档（mv_src_save 默认 True，2026-12-26 起）', getattr(app, 'mv_src_save', None))
+app.mv_terr_src.set('地图')          # 显式切到「地图」档，验证地图路径仍可用
 app.mv_load(MAP)
 chk((app.mv_state or {}).get('src') == 'map', '不勾时用地图（src=%r）' % (app.mv_state or {}).get('src'),
     (app.mv_state or {}).get('src'))
@@ -184,7 +185,9 @@ st = app.mv_state or {}
 chk(st.get('src') == 'save', '★地图读不到时自动回退到存档地形（src=%r）' % st.get('src'), st.get('src'))
 chk(len(app.mv_canvas.find_all()) > 0, '回退后仍然画出了地形（%d 图元）' % len(app.mv_canvas.find_all()),
     len(app.mv_canvas.find_all()))
-chk('地形取自' in app.mv_lbl.cget('text'), '标题栏写明「地形取自存档」', app.mv_lbl.cget('text')[:60])
+# ★2026-12-26：卡内 mv_lbl 已缩成「文件名 ✓/⚠」，「地形取自…」搬进 _map_full_text（状态栏）
+chk('地形取自' in getattr(app, '_map_full_text', ''), '完整状态写明「地形取自存档」',
+    getattr(app, '_map_full_text', '')[:60])
 
 print('-' * 72)
 print('§278/§279 存档地形：PASS %d / FAIL %d' % (OK, FAIL))

@@ -68,7 +68,8 @@ class MapViewPage(object):
                   text='定位：「X / Y」填格子坐标 → 「跳到格」；「路径点」填号（或从下拉选）→ 「跳到点」。'
                        '两者都会选中那一格并把视图居中（贴边的格子只能贴边，滚不到正中）。'
                        '反向也通：在地图上点任意一格，坐标会回填到 X / Y，改完再点「跳到格」；'
-                       '拖远了点「居中选中」回到当前格。缩放以视口中心为锚点，不会一缩放就漂回左上。\n'
+                       '拖远了点「居中选中」回到当前格。缩放以视口中心为锚点，不会一缩放就漂回左上。'
+                       '滚轮直接缩放（以指针所在格为锚点），右键按住拖动平移画面。\n'
                        '✏ 写到 X/Y：把「路径点」框里那号路径点**改到** X / Y 的坐标 —— 只写存档'
                        '（原地 4 字节、长度不变、可再改回来），.map 一律不动。'
                        '改完若地图 [Waypoints] 里同号在别处，图上会在**存档实际位置**多画一个橙圈，'
@@ -115,35 +116,24 @@ class MapViewPage(object):
         r.pack(fill='x')
         ttk.Button(r, text='选择地图…', command=self.mv_choose).pack(side='left')
         ttk.Button(r, text='自动匹配', command=self.mv_auto).pack(side='left', padx=(PAD, 0))
-        ttk.Button(r, text='🗺 用地编打开', command=self.fa2_open).pack(side='left', padx=(PAD, 0))
+        # ★2026-12-26（玩家：「用地编打开这个选项 删除」）：按钮已移除
+        #   （fa2_open/_fa2_launcher 方法链保留，以后想恢复直接再 pack 一个按钮）。
         ttk.Button(r, text='备份存档', command=self.mv_backup).pack(side='left', padx=(PAD, 0))
-        self.mv_lbl = ttk.Label(r, text='未加载地图', style=MU)
-        self.mv_lbl.pack(side='left', padx=(8, 0))
-
-        r = ttk.Frame(b1, style=SUF)
-        r.pack(fill='x', pady=(6, 0))
-        ttk.Label(r, text='地形数据源', style=LB).pack(side='left')
-        # ★★§280：地图（默认）／地图+存档补格／存档
-        self.mv_terr_src = tk.StringVar(value='地图')
-        ttk.Combobox(r, textvariable=self.mv_terr_src, width=12, state='readonly',
-                     values=('地图', '地图+存档补格', '存档')).pack(side='left', padx=(6, 0))
-        self.mv_terr_src.trace_add('write', self._mv_on_terr_src)
-        # ★§285：tile 索引按剧场取色，而存档里没有剧场字段（搜 TEMPERATE/URBAN/SNOW/
-        #   Theater/[Basic] 全无）⇒ 有 .MAP 用地图 [Basic] Theater，没有就靠这个下拉。
-        #   只影响**配色**：格子归属、层高、选位、放建筑都不看剧场。
-        ttk.Label(r, text='剧场', style=LB).pack(side='left', padx=(12, 0))
+        # ★2026-12-26（玩家「菜单要缩小、地图显示要加大」）：地形数据源 / 剧场
+        #   原来独占一行 ⇒ **挪到「视图」区第二行**（那行只占 316/628，放得下；
+        #   语义也更对：它俩是渲染参数，属于视图）。
+        #   ★★§280：地图／地图+存档补格／存档
+        #   ★2026-12-26（玩家定）：**默认「存档」**（运行时真实地形，读档后的改动都在）。
+        #   有 .MAP 时剧场仍按 .MAP 的 [Basic] Theater（存档里没有剧场字段，真图 TMP 靠它选文件）。
+        self.mv_terr_src = tk.StringVar(value='存档')
         self.mv_theater_var = tk.StringVar(value='TEMPERATE')
-        self._cb_theater = ttk.Combobox(
-            r, textvariable=self.mv_theater_var, width=10, state='readonly',
-            values=('TEMPERATE', 'SNOW', 'URBAN', 'NEWURBAN', 'DESERT', 'LUNAR'))
-        self._cb_theater.pack(side='left', padx=(6, 0))
-        self._cb_theater.bind('<<ComboboxSelected>>', lambda e: self._mv_on_theater())
-        self.lbl_terr_hint = ttk.Label(
-            r, text='没 .MAP 时地形取自存档；剧场只影响配色',
-            style=MU, font=SM)
-        self.lbl_terr_hint.pack(side='left', padx=(10, 0))
+        # 地图状态（自检断言 app.mv_lbl 文本里有「存档」/「地图」）
+        # ★2026-12-26（玩家「全屏下菜单向右排列」）：状态靠行尾（side='right'），
+        #   全屏时左边是操作按钮、右边是地图状态，不留一大块空白。
+        self.mv_lbl = ttk.Label(r, text='未加载地图', style=MU)
+        self.mv_lbl.pack(side='right', padx=(8, 0))
         # 兼容旧代码/自检：`mv_src_save` 由下拉派生（True ⇔ 档位 = "存档"），不再单独占界面
-        self.mv_src_save = tk.BooleanVar(value=False)
+        self.mv_src_save = tk.BooleanVar(value=True)
         self.mv_src_save.trace_add('write', self._mv_on_src_save)
 
         # ── ② 视图：缩放 ＋ 叠加开关（低频三个收进「叠加 ▾」，勾选状态照样看得见）──
@@ -164,25 +154,59 @@ class MapViewPage(object):
         self.mv_ovl = tk.BooleanVar(value=True)
         ttk.Checkbutton(r, text='覆盖物', variable=self.mv_ovl, command=self.mv_render,
                         style='Surface.TCheckbutton').pack(side='left', padx=(8, 0))
-        ttk.Button(r, text='重绘', command=self.mv_render).pack(side='left', padx=(10, 0))
+        # ★2026-12-26（玩家「向地编中看齐」）：真实地形（TMP）—— 用游戏/地编同一套
+        #   素材（theater ini + TMP + 调色板）按 2:1 等距真图绘制（core/tile_render.py）。
+        #   只有「原始」方向有意义（真图自带 60×30 菱形）；勾选时自动切回原始方向。
+        #   ★§289 布局约束：这一行已经很挤（缩放/网格/覆盖物/重绘/方向），加这个勾选框
+        #     会把整行撑到 632px > 卡片 628px ⇒ 右缘被裁。故间距收紧、文字缩为「真地形」。
+        self.mv_true = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r, text='真地形', variable=self.mv_true, command=self._mv_on_true,
+                        style='Surface.TCheckbutton').pack(side='left', padx=(4, 0))
+        # ★2026-12-26（玩家「全屏下菜单向右排列」）：重绘 / 方向 是低频渲染参数，
+        #   挪到**行尾靠右**（side='right'，从右往左依次：方向下拉、方向、重绘），
+        #   全屏时这一行不再右半边全空。
+        ttk.Button(r, text='重绘', command=self.mv_render).pack(side='right', padx=(10, 0))
         # ★★2026-11-07（玩家：「地图的显示方式 能不能向左旋转90度 更符合观感」）：
         #   存档地形是**等距坐标**（0..2W × 0..2H 的菱形空间），按直角坐标画出来就是一整块
         #   斜 45° 的菱形。给四个方向让人自己挑"看着顺"的那个（默认左旋 90°）。
         #   旋转**只影响显示**：点格子、定位、写盘用的永远是存档原始坐标。
         self.mv_rot_kind = tk.IntVar(value=4)          # 4 = 俯视（展开），玩家 2026-11-07 要的
-        ttk.Label(r, text='方向', style=LB).pack(side='left', padx=(16, 0))
+        ttk.Label(r, text='方向', style=LB).pack(side='right', padx=(0, 4))
         self._cb_mv_rot = ttk.Combobox(
             r, width=11, state='readonly',
             values=['俯视（展开）', '原始（菱形）', '左旋 90°', '转 180°', '右旋 90°'])
         self._cb_mv_rot.current(0)
-        self._cb_mv_rot.pack(side='left', padx=(4, 0))
+        self._cb_mv_rot.pack(side='right', padx=(0, 6))
         self._cb_mv_rot.bind('<<ComboboxSelected>>', self._mv_on_rot_cb)
 
         # ★★§SOV13（2026-11-04 玩家：「路径点、单元标记、单位、树石这些选项，不用叠加，
         #   直接向右边排列显示」）⇒ 原来收在「叠加 ▾」里的 4 个勾选**摊平成一行**，
         #   CellTag 相关的两个命令也摆在这一行右边（勾选与操作放一起更好找）。
-        r = ttk.Frame(b2, style=SUF)
-        r.pack(fill='x', pady=(4, 0))
+        # ★2026-12-26（玩家「菜单要缩小、地图显示要加大」）：这两行（显示 / 定位）
+        #   收进**可折叠面板**「显示与定位 ▸」—— 标题行常驻、点开才展开。
+        #   控件对象全部保留（自检直接访问 app.mv_gx / app._cb_mv_gwp 等），
+        #   只是默认不占高度：原来 3 行 → 现在 1 行，画布能多拿 ~90px。
+        _pnl, _pbody, _ptail = ui_theme.collapse_panel(
+            b2, '显示与定位', '路径点/单元标记/单位/树石 · 跳到格/跳到点')
+        _pnl.pack(fill='x', pady=(4, 0))
+
+        # ★2026-12-26：地形数据源 / 剧场 从「地图」区挪到**折叠面板的标题行右侧**
+        #   （tail 槽）—— 两个下拉常驻可见，但**不额外占一行高度**。
+        #   语义也更对：它俩是渲染参数（跟缩放/方向同属「视图」）。
+        #   ★2026-12-26（玩家「全屏下菜单向右排列」）：挂到标题行**最右端**
+        #     （side='right'，从右往左：剧场下拉、剧场、地形数据源）。
+        self._cb_theater = ttk.Combobox(
+            _ptail, textvariable=self.mv_theater_var, width=9, state='readonly',
+            values=('TEMPERATE', 'SNOW', 'URBAN', 'NEWURBAN', 'DESERT', 'LUNAR'))
+        self._cb_theater.pack(side='right', padx=(0, 6))
+        self._cb_theater.bind('<<ComboboxSelected>>', lambda e: self._mv_on_theater())
+        ttk.Label(_ptail, text='剧场', style=MU, font=SM).pack(side='right', padx=(0, 4))
+        ttk.Combobox(_ptail, textvariable=self.mv_terr_src, width=12, state='readonly',
+                     values=('地图', '地图+存档补格', '存档')).pack(side='right', padx=(0, 10))
+        self.mv_terr_src.trace_add('write', self._mv_on_terr_src)
+
+        r = ttk.Frame(_pbody, style=SUF)
+        r.pack(fill='x')
         ttk.Label(r, text='显示', style=LB).pack(side='left')
         self.mv_wp = tk.BooleanVar(value=True)
         ttk.Checkbutton(r, text='路径点', variable=self.mv_wp, command=self.mv_render,
@@ -197,7 +221,10 @@ class MapViewPage(object):
                         command=self._mv_toggle_units,
                         style='Surface.TCheckbutton').pack(side='left', padx=(10, 0))
         self.mv_terr = tk.BooleanVar(value=False)
-        ttk.Checkbutton(r, text='树/石', variable=self.mv_terr, command=self.mv_render,
+        # ★2026-12-26：普通色块图默认不画树圆点（不变）；真图默认把树/石 SHP 画出来，
+        #   玩家手动取消过一次「树/石」后才按勾选状态走（`_mv_tree_on` 判定）。
+        self._mv_terr_explicit = False
+        ttk.Checkbutton(r, text='树/石', variable=self.mv_terr, command=self._mv_on_terr_toggle,
                         style='Surface.TCheckbutton').pack(side='left', padx=(10, 0))
         ttk.Button(r, text='📋 列出标记…',
                    command=self.mv_list_markers).pack(side='left', padx=(14, 0))
@@ -207,7 +234,8 @@ class MapViewPage(object):
         # ★§SOV11（2026-11-04 玩家要求）：地图动辄 1024×1024，靠拖滚动条找一格太费劲
         #   ⇒ 加一行「定位」：填 (x,y) 或路径点号，选中那一格并**把视图居中**到它；
         #   反方向也给：点地图任意格 ⇒ 坐标回填到这两个框里（可微调后再跳）。
-        r = ttk.Frame(b2, style=SUF)
+        # ★2026-12-26：并入上面的「显示与定位」折叠面板（默认收起）。
+        r = ttk.Frame(_pbody, style=SUF)
         r.pack(fill='x', pady=(4, 0))
         ttk.Label(r, text='定位', style=LB).pack(side='left')
         ttk.Label(r, text='X', style=MU, font=SM).pack(side='left', padx=(6, 0))
@@ -262,6 +290,28 @@ class MapViewPage(object):
                    command=self.mv_delete).pack(side='left', padx=(4, 0))
         ttk.Button(r, text='改所属方',
                    command=self.mv_set_owner).pack(side='left', padx=(4, 0))
+        # ★2026-12-26（玩家「菜单要缩小、地图显示要加大」）：触发法 / 事件 / 修旧楼 / 耗能开关
+        #   都是**低频参数**（默认不用改），原来占 2 行整 ⇒ 收进一个「放置方式 ▾」二级菜单。
+        #   菜单按钮挂在**建筑行**末尾（那行 570/628，放得下）⇒ 「放置」区少一整行。
+        #   ⚠ tk.Menu 里要用 tk.Checkbutton（ttk 的勾选在 tk.Menu 里点不动）。
+        #   ★§289 布局约束：建筑行 628px 是硬上限 ⇒ 菜单按钮文案压到 4 字（「放置方式」会超 24px）。
+        #     鼠标悬停有提示文字（tooltip），点开菜单第一项也写着「触发法」。
+        _mb3 = ttk.Menubutton(r, text='方式 ▾', style='Ghost.TButton')
+        _m3 = tk.Menu(_mb3, tearoff=0)
+        # ★2026-12-26（玩家「全屏下菜单向右排列」）：低频菜单按钮靠行尾
+        _mb3.pack(side='right', padx=(6, 0))
+        try:
+            _tip = tk.Toplevel(_mb3)
+            _tip.withdraw()
+            _tip.overrideredirect(True)
+            tk.Label(_tip, text='放置方式：触发法 / 事件 / 修旧楼 / 耗能开关',
+                     bg=ui_theme.T['canvas'], fg=ui_theme.T['ink'],
+                     font=(ui_theme.FONT_UI, 8)).pack()
+            _mb3.bind('<Enter>', lambda e: (_tip.deiconify(),
+                                             _tip.place(x=e.x_root + 10, y=e.y_root + 24)))
+            _mb3.bind('<Leave>', lambda e: _tip.withdraw())
+        except Exception:
+            pass
 
         r = ttk.Frame(b3, style=SUF)
         r.pack(fill='x', pady=(4, 0))
@@ -295,48 +345,39 @@ class MapViewPage(object):
         _m.add_command(label='📚 学习模板（从本档学）', command=self.mv_learn_sig)
         _m.add_command(label='模板库…', command=self.mv_show_sig)
         _m.add_command(label='规则目录…', command=self.mv_pick_rules)
+        # ★2026-12-26（玩家「全屏下菜单向右排列」）：低频菜单按钮靠行尾
         _mb['menu'] = _m
-        _mb.pack(side='left', padx=(5, 0))
+        _mb.pack(side='right', padx=(5, 0))
 
-        r = ttk.Frame(b3, style=SUF)
-        r.pack(fill='x', pady=(4, 0))
         # ★2026-10-17 玩家定案：放置建筑默认走**触发法**（引擎自己造 ⇒ 有动画、模型完整、
         #   不可建地形会被拒）；★2026-10-21 不勾=直接落成也已游戏内验收。
+        #   （菜单本体在上面的建筑行末尾；这里只是把控件对象建出来）
         self.mv_via = tk.BooleanVar(value=True)
-        ttk.Checkbutton(r, text='⚡ 触发法（引擎自己造）', variable=self.mv_via,
-                        style='Surface.TCheckbutton').pack(side='left')
-        ttk.Label(r, text='事件', style=LB).pack(side='left', padx=(8, 0))
-        self.mv_ev = ttk.Combobox(r, width=13, state='readonly',
+        _via_chk = tk.Checkbutton(_m3, text='⚡ 触发法（引擎自己造）',
+                                  variable=self.mv_via, onvalue=True, offvalue=False)
+        _via_chk.pack()
+        _m3.add_separator()
+        # 事件下拉：菜单里放一排「流逝时间 1 秒 / 任何事件(立即) / 流逝时间 5 秒」单选命令
+        _ev_holder = tk.Frame(_m3, bg=ui_theme.T['surface'])
+        _ev_holder.pack(fill='x')
+        ttk.Label(_ev_holder, text='事件：', style='Muted.TLabel').pack(side='left', padx=(6, 2))
+        self.mv_ev = ttk.Combobox(_ev_holder, width=13, state='readonly',
                                   values=('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'))
         self.mv_ev.current(0)                       # ★默认 1 秒：实测唯一稳的那条
-        self.mv_ev.pack(side='left', padx=(5, 0))
+        self.mv_ev.pack(side='left')
+        _m3.add_separator()
         # ★2026-10-22 §169/§183：修旧楼（放置时已自动播建造动画，这里只修"旧楼"）
-        _mb2 = ttk.Menubutton(r, text='修旧楼 ▾', style='Ghost.TButton')
-        _m2 = tk.Menu(_mb2, tearoff=0)
-        _m2.add_command(label='⏩ 修成完成态（选中格）', command=self.mv_fix_anim)
-        _m2.add_command(label='🔍 扫描全档卡住的建筑', command=self.mv_scan_anim)
-        _m2.add_command(label='✨ 补齐建筑动画(anim)', command=self.mv_add_anim)
-        _mb2['menu'] = _m2
-        _mb2.pack(side='left', padx=(10, 0))
-        ttk.Label(r, text='勾 = 引擎造 / 不勾 = 直接落成',
-                  style=MU, font=SM).pack(side='left', padx=(10, 0))
-
+        _m3.add_command(label='⏩ 修成完成态（选中格）', command=self.mv_fix_anim)
+        _m3.add_command(label='🔍 扫描全档卡住的建筑', command=self.mv_scan_anim)
+        _m3.add_command(label='✨ 补齐建筑动画(anim)', command=self.mv_add_anim)
+        _m3.add_separator()
         # ── ★2026-11-17：建筑「耗能/工作」（= 地编建筑选项的 POWERED_ON）──
         #   0 = 这栋不能生产单位、不能用武器、不播工作动画（发电建筑照样发电）。
         #   写完要**另存**才生效；引擎会按电力重算，所以三字节必须一起写（见 core 注释）。
-        r = ttk.Frame(b3, style=SUF)
-        r.pack(fill='x', pady=(4, 0))
-        ttk.Label(r, text='开关', style=LB).pack(side='left')
-        self.mv_power_lbl = ttk.Label(r, text='（先在地图上选中一栋建筑）', style=MU)
-        self.mv_power_lbl.pack(side='left', padx=(6, 0))
-        ttk.Button(r, text='⚡ 通电', width=8,
-                   command=lambda: self.mv_set_power(True)).pack(side='left', padx=(8, 0))
-        ttk.Button(r, text='⛔ 断电', width=8,
-                   command=lambda: self.mv_set_power(False)).pack(side='left', padx=(4, 0))
-        ttk.Button(r, text='🔍 扫描全档断电',
-                   command=self.mv_scan_power).pack(side='left', padx=(8, 0))
-        ttk.Label(r, text='= 地编「耗能/工作」',
-                  style=MU, font=SM).pack(side='left', padx=(8, 0))
+        _m3.add_command(label='⚡ 通电（选中格）', command=lambda: self.mv_set_power(True))
+        _m3.add_command(label='⛔ 断电（选中格）', command=lambda: self.mv_set_power(False))
+        _m3.add_command(label='🔍 扫描全档断电', command=self.mv_scan_power)
+        _mb3['menu'] = _m3
 
         # ── ④ 选中格：单位级操作（按格，不做框选）★§268 ──
         _s, b4 = ui_theme.section(f, '选中格', '单位操作')
@@ -353,7 +394,8 @@ class MapViewPage(object):
                    command=self.mv_delete_units).pack(side='left', padx=(PAD, 0))
         self.mv_clip = None
         self.mv_clip_lbl = ttk.Label(r, text='剪贴板：空', style=MU)
-        self.mv_clip_lbl.pack(side='left', padx=(10, 0))
+        # ★2026-12-26（玩家「全屏下菜单向右排列」）：剪贴板状态靠行尾
+        self.mv_clip_lbl.pack(side='right', padx=(10, 0))
 
         cw = ttk.Frame(f)
         cw.pack(fill='both', expand=True, pady=(6, 4))
@@ -370,10 +412,24 @@ class MapViewPage(object):
         cw.rowconfigure(0, weight=1)
         cw.columnconfigure(0, weight=1)
         self.mv_canvas.bind('<Button-1>', self.mv_click)
+        # ★2026-12-25（玩家要求）：鼠标滚轮缩放地图 + 右键拖动平移画面
+        self.mv_canvas.bind('<MouseWheel>', self._mv_wheel)      # Windows / macOS
+        self.mv_canvas.bind('<Button-4>', self._mv_wheel)        # X11 上滚
+        self.mv_canvas.bind('<Button-5>', self._mv_wheel)        # X11 下滚
+        self.mv_canvas.bind('<ButtonPress-3>', self._mv_drag_start)
+        self.mv_canvas.bind('<B3-Motion>', self._mv_drag_move)
+        self.mv_canvas.bind('<ButtonRelease-3>', self._mv_drag_end)
 
         self.mv_info = ttk.Label(f, text='', foreground=ui_theme.T['ink'], justify='left',
                                  wraplength=700)   # ★§289：原来 980 > 工作区 722 ⇒ 被裁
         self.mv_info.pack(anchor='w')
+        # ★2026-12-26（玩家「菜单要缩小、地图显示要加大」）：耗能/工作状态标签
+        #   原来在「放置」区建筑行里（文案可长达 60 字，如「发电建筑（不适用）· 残兵约 N」），
+        #   那一行只有 628px ⇒ 必然撑爆 ⇒ **移到画布下方的信息栏**（宽 700px，放得下）。
+        #   控件名不变（mv_power_lbl），_ui_ev387_power 的断言照旧成立。
+        self.mv_power_lbl = ttk.Label(f, text='', style=MU, anchor='w',
+                                      justify='left', wraplength=700)
+        self.mv_power_lbl.pack(anchor='w', pady=(2, 0))
         self.mv_state = {'mp': None, 'ok': False, 'scale': 8, 'img': None,
                          'blds': [], 'occ': {}, 'sel': None, 'path': None,
                          'gdata': None, 'wpdata': None, 'udata': None,
@@ -505,7 +561,9 @@ class MapViewPage(object):
         st['map_err'] = None
         mode = self._mv_terr_mode()          # 'map' / 'merge' / 'save'
         theater = None
-        if mode != 'save':
+        # ★「有地图当然更好」（2026-12-26）：即使地形走「存档」档，有 .MAP 也读它的
+        #   [Basic] Theater —— 存档里没有剧场字段；剧场选错 ⇒ 真图 TMP 后缀/取色全错。
+        if path:
             try:
                 import map_render as _mr0
                 theater = _mr0.parse_map(path).get('theater')
@@ -654,6 +712,47 @@ class MapViewPage(object):
         st['dims'] = (max(16, min(W, 512)), max(16, min(H, 512)))
         return st['dims']
 
+    def _mv_canv_dims(self):
+        """**画布格数**（= 画布上真正画出来的格数），不是菱形空间格数、也不是像素数。
+
+        ★2026-12-26（玩家「地图显示要加大」）：`_mv_dims()` 给的是**菱形坐标空间**
+          的格数 (408,408)（0..2W-1 × 0..2H-1），但俯视展开后只占 201×201 格
+          ⇒ 用前者算缩放会把地图缩得只剩画布的 46%×58%。
+          ⚠ st['canv'] 存的是**像素**尺寸（render_rgb 返回值）⇒ 要除回格数。
+          口径必须与 `_mv_render` 一致：旋转 90°/270° 时宽高互换。
+        """
+        st = getattr(self, 'mv_state', None) or {}
+        cv = st.get('canv')
+        if cv:
+            # ★render_rgb 返回的 W,H 就是**格数**（像素尺寸在 meta['px'] 里）⇒ 不用换算
+            if self._mv_rot_kind_now() in (1, 3):
+                return int(cv[1]), int(cv[0])
+            return int(cv[0]), int(cv[1])
+
+    def _mv_fit_scale_for(self):
+        """按当前画布尺寸算出「地图填满窗口」的 scale（不改动状态，只返回数字）。
+
+        ★2026-12-26（玩家「地图显示要加大」）：
+          口径必须与 `_mv_render` 完全一致，否则算出来的 scale 与渲染出来的尺寸对不上：
+            显示像素宽 = 格数 × scale × xscale（俯视 xscale=2 ⇒ 一格 2:1 扁格）
+            显示像素高 = 格数 × scale
+          规则 = **横向填满**（可以纵向溢出一点，滚动条本来就有）：
+            宽：格数 × s × xscale ≤ 画布宽（+2% 余量）
+            高：格数 × s ≤ 画布高 × 1.30（纵向最多溢出 30%，再多就不好看了）
+        """
+        st = getattr(self, 'mv_state', None) or {}
+        cw = max(self.mv_canvas.winfo_width(), 400)
+        ch = max(self.mv_canvas.winfo_height(), 300)
+        W, H = self._mv_canv_dims()
+        _xs = max(1, self._mv_xscale())
+        _s = 1
+        for s in range(1, 25):
+            if W * s * _xs <= cw * 1.02 and H * s <= ch * 1.30:
+                _s = s
+            else:
+                break
+        return _s
+
     def _mv_grid_data(self):
         """无地图模式要画的东西（建筑/单位/路径点）—— 算一次缓存，别每次点都重扫。"""
         st = self.mv_state
@@ -720,6 +819,8 @@ class MapViewPage(object):
             · 灰空心圈 + 灰号 = **只有地图有、存档里没有**的号（填参数时看着有，引擎未必认）。
         """
         st = self.mv_state
+        if self._mv_tm_on():
+            return self._mv_tm_draw_waypoints(c)
         s = max(1, int(st.get('scale') or 8))
         sx = s * self._mv_xscale()
         W, H = self._mv_disp_size()          # ★2026-11-07 旋转：按显示空间判边界
@@ -788,6 +889,8 @@ class MapViewPage(object):
 
     def _mv_draw_markers(self, c):
         """画 CellTag 的挂接点（单元标记）。返回画了几个。"""
+        if self._mv_tm_on():
+            return self._mv_tm_draw_markers(c)
         try:
             if not (hasattr(self, 'mv_marks') and bool(self.mv_marks.get())):
                 return 0
@@ -1000,6 +1103,21 @@ class MapViewPage(object):
     # ---------------- 地形来源（§280） ----------------
     TERR_SRC_MODES = ('地图', '地图+存档补格', '存档')
 
+    def _mv_on_terr_toggle(self):
+        """「树/石」勾选回调：记住玩家动过手，再重绘。"""
+        self._mv_terr_explicit = True
+        self.mv_render()
+
+    def _mv_tree_on(self):
+        """树/石是否要画：普通色块图按勾选；真图默认画（除非玩家手动取消过「树/石」）。"""
+        try:
+            on = bool(self.mv_terr.get())
+        except Exception:
+            on = False
+        if self._mv_tm_on():
+            return bool(on or not getattr(self, '_mv_terr_explicit', False))
+        return on
+
     def _mv_terr_mode(self):
         """当前地形来源档位 → `'map'` / `'merge'` / `'save'`（控件不在时按"地图"）。"""
         try:
@@ -1144,6 +1262,8 @@ class MapViewPage(object):
         """
         if not (self.mv_terr.get() if hasattr(self, 'mv_terr') else False):
             return 0
+        if self._mv_tm_on():
+            return self._mv_tm_draw_terrain(c)
         st = self.mv_state
         s = int(st.get('scale') or 8)
         sx = s * self._mv_xscale()
@@ -1184,6 +1304,8 @@ class MapViewPage(object):
           按玩家"编号别猜"的一贯要求，这里只标位置，不猜阵营。
         """
         st = self.mv_state
+        if self._mv_tm_on():
+            return self._mv_tm_draw_units(c)
         s = int(st.get('scale') or 8)
         sx = s * self._mv_xscale()
         if s < 5:                      # 5 倍以下方块会盖住邻格，看不出东西
@@ -1241,6 +1363,7 @@ class MapViewPage(object):
         st['canv'] = (int(W), int(H))       # ★§SOV11：网格模式的画布格子数
         s = max(2, int(st.get('scale') or 8))
         st['scale'] = s
+        st['canv_scale'] = int(s)           # ★2026-12-26：记渲染时的 scale（配套 canv 用）
         bld, unit, wp = self._mv_grid_data()
         c.delete('all')
         c.configure(scrollregion=(0, 0, W * s, H * s))
@@ -1351,6 +1474,8 @@ class MapViewPage(object):
         """
         if not (self.mv_ovl.get() if hasattr(self, 'mv_ovl') else True):
             return 0
+        if self._mv_tm_on():
+            return self._mv_tm_draw_overlays(c)
         st = self.mv_state
         s = int(st.get('scale') or 8)
         sx = s * self._mv_xscale()
@@ -1396,6 +1521,22 @@ class MapViewPage(object):
             if self.doc:
                 self._mv_grid_safe()
             return
+        # ★2026-12-26：真实地形（TMP）视图走独立渲染（真 TMP 贴图 + 2:1 等距）；
+        #   失败就自动退掉开关、继续走下面的示意色块，保证不会黑屏。
+        if self._mv_tm_on():
+            try:
+                self._mv_render_true()
+            except Exception as _e_tm:
+                try:
+                    self.mv_true.set(False)
+                except Exception:
+                    _swallow()
+                try:
+                    self.status.set('真实地形渲染失败：%s —— 已退回示意色块' % _e_tm)
+                except Exception:
+                    _swallow()
+            else:
+                return
         # ★★§SOV11：选中格**不再烘焙进位图**（原来每次点格子都要整图重渲染：
         #   509×493 @10 倍 = 2.5 秒）。现在选中框是画布图元，点选/跳转只更新这一层。
         # ★2026-11-07 旋转：先按**原始**数据算出坐标空间 W0×H0（`_mv_cell` 靠它做映射），
@@ -1418,6 +1559,9 @@ class MapViewPage(object):
                                         sel=None, grid=bool(self.mv_grid.get()),
                                         xscale=self._mv_xscale())
         st['canv'] = (int(W), int(H))       # ★§SOV11：居中/越界要用**这块画布**的格子数
+        # ★2026-12-26：记下**渲染时用的 scale** —— canv 是像素，
+        #   要除回格数必须用同一个 scale（用当前 scale 会算错）。
+        st['canv_scale'] = int(st.get('scale') or 1)
         # ★2026-11-07：PNG 用 level=1 —— 大图（20 倍 = 6180 万像素）压缩从 0.84s 降到 0.37s，
         #   体积 1.2MB→3.4MB 只多占几兆内存，玩家体感是"少等半秒"。
         png = mr.to_png(meta['px'][0], meta['px'][1], buf, level=1)
@@ -1471,12 +1615,430 @@ class MapViewPage(object):
         except Exception:
             _swallow()
 
+    # ====================================================================== #
+    #  ★2026-12-26 真实地形（TMP）视图 —— 向地编看齐
+    #    core/tile_render.py 负责：westwood_pad+crc32 查 MIX → ra2md.mix/localmd.mix
+    #    的 temperatmd.ini（tile_id → `{FileName}{NN}.tem`）→ isotemp/isotemmd.mix 取
+    #    TMP → 菱形解包（无 RLE）+ isotem.pal 上色 → 2:1 等距（60×30 tile）拼图。
+    #    这里只管「画到画布上 + 叠加层的像素坐标 + 点选/居中/缩放锚点」。
+    #    ★只在「原始」方向用：真图自带等距几何，旋转/俯视都是另一种画法，不混用。
+    # ====================================================================== #
+    def _mv_tm_on(self):
+        """真实地形模式是否生效（开关打开 + 有地图）。"""
+        st = getattr(self, 'mv_state', None) or {}
+        try:
+            return bool(getattr(self, 'mv_true', None) is not None
+                        and self.mv_true.get() and st.get('ok') and st.get('mp'))
+        except Exception:
+            return False
+
+    def _mv_tm_vfs(self, gdir):
+        """按游戏目录缓存一份 GameVfs（扫描 MIX 索引要时间，别每次重建）。"""
+        v = getattr(self, '_mv_vfs_cache', None)
+        if v is None or v[0] != gdir:
+            import tile_render as tr
+            v = (gdir, tr.GameVfs(gdir))
+            self._mv_vfs_cache = v
+        return v[1]
+
+    def _mv_tm_geom(self):
+        return (getattr(self, 'mv_state', None) or {}).get('tm') or {}
+
+    def _mv_tm_c(self, x, y):
+        """真图模式：存档 (x,y) → 画布像素（该格 tile 菱形的中心，已含 zoom/偏移）。"""
+        m = self._mv_tm_geom()
+        z = int(m.get('zoom') or 1)
+        ox, oy = m.get('offset') or (0, 0)
+        lv = int(m.get('lv0') or 0)
+        try:
+            lv = int((self.mv_state['mp'].get('terrain') or {}).get((int(x), int(y)), (0, 0, lv))[2])
+        except Exception:
+            lv = 0
+        return ((30 * (int(x) - int(y)) - ox) * z,
+                (15 * (int(x) + int(y)) + 30 - 15 * lv - oy) * z)
+
+    def _mv_tm_pick(self, px, py):
+        """真图模式：画布像素 → 地图格 (rx,ry)。
+
+        ★整张 Size 菱形都算（含 IsoMapPack5 没写的默认草地填充格，2026-12-26）：
+          先按 level 0 反解出最近的 iso 格，再在 ±4 邻域 + 附近有地形记录的格子里，
+          用「菱形度量」`|dx|/30 + |dy|/15` 挑包含该点的格（高台的 level 会把格心
+          抬高 15*lv，所以候选要带邻域；菱形度量才是真正的格内判定，欧氏最近会
+          在菱形左右尖角处选错格）。
+        """
+        m = self._mv_tm_geom()
+        z = int(m.get('zoom') or 1)
+        ox, oy = m.get('offset') or (0, 0)
+        u, v = px / float(z) + ox, py / float(z) + oy
+        st = getattr(self, 'mv_state', None) or {}
+        mp = st.get('mp') or {}
+        terr = mp.get('terrain') or {}
+        lv0 = int(m.get('lv0') or 0)
+        s = (v - 30) / 15.0            # rx+ry
+        d = u / 30.0                   # rx-ry
+        rx0 = int(round((s + d) / 2.0))
+        ry0 = int(round((s - d) / 2.0))
+        # 只有从 .MAP 读的才有 `decl_size`（= [Map] Size，可做 Size 菱形判定）；
+        # 地形取自存档时没有声明尺寸，就不做菱形过滤（候选照常取邻域）。
+        W, H = mp.get('decl_size') or (0, 0)
+        cand = set()
+        for dx in range(-4, 5):
+            for dy in range(-4, 5):
+                cand.add((rx0 + dx, ry0 + dy))
+        for k in terr:
+            if abs(int(k[0]) - rx0) <= 5 and abs(int(k[1]) - ry0) <= 5:
+                cand.add((int(k[0]), int(k[1])))
+        best, bd, blv = None, None, -1
+        for (rx, ry) in cand:
+            if W and H and not (W < rx + ry <= W + 2 * H and abs(rx - ry) < W):
+                continue
+            lv = int((terr.get((rx, ry)) or (0, 0, lv0))[2] or 0)
+            dx = 30 * (rx - ry) - u
+            dy = 15 * (rx + ry) + 30 - 15 * lv - v
+            dd = abs(dx) / 30.0 + abs(dy) / 15.0
+            # 同一点可能同时落在「台地顶(level 4)」和它下面的填充格上：取画在上面的
+            # （level 大）那一格，和画面一致，也不受集合遍历顺序影响。
+            if bd is None or dd < bd - 1e-9 or (abs(dd - bd) <= 1e-9 and lv > blv):
+                bd, best, blv = dd, (rx, ry), lv
+        return best
+
+    def _mv_on_true(self):
+        """勾/取消「真实地形」：勾上 ⇒ 强制「原始（菱形）」方向 + 缩放落 1×；重绘。"""
+        try:
+            on = bool(self.mv_true.get())
+        except Exception:
+            on = False
+        st = getattr(self, 'mv_state', None) or {}
+        if on:
+            st['_pre_true_scale'] = int(st.get('scale') or 8)
+            st['scale'] = 1
+            if self._mv_rot_kind_now() != 0:
+                self.mv_rot_kind.set(0)
+                self._mv_sync_rot_cb()
+            if not st.get('ok') or not st.get('mp'):
+                self.status.set('先加载一张地图（真实地形要读游戏目录里的 theater ini + TMP 素材）')
+                return
+        else:
+            st['tm'] = None
+            st['scale'] = max(1, min(24, int(st.get('_pre_true_scale') or 8)))
+        self.mv_render()
+        if on and self._mv_tm_on():
+            # ★整图现在是「整张 Size 菱形」= 3000×1515，勾上时若停在左上角只看到一片草地
+            #   ⇒ 把视口居中到地形记录（池塘/台地）的重心；没记录就居中到地图中心。
+            try:
+                ks = list((st['mp'].get('terrain') or {}).keys())
+                if ks:
+                    fx = sum(k[0] for k in ks) / float(len(ks))
+                    fy = sum(k[1] for k in ks) / float(len(ks))
+                else:
+                    W, H = st['mp'].get('decl_size') or st['mp']['size']
+                    fx = fy = (W + H) / 2.0
+                self._mv_tm_center_on(int(round(fx)), int(round(fy)))
+            except Exception:
+                _swallow()
+            tm = st.get('tm') or {}
+            self.status.set('真实地形（TMP）：%d× · %s 格（填充 %s + 地图 %s）· 覆盖物 %s · 树/石 %s'
+                            '（滚轮/± 调 1~4×；点格选位/叠加层照旧）'
+                            % (int(st.get('scale') or 1), tm.get('tiles'),
+                               tm.get('fill'), len(st['mp'].get('terrain') or {}),
+                               tm.get('ovl'), tm.get('trees')))
+
+    def _mv_render_true(self):
+        """真实地形渲染（mv_render 的分支）：TMP 底图 → PhotoImage → 叠加层。"""
+        import base64
+        import map_render as mr
+        import tile_render as tr
+        st = self.mv_state
+        gdir = (self.game_dir.get() or '').strip() if hasattr(self, 'game_dir') else ''
+        if not gdir:
+            raise RuntimeError('「游戏目录」为空（真实地形要读游戏目录里的 TMP 素材）')
+        # mv_goto / 边界校验要用 `size0`（普通 mv_render 里是在后面算的，这里先补上）
+        try:
+            _W0, _H0 = mr.canvas_size(st['mp'], st['blds'])
+            st['size0'] = (int(_W0), int(_H0))
+        except Exception:
+            _swallow()
+        z = max(1, min(4, int(st.get('scale') or 1)))
+        st['scale'] = z
+        # 覆盖物 / 地形对象（树/石）：用 SHP 真实贴图画进底图（开关沿用页面上的「覆盖物」「树/石」）
+        draw_ovl = bool(self.mv_ovl.get()) if hasattr(self, 'mv_ovl') else True
+        draw_tree = self._mv_tree_on()
+        ovl = None
+        trees = None
+        try:
+            if self.doc and draw_ovl:
+                oc = self.doc.overlay_cells() or {}
+                if oc:
+                    od = self.doc.overlay_data_cells() or {}
+                    ovl = {xy: (t, od.get(xy, 0)) for xy, t in oc.items()}
+        except Exception:
+            ovl = None
+            _swallow()
+        try:
+            if self.doc and draw_tree:
+                trees = [(t.get('x'), t.get('y'), t.get('type'))
+                         for t in (self.doc.terrain_objects() or [])]
+        except Exception:
+            trees = None
+            _swallow()
+        w, h, buf, meta = tr.render_true_map(
+            gdir, st.get('path') or '', vfs=self._mv_tm_vfs(gdir),
+            scale=1, use_level=True, mp=st['mp'],
+            overlays=ovl, terrain_objs=trees,
+            draw_overlays=draw_ovl, draw_trees=draw_tree)
+        png = mr.to_png(w, h, buf, level=1)
+        try:
+            img = tk.PhotoImage(data=base64.b64encode(png))
+        except tk.TclError:                 # 退路：落临时文件再读
+            import tempfile
+            fp = os.path.join(tempfile.gettempdir(), '_ra2_mapview_true.png')
+            open(fp, 'wb').write(png)
+            img = tk.PhotoImage(file=fp)
+        if z > 1:
+            img = img.zoom(z, z)            # 放大交给 Tk（C 层，比 py 逐像素快）
+        st['img'] = img
+        st['tm'] = {'zoom': z, 'offset': tuple(meta.get('offset') or (0, 0)),
+                    'base': (w, h), 'px': (w * z, h * z),
+                    'files': meta.get('files'), 'tiles': meta.get('tiles'),
+                    'fill': meta.get('fill'), 'lv0': meta.get('lv0', 0),
+                    'ovl': meta.get('ovl', 0), 'trees': meta.get('trees', 0),
+                    'ovl_fb': meta.get('ovl_fallback') or [],
+                    'tree_fb': meta.get('tree_fallback') or []}
+        c = self.mv_canvas
+        c.delete('all')
+        c.create_image(0, 0, anchor='nw', image=img)
+        c.configure(scrollregion=(0, 0, w * z, h * z))
+        for fn in (self._mv_draw_waypoints, self._mv_draw_markers, self._mv_draw_terrain,
+                   self._mv_draw_overlays, self._mv_draw_units):
+            try:
+                fn(c)
+            except Exception:
+                _swallow()
+        try:
+            self._mv_draw_sel()
+        except Exception:
+            _swallow()
+        try:
+            self._mv_fill_wp_combo()
+        except Exception:
+            _swallow()
+
+    # ---- 真图模式的叠加层（坐标 = 菱形中心，单位像素；原版公式换这些） ----
+    def _mv_tm_draw_waypoints(self, c):
+        st = self.mv_state
+        z = int((st.get('tm') or {}).get('zoom') or 1)
+        mp, _only = self._mv_wp_points()
+        try:
+            sv = dict(self.doc.waypoints_save() or {}) if self.doc else {}
+        except Exception:
+            sv = {}
+        r = max(5.0, 3.0 * z + 2)
+        fs = max(7, min(11, 7 + z))
+        for n, (x0, y0) in sorted(sv.items()):
+            cx, cy = self._mv_tm_c(x0, y0)
+            c.create_oval(cx - r, cy - r, cx + r, cy + r,
+                          fill=ui_theme.MAP['wp'], outline=ui_theme.T['on_dark'], width=1,
+                          tags=('wp',))
+            c.create_text(cx, cy, text=str(n), fill=ui_theme.T['on_dark'],
+                          font=('Consolas', fs, 'bold'), tags=('wp',))
+            p = mp.get(n)
+            if p and (int(p[0]), int(p[1])) != (int(x0), int(y0)):
+                c.create_oval(cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2,
+                              outline=ui_theme.T['warn'], width=1, tags=('wp',))
+                c.create_text(cx, cy - r - 8, text='%d*' % n,
+                              fill=ui_theme.T['warn'], font=('Consolas', 7), tags=('wp',))
+        _grey = ui_theme.T.get('muted_soft') or ui_theme.T['muted']
+        for n, (x0, y0) in sorted(mp.items()):
+            if n in sv:
+                continue
+            cx, cy = self._mv_tm_c(x0, y0)
+            c.create_oval(cx - r, cy - r, cx + r, cy + r,
+                          outline=_grey, width=1, tags=('wp',))
+            c.create_text(cx, cy + r + 7, text='%d' % n, fill=ui_theme.T['muted'],
+                          font=('Consolas', 7), tags=('wp',))
+
+    def _mv_tm_draw_markers(self, c):
+        try:
+            if not (hasattr(self, 'mv_marks') and bool(self.mv_marks.get())):
+                return 0
+        except Exception:
+            return 0
+        marks = self._mv_marks_data()
+        if not marks or len(marks) > 5000:
+            return 0
+        col = self._mv_mark_color_map(marks)
+        r = 3
+        for m in marks:
+            cx, cy = self._mv_tm_c(m['x'], m['y'])
+            cc = col.get(m['cell_key'], '#FF7A00')
+            c.create_rectangle(cx - r, cy - r, cx + r, cy + r,
+                               outline=cc, width=1, tags=('cellmark',))
+            c.create_line(cx - r - 2, cy, cx + r + 2, cy, fill=cc, tags=('cellmark',))
+            c.create_line(cx, cy - r - 2, cx, cy + r + 2, fill=cc, tags=('cellmark',))
+        return len(marks)
+
+    def _mv_tm_draw_terrain(self, c):
+        if not self._mv_tree_on():
+            return 0
+        try:
+            ts = self.doc.terrain_objects()
+        except Exception:
+            return 0
+        if not ts:
+            return 0
+        # ★真图模式：树/石的 SHP 已经画进底图了，这里只补「没贴图」的格（画圆点）
+        tm = (getattr(self, 'mv_state', None) or {}).get('tm') or {}
+        fb = tm.get('tree_fb')
+        if self._mv_tm_on() and fb is not None:
+            if not fb:
+                return 0
+            fbs = set(tuple(k) for k in fb)
+            ts = [t for t in ts if (t.get('x'), t.get('y')) in fbs]
+        d = 6.0
+        n = 0
+        for t in ts:
+            x, y = t.get('x'), t.get('y')
+            if not isinstance(x, int) or not isinstance(y, int):
+                continue
+            cx, cy = self._mv_tm_c(x, y)
+            c.create_oval(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0,
+                          fill=ui_theme.MAP['terrain'], outline=ui_theme.MAP['terrain_line'],
+                          width=1, tags=('terr',))
+            n += 1
+        return n
+
+    def _mv_tm_draw_overlays(self, c):
+        if not (self.mv_ovl.get() if hasattr(self, 'mv_ovl') else True):
+            return 0
+        try:
+            cells = self.doc.overlay_cells()
+        except Exception:
+            return 0
+        if not cells:
+            return 0
+        # ★真图模式：覆盖物 SHP 已画进底图；只给「没贴图」的格画标记点
+        tm = (getattr(self, 'mv_state', None) or {}).get('tm') or {}
+        fb = tm.get('ovl_fb')
+        if self._mv_tm_on() and fb is not None:
+            if not fb:
+                return 0
+            fbs = set(tuple(k) for k in fb)
+            cells = {k: v for k, v in cells.items() if tuple(k) in fbs}
+            if not cells:
+                return 0
+        cols = self._ovl_colors()
+        d = 6.0
+        n = 0
+        for (x0, y0), idx in cells.items():
+            col = cols.get(idx, ui_theme.T['muted_soft'])
+            cx, cy = self._mv_tm_c(x0, y0)
+            if col == ui_theme.MAP['block']:
+                c.create_rectangle(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0,
+                                   fill=col, outline=ui_theme.MAP['outline_soft'], width=1,
+                                   tags=('ovl',))
+            else:
+                c.create_oval(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0,
+                              fill=col, outline=(ui_theme.T['on_dark']
+                                                 if col == ui_theme.MAP['ore'] else ''),
+                              width=1, tags=('ovl',))
+            n += 1
+        return n
+
+    def _mv_tm_draw_units(self, c):
+        if not (self.mv_units.get() if hasattr(self, 'mv_units') else False):
+            return 0
+        us = self._mv_units()
+        if not us:
+            return 0
+        per = {}
+        for x0, y0, _t, _h in us:
+            per[(int(x0), int(y0))] = per.get((int(x0), int(y0)), 0) + 1
+        r = 4.0
+        n = 0
+        for (x, y), cnt in per.items():
+            cx, cy = self._mv_tm_c(x, y)
+            c.create_rectangle(cx - r, cy - r, cx + r, cy + r, fill=ui_theme.MAP['unit'],
+                               outline=ui_theme.T['on_dark'], width=1, tags=('unit',))
+            if cnt > 1:
+                c.create_text(cx, cy - r - 6, text='×%d' % cnt, fill=ui_theme.T['ink'],
+                              font=('Consolas', 8, 'bold'), tags=('unit',))
+            n += 1
+        return n
+
+    def _mv_tm_draw_sel(self):
+        st = self.mv_state
+        c = self.mv_canvas
+        sel = st.get('sel')
+        if not sel:
+            return
+        z = int(self._mv_tm_geom().get('zoom') or 1)
+        cx, cy = self._mv_tm_c(*sel)
+        pts = (cx, cy - 15 * z, cx + 30 * z, cy, cx, cy + 15 * z, cx - 30 * z, cy)
+        try:
+            c.create_polygon(*pts, outline='#FFD400', fill='', width=2, tags=('selbox',))
+            c.create_polygon(*pts, outline='#1E78C8', fill='', width=1, tags=('selbox',))
+        except Exception:
+            _swallow()
+
+    def _mv_tm_click(self, event):
+        """真图模式点选：画布像素 → 最近 terrain 格。"""
+        st = self.mv_state
+        c = self.mv_canvas
+        try:
+            px, py = c.canvasx(event.x), c.canvasy(event.y)
+        except Exception:
+            return
+        xy = self._mv_tm_pick(px, py)
+        if not xy:
+            return
+        x, y = xy
+        st['sel'] = (x, y)
+        st['last_disp'] = None
+        self._mv_refresh_sel()
+        try:
+            self.mv_gx.set(str(x))
+            self.mv_gy.set(str(y))
+        except Exception:
+            _swallow()
+        try:
+            self.mv_info.config(text=self._mv_info_text(x, y))
+        except Exception:
+            _swallow()
+
+    def _mv_tm_center_on(self, x, y):
+        """真图模式居中：把 (x,y) 的菱形中心放到视口正中。"""
+        c = getattr(self, 'mv_canvas', None)
+        m = self._mv_tm_geom()
+        if c is None or not m:
+            return
+        try:
+            c.update_idletasks()
+        except Exception:
+            _swallow()
+        tw, th = m.get('px') or (1, 1)
+        vw = max(1, c.winfo_width())
+        vh = max(1, c.winfo_height())
+        cx, cy = self._mv_tm_c(x, y)
+        left = 0 if tw <= vw else max(0, min(tw - vw, cx - vw / 2.0))
+        top = 0 if th <= vh else max(0, min(th - vh, cy - vh / 2.0))
+        try:
+            c.xview_moveto(0.0 if tw <= vw else left / float(tw))
+            c.yview_moveto(0.0 if th <= vh else top / float(th))
+        except Exception:
+            _swallow()
+
     def _mv_view_center_cell(self):
         """视口正中那一格（缩放的锚点用）；算不出来返回 None。"""
         st = getattr(self, 'mv_state', None) or {}
         c = getattr(self, 'mv_canvas', None)
         if c is None:
             return None
+        if self._mv_tm_on():
+            try:
+                return self._mv_tm_pick(c.canvasx(max(1, c.winfo_width()) / 2.0),
+                                        c.canvasy(max(1, c.winfo_height()) / 2.0))
+            except Exception:
+                return None
         s = self._mv_scale_now()
         sx = s * self._mv_xscale()
         W, H = self._mv_cell_space()
@@ -1490,18 +2052,137 @@ class MapViewPage(object):
             return (x, y)
         return None
 
-    def mv_zoom(self, d):
+    def mv_zoom(self, d, keep_px=None):
         st = getattr(self, 'mv_state', None)
         if not st or not st['ok']:
             return
+        # ★2026-12-25（滚轮）：给了 keep_px（指针在画布里的坐标）⇒ 缩放后让指针底下
+        #   那一格留在原处（游标锚定）；没给（按钮 / 快捷键）⇒ 沿用视口正中做锚点。
+        keep = self._mv_keep_spot_for(*keep_px) if keep_px else None
         # ★§SOV11：缩放前记住视口正中那格，缩放后把它放回正中 ——
         #   否则每点一次 ± 视图就漂回左上，找远处的格子等于白找。
-        anchor = self._mv_view_center_cell()
-        st['scale'] = max(1, min(24, st['scale'] + d))
+        anchor = None if keep else self._mv_view_center_cell()
+        # 真图模式：scale 就是「TMP 缩放倍率」（1~4×，60×30px 一格）；普通模式 1..24 像素/格
+        if self._mv_tm_on():
+            st['scale'] = max(1, min(4, st['scale'] + d))
+        else:
+            st['scale'] = max(1, min(24, st['scale'] + d))
         # ★2026-11-07：全量重绘在大图上要 1~3 秒（20 倍 = 6180 万像素）。
         #   改成"130ms 内连点只画最后一帧"（`_mv_schedule_render`），
         #   连点 5 下不再串 5 次重绘。
-        self._mv_schedule_render(anchor)
+        if keep:
+            self._mv_schedule_render(anchor, keep=keep)
+        else:
+            self._mv_schedule_render(anchor)
+
+    def _mv_keep_spot_for(self, px, py):
+        """把画布里的客户区坐标 `(px, py)` 换算成「浮点显示格坐标 + 指针位置」。
+
+        返回 `(gx, gy, px, py)`：`gx, gy` 是含格内偏移的浮点格坐标（`canvasx(px)/sx`），
+        缩放后靠它把同一格摆回指针底下（见 `_mv_keep_spot`）。
+        """
+        c = getattr(self, 'mv_canvas', None)
+        if c is None:
+            return None
+        if self._mv_tm_on():
+            m = self._mv_tm_geom()
+            z = int(m.get('zoom') or 1)
+            ox, oy = m.get('offset') or (0, 0)
+            try:
+                return (c.canvasx(px) / float(z) + ox, c.canvasy(py) / float(z) + oy, px, py)
+            except Exception:
+                return None
+        try:
+            s = self._mv_scale_now()
+            sx = s * self._mv_xscale()
+            cx = c.canvasx(px)
+            cy = c.canvasy(py)
+            return (cx / float(sx), cy / float(s), px, py)
+        except Exception:
+            _swallow()
+            return None
+
+    def _mv_keep_spot(self, gx, gy, px, py):
+        """滚动画布，让浮点显示格 `(gx, gy)` 落在客户区 `(px, py)` 处（滚轮缩放锚定）。"""
+        c = getattr(self, 'mv_canvas', None)
+        if c is None:
+            return
+        try:
+            c.update_idletasks()
+        except Exception:
+            _swallow()
+        if self._mv_tm_on():
+            m = self._mv_tm_geom()
+            z = int(m.get('zoom') or 1)
+            ox, oy = m.get('offset') or (0, 0)
+            tw, th = m.get('px') or (1, 1)
+            vw = max(1, c.winfo_width())
+            vh = max(1, c.winfo_height())
+            left = 0 if tw <= vw else max(0, min(tw - vw, (gx - ox) * z - px))
+            top = 0 if th <= vh else max(0, min(th - vh, (gy - oy) * z - py))
+            try:
+                c.xview_moveto(0.0 if tw <= vw else left / float(tw))
+                c.yview_moveto(0.0 if th <= vh else top / float(th))
+            except Exception:
+                _swallow()
+            return
+        try:
+            s = self._mv_scale_now()
+            sx = s * self._mv_xscale()
+            W, H = self._mv_cell_space()
+            tw, th = W * sx, H * s
+            vw = max(1, c.winfo_width())
+            vh = max(1, c.winfo_height())
+            left = 0 if tw <= vw else max(0, min(tw - vw, gx * sx - px))
+            top = 0 if th <= vh else max(0, min(th - vh, gy * s - py))
+            c.xview_moveto(0.0 if tw <= vw else left / float(tw))
+            c.yview_moveto(0.0 if th <= vh else top / float(th))
+        except Exception:
+            _swallow()
+
+    def _mv_wheel(self, ev):
+        """鼠标滚轮：上滚放大 / 下滚缩小，锚点 = 指针底下那一格。"""
+        st = getattr(self, 'mv_state', None)
+        if not st or not st.get('ok') or not st.get('mp'):
+            return None             # 网格模式 / 没图：不拦滚轮事件
+        try:
+            d = getattr(ev, 'delta', 0) or 0
+            if d:
+                step = 1 if d > 0 else -1
+            else:
+                step = 1 if int(getattr(ev, 'num', 0) or 0) == 4 else -1
+            self.mv_zoom(step, keep_px=(ev.x, ev.y))
+        except Exception as e:
+            try:
+                self.status.set('滚轮缩放失败：%s' % e)
+            except Exception:
+                _swallow()
+        return 'break'
+
+    def _mv_drag_start(self, ev):
+        """右键按下：开始拖动画布（平移视图）。"""
+        try:
+            self.mv_canvas.scan_mark(ev.x, ev.y)
+            self.mv_canvas.configure(cursor='fleur')
+        except Exception:
+            _swallow()
+        return 'break'
+
+    def _mv_drag_move(self, ev):
+        """右键拖动：画布跟手平移。"""
+        try:
+            self.mv_canvas.scan_dragto(ev.x, ev.y, gain=1)
+        except Exception:
+            _swallow()
+        return 'break'
+
+    def _mv_drag_end(self, _ev=None):
+        """松开右键：恢复光标。"""
+        try:
+            self.mv_canvas.configure(cursor='')
+        except Exception:
+            _swallow()
+        return 'break'
 
     def _mv_cancel_render_job(self):
         """取消还没执行的"合并重绘"任务（换图/适应窗口/重绘前必须调，否则旧任务会覆盖新视图）。"""
@@ -1513,7 +2194,7 @@ class MapViewPage(object):
                 _swallow()
         self._mv_job = None
 
-    def _mv_schedule_render(self, anchor=None, delay=130):
+    def _mv_schedule_render(self, anchor=None, delay=130, keep=None):
         """★2026-11-07：连点「+」时**合并成一次重绘**。
 
         20 倍整图要 2~3 秒（6180 万像素 + PNG + Tk 解码），连点 5 下 = 5 次全量重绘。
@@ -1533,9 +2214,14 @@ class MapViewPage(object):
             self._mv_job = None
             try:
                 self.mv_render()
-                if anchor:
+                if keep:
+                    self._mv_keep_spot(*keep)
+                elif anchor:
                     self._mv_center_on(*anchor)
-                self.status.set('缩放 = 每格 %d 像素（滚轮/± 再调；「适应窗口」一键铺满）' % s)
+                if self._mv_tm_on():
+                    self.status.set('真实地形（TMP）：%d×（滚轮/± 调 1~4×；「适应窗口」一键铺满）' % s)
+                else:
+                    self.status.set('缩放 = 每格 %d 像素（滚轮/± 再调；「适应窗口」一键铺满）' % s)
             except Exception as e:
                 try:
                     self.status.set('重绘失败：%s' % e)
@@ -1555,15 +2241,45 @@ class MapViewPage(object):
             self.update_idletasks()
             cw = max(self.mv_canvas.winfo_width(), 400)
             ch = max(self.mv_canvas.winfo_height(), 300)
-            W, H = self._mv_dims()
-            st['scale'] = max(4, min(24, int(min(cw / float(W), ch / float(H))) or 4))
+            # ★2026-12-26（玩家「地图显示要加大」）：**这里原来也用 _mv_dims()** ——
+            #   那是菱形空间格数 (408,408)，而实际显示格数只有 201×201（俯视展开后），
+            #   于是 867×344 的视口算出 0.84 ⇒ 钳成 scale=1，地图只占画布 46%×58%。
+            #   正确口径 = 显示格数（_mv_canv_dims：旋转时宽高互换）。
+            W, H = self._mv_canv_dims()
+            _f = min(cw / float(W), ch / float(H)) * 0.96
+            st['scale'] = max(4, min(24, int(round(_f)) or 4))
             self._mv_grid_safe()
+            return
+        if self._mv_tm_on():
+            # 真图：zoom 只有 1~4 整数档，选「能塞进窗口的最大档」（塞不下就 1× 贴左上）
+            # ★2026-12-26：zoom 只能是**整数**（1~4）：TMP 贴图按 z 倍整数缩放，
+            #   0.5 会让贴图糊掉/错位 ⇒ 这里只四舍五入到整数档，不给小数。
+            #   （底图 3000×1515 本身就远大于视口 ⇒ 1× 已经"装不下"，最大就是 1×）
+            c = self.mv_canvas
+            self.update_idletasks()
+            m = self._mv_tm_geom()
+            if not m:
+                self.mv_render()
+                m = self._mv_tm_geom()
+            bw, bh = m.get('base') or (1, 1)
+            vw = max(200, c.winfo_width())
+            vh = max(200, c.winfo_height())
+            _f = min(vw / float(bw), vh / float(bh)) * 0.96
+            st['scale'] = max(1, min(4, int(round(_f)) or 1))
+            self.mv_render()
             return
         self.update_idletasks()
         cw = max(self.mv_canvas.winfo_width(), 400)
         ch = max(self.mv_canvas.winfo_height(), 300)
-        W, H = st['mp']['size']
-        st['scale'] = max(1, min(16, int(min(cw / float(W), ch / float(H))) or 1))
+        # ★★2026-12-26（玩家「地图显示要加大」）：**缩放口径原来算错了** ——
+        #   旧代码拿 st['mp']['size'] = (408,408)（**菱形空间**格数）去除画布宽高，
+        #   得出 0.84 倍 ⇒ 钳成 scale=1 ⇒ 俯视图只有 402×201 像素，
+        #   在 867×344 的画布里只占 46%×58%，右边和下边全空着。
+        #   ★ 口径必须与渲染一致 ⇒ **先渲染一次**拿到 st['canv']（像素尺寸），
+        #     再据此算「填满窗口」的 scale，最后重渲染一次。
+        #     （不能只算一次：首次渲染前 st['canv'] 还是旧值，格数算不准。）
+        self.mv_render()
+        st['scale'] = self._mv_fit_scale_for()
         self.mv_render()
 
     def _mv_draw_sel(self):
@@ -1583,6 +2299,8 @@ class MapViewPage(object):
         sel = st.get('sel')
         if not sel:
             return
+        if self._mv_tm_on():
+            return self._mv_tm_draw_sel()
         s = self._mv_scale_now()
         x, y = self._mv_cell(*sel)          # ★旋转：存档坐标 → 显示坐标（sel 本身仍是存档坐标）
         try:
@@ -1865,6 +2583,15 @@ class MapViewPage(object):
         st = getattr(self, 'mv_state', None) or {}
         st['sel'] = None
         st['last_disp'] = None               # 换方向后不要接着上次的「半格轮换」
+        if getattr(self, 'mv_true', None) is not None and self.mv_true.get():
+            # ★2026-12-26：真实地形（TMP）只有「原始」方向有意义 —— 一改方向就退出
+            #   真图模式、恢复原来的像素倍率（免得画布被当成真图像素坐标系用）。
+            self.mv_true.set(False)
+            st['tm'] = None
+            try:
+                st['scale'] = max(1, min(24, int(st.get('_pre_true_scale') or 8)))
+            except Exception:
+                st['scale'] = 8
         self._mv_sync_rot_cb()
         self._mv_cancel_render_job()
         try:
@@ -1913,6 +2640,8 @@ class MapViewPage(object):
         c = getattr(self, 'mv_canvas', None)
         if c is None:
             return
+        if self._mv_tm_on():
+            return self._mv_tm_center_on(x, y)
         try:
             c.update_idletasks()
         except Exception:
@@ -1966,8 +2695,12 @@ class MapViewPage(object):
         try:
             s = self._mv_scale_now()
             c = self.mv_canvas
-            cx, cy = (_ux + 0.5) * s * self._mv_xscale(), (_uy + 0.5) * s
-            r = max(9.0, s * 1.8)
+            if self._mv_tm_on():
+                cx, cy = self._mv_tm_c(x, y)
+                r = max(9.0, 2.5 * int(self._mv_tm_geom().get('zoom') or 1))
+            else:
+                cx, cy = (_ux + 0.5) * s * self._mv_xscale(), (_uy + 0.5) * s
+                r = max(9.0, s * 1.8)
             c.create_line(cx - r, cy, cx + r, cy, fill='#FFD400', width=2, tags=('goto',))
             c.create_line(cx, cy - r, cx, cy + r, fill='#FFD400', width=2, tags=('goto',))
             c.create_oval(cx - r * 0.55, cy - r * 0.55, cx + r * 0.55, cy + r * 0.55,
@@ -2368,6 +3101,8 @@ class MapViewPage(object):
         st = getattr(self, 'mv_state', None)
         if not st:
             return
+        if self._mv_tm_on():
+            return self._mv_tm_click(event)
         if not st['ok'] or not st['mp']:
             # ★无地图模式：照样按网格选位（触发法放置不需要地图）
             if not self.doc:

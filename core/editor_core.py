@@ -2230,6 +2230,16 @@ class SaveDoc(object):
         self._cellmarks = None       # ★§SOV12：单元标记索引（跟着 CellClass +80 走）
         self._btypes = None
         self._house_keys_memo = None
+        # ★★2026-12-26（玩家：新建触发后「国家」显示成 ?1dee8c50，别的页却对）：
+        #   这三个也是「跟着明文偏移走」的缓存 —— 插了新的触发/标签（明文变长）后
+        #   旧偏移全部失效，但原来这里只清了 `_house_keys_memo`，没清它们 ⇒
+        #   `find_house_econ()` 交出陈旧/不完整的结果 ⇒ `_house_keys_impl` 误判成
+        #   「自定义所属方任务」⇒ house_keys 只剩 9 个阵营（丢 Americans/Alliance/Special）
+        #   ⇒ 认不出 owner 键 ⇒ 界面显示 '?1dee8xxxx'，houses() 也跟着退化成英文 9 家。
+        self._house_econ = None
+        self._custom_houses = None
+        self._houses_memo = None
+        self._hslot_memo = None
         self._bld_tmp = None
         # ★★§217（自检抓到的真 bug）：这里原来**漏了实例映射表** ——
         #   插入新触发器之后 `_instance_maps()` 仍返回插入前的映射，
@@ -7789,6 +7799,9 @@ class SaveDoc(object):
     #     教训：判"某字段是不是覆盖物/物件"必须用**地图真值逐格比**，不能用 tile 相关性。
     CELL_OVERLAY_OFF = 0x58
     CELL_OVERLAY_NONE = 0xFFFFFFFF
+    # ★覆盖物的 **data 字节**（SHP 帧号/连通位/矿密度）在存档格记录 `+0x132`
+    #   （引擎运行期是 `Cell+0x11E`）。实测：ALL01UMD.sav 30/30 与地图 OverlayDataPack 全等。
+    CELL_OVERLAY_DATA_OFF = 0x132
     # 引擎里**没有 INI 段**、行为硬编码的墙类（`[OverlayTypes]` 里有名、rulesmd.ini 里查不到
     #   `Wall=yes`）：链子网/铁刺/木栅栏/铁丝网。列在这里只用于"提示"，不做拦截、不当判据。
     OVERLAY_HARD_WALLS = ('CYCL', 'BARB', 'WOOD', 'FENC')
@@ -8045,11 +8058,17 @@ class SaveDoc(object):
     #   唯一在存档里出现过的"覆盖物类对象"是隧道入口 TWNK1（CLSID `c32d270e…`）。
 
     def overlay_names(self, ini_path=None):
-        """`{索引: 名字}` —— 从 `rules(md).ini` 的 `[OverlayTypes]` 段读（`N=名字`，N 就是索引）。
+        """`{索引: 名字}` —— 从 `rules(md).ini` 的 `[OverlayTypes]` 段读。
 
+        ★★引擎口径（2026-12-26 修）：overlay 索引 = `[OverlayTypes]` 里的**位置（0 起）**，
+          不是 INI 的数字键。rulesmd 的键在 40/41/183 处缺号，所以键号比引擎枚举大 1~4：
+            · 键 25=BRIDGE1 → 引擎 24（ra2-decomp `OVERLAY_BRIDGE1`）
+            · 键 77=LOBRDG01 → 引擎 74（`OVERLAY_LOWBRIDGE_01`）
+            · 键 209=LOBRDB01 → 引擎 205（`OVERLAY_LOWBRIDGE2_01 = 0xCD`）
+          以前直接拿键当索引 ⇒ 高编号的名字整体错位：存档里低桥桥身格 206/207/208 被认成
+          GAWRONG/CAFNCB/CAFNCW（围栏），实际是 LOBRDB02/03/04（桥面），
+          223/225 被认成 LOBRDB15/17，实际是 LOBRDB19/21。
         解出地图 OverlayPack 之后用它把索引翻成名字；没有规则文件就返回空表（不猜）。
-        实测 `E://YURI//rulesmd.ini` 250 项：1=GASAND(沙袋) 3=GAWALL(围墙) 5=WOOD(木墙)
-        9=DUMMY4 25=BRIDGE1 26=BRIDGE2 105..=TIB01(矿) 181..=CRATE 184..=FENCE01。
         """
         if not ini_path or not os.path.isfile(ini_path):
             return {}
@@ -8060,13 +8079,16 @@ class SaveDoc(object):
         try:
             import map_ini
             kv = map_ini.MapIni(ini_path).sections.get('overlaytypes') or {}
+            rows = []
             for k, v in kv.items():
                 try:
                     n = int(k)
                 except Exception:
                     continue
-                if v:
-                    out[n] = str(v).strip().upper()
+                rows.append((n, str(v or '').strip().upper()))
+            rows.sort(key=lambda t: t[0])
+            for i, (_k, nm) in enumerate(rows):
+                out[i] = nm
         except Exception:
             out = {}
         self._ovl_names = (ini_path, out)
@@ -8111,6 +8133,28 @@ class SaveDoc(object):
             if v != self.CELL_OVERLAY_NONE:
                 out[xy] = v
         self._ovlcells = (len(pl), out)
+        return out
+
+    def overlay_data_cells(self):
+        """`{(x,y): data}` —— 覆盖物格的 data 字节（`+0x132`；引擎 `Cell+0x11E` 的存档副本）。
+
+        引擎拿它当 **SHP 帧号**（`CellClass::DrawOverlay_Body` 直接把 `Cell+0x11E` 丢给
+        blitter）：桥面 = 0/1/2（低桥只有 1 有图，0/2 是空帧）、墙 = `damage<<4|连通位`、
+        矿 = 密度。实测 ALL01UMD.sav 30/30 与地图 `[OverlayDataPack]` 全等；
+        SAVE0029 上墙 4..11、桥 0..14 分布也吻合。
+        """
+        memo = getattr(self, '_ovldata', None)
+        if memo is not None and memo[0] == len(self.plain):
+            return memo[1]
+        pl = self.plain
+        cofs = self.cell_offsets()
+        out = {}
+        for xy in self.overlay_cells():
+            o = cofs.get(xy)
+            if o is None:
+                continue
+            out[xy] = pl[o + self.CELL_OVERLAY_DATA_OFF]
+        self._ovldata = (len(pl), out)
         return out
 
     def overlay_type_info(self, ini_path=None):
@@ -9520,7 +9564,8 @@ class SaveDoc(object):
     #   旧代码取的是 `& 0xFF`（低字节）⇒ **一直读错**：本档 level=8 的格读成 1..6。
     #   实测（level≠0 的 200 格）：高字节 == 地图 level **200/200**，低字节只对 1/60。
     #   ⚠ 旧注释里"与地图一致率 98.22%"是假象 —— 全档绝大多数格 level 本来就是 0。
-    CELL_LEVEL_OFF = 0x12E      # u16：低字节 = X(0..12)，**高字节 = level**
+    CELL_LEVEL_OFF = 0x12E      # u16：低字节 = SubTile（0..N-1 子格号），高字节 = level
+    CELL_SUBTILE_MASK = 0xFF
     CELL_TILE_OFF = 0x4C        # u16：地形 tile 索引（与地图 IsoMapPack5 第 1 项一致率 97%）
 
     def cell_level(self, cx, cy):
@@ -9558,17 +9603,24 @@ class SaveDoc(object):
         level **100%**；按它渲染再与 .MAP 渲染逐像素比，**只差 1.10%**。
         ★差的那些不是我们读错：1289 格是引擎挑了"同族 tile 变体"（见 docs §279），
           179 格是引擎补的 tile=0 空白格 —— 存档里的值才是游戏里真正显示的那个。
+
+        ★★2026-12-26 修：**SubTile 在 `+0x12E` 的低字节**（以前写死 `sub=0`）。
+          岸坡/悬崖/水面都是 2×2、2×3 的多子格 TMP 模板，全画第 0 个子格 ⇒
+          「只用存档地形」时水面错位、悬崖出黑块；.MAP 的 IsoMapPack5 有 sub 所以没这个问题。
+          实测 `SAVE5AF1`/`ALL01UMD.sav` 与 `all01umd.map` 的 pack：sub **246/246 一致**、
+          level 246/246 一致、tile 246/246 一致（存档 cell 表 4950 格 = 整张 Size 菱形）。
         """
         memo = getattr(self, '_terrsav', None)
-        if memo is not None and memo[0] == len(self.plain) and memo[1] == theater:
+        if memo is not None and memo[0] == len(self.plain) and memo[1] == theater and memo[3]:
             return memo[2]
         cofs = self.cell_offsets()
         pl = self.plain
         terr = {}
         for xy, o in cofs.items():
+            lw = struct.unpack_from('<H', pl, o + self.CELL_LEVEL_OFF)[0]
             terr[xy] = (struct.unpack_from('<H', pl, o + self.CELL_TILE_OFF)[0],
-                        0,
-                        struct.unpack_from('<H', pl, o + self.CELL_LEVEL_OFF)[0] >> 8)
+                        lw & 0xFF,          # SubTile = 低字节
+                        lw >> 8)
         if cofs:
             W = max(x for x, _ in cofs) + 1
             H = max(y for _, y in cofs) + 1
@@ -9577,7 +9629,8 @@ class SaveDoc(object):
         mp = {'path': '<from-save>', 'size': (W, H), 'theater': theater or 'NEWURBAN',
               'terrain': terr, 'has_terrain': bool(terr), 'structures': [],
               'info': {}, 'name': ''}
-        self._terrsav = (len(pl), theater, mp)
+        mp['_sub_ok'] = True
+        self._terrsav = (len(pl), theater, mp, True)
         return mp
 
     def bridge_like_tiles(self):
@@ -12256,52 +12309,59 @@ class SaveDoc(object):
         if not objs:
             self._house_keys_memo = (len(self.plain), out)
             return out
-        # 自定义所属方任务：名字取自 find_custom_houses()
-        names = list(HOUSE_ORDER)
+        # ★★2026-12-26：匹配逻辑抽成局部函数，跑两遍：先标准 12 名 —— 只要标准名
+        #   能认全就**一律用标准名**；只有标准名认不全（< 6 家）时才算「自定义所属方
+        #   任务」改用自定义名单。原来靠 `find_house_econ()` 的计数来判，那个函数
+        #   会跟本函数互相调用（busy 时返回空表），明文刚变长时结果也可能是残的 ⇒
+        #   会把普通档误判成自定义任务，house_keys 丢掉 Americans/Alliance/Special。
+        def _assign(names):
+            """按名字串匹配 + 文件序补全 → `(got, n_named)`（n_named = 真靠名串命中的家数）。"""
+            got, used = {}, set()
+            for nm in names:
+                for suffix in ('%s House' % nm, nm):
+                    pat = suffix.encode('latin1', 'ignore')
+                    if not pat:
+                        continue
+                    hit = -1
+                    q = 0
+                    while True:
+                        i = pl.find(pat, q)
+                        if i < 0:
+                            break
+                        q = i + 1
+                        # 落在某个 House 对象之后、下一个 House 对象之前 ⇒ 归它
+                        cand = None
+                        for k, (off, key) in enumerate(objs):
+                            if off <= i:
+                                cand = (k, key)
+                            else:
+                                break
+                        if cand and cand[1] not in used:
+                            hit = cand[1]
+                            break
+                    if hit >= 0:
+                        got[nm] = hit
+                        used.add(hit)
+                        break
+            n_named = len(got)
+            # 名串没覆盖到的：按文件序补
+            rest_obj = [k for _o, k in objs if k not in used]
+            for nm in names:
+                if nm not in got and rest_obj:
+                    got[nm] = rest_obj.pop(0)
+            return got, n_named
+
+        out, n_named = _assign(list(HOUSE_ORDER))
         try:
             cust = self.find_custom_houses()
-            # ★2026-10-18：如果 econ 正在算（说明是它调我们）⇒ **不要反过来再问它**，
-            #   否则就是互相递归（原来正是这样递归了 498 层）。
-            #   此时保持标准 12 阵营名，让 econ 拿到完整的 House 键表去跑它的兜底判据；
-            #   econ 算完后会用同一份名字（它的结果 ≥6 时本函数也走标准名），结论一致。
-            econ_busy = getattr(self, '_house_econ_busy', False)
-            if cust and not econ_busy and \
-                    sum(1 for v in self.find_house_econ().values() if v) < 6:
-                names = [self.norm_house(x['name']) for x in cust]
+            # ★自定义所属方任务（2026-10-14）：只有标准 12 名的「名串命中」认不全
+            #   （文件序补全不算）时才改用地图 [Houses] 的自定义名。
+            if cust and n_named < 6:
+                cust_out, _n2 = _assign([self.norm_house(x['name']) for x in cust])
+                if len(cust_out) >= len(out):
+                    out = cust_out
         except Exception:
             _swallow()
-        used = set()
-        for nm in names:
-            for suffix in ('%s House' % nm, nm):
-                pat = suffix.encode('latin1', 'ignore')
-                if not pat:
-                    continue
-                hit = -1
-                q = 0
-                while True:
-                    i = pl.find(pat, q)
-                    if i < 0:
-                        break
-                    q = i + 1
-                    # 落在某个 House 对象之后、下一个 House 对象之前 ⇒ 归它
-                    cand = None
-                    for k, (off, key) in enumerate(objs):
-                        if off <= i:
-                            cand = (k, key)
-                        else:
-                            break
-                    if cand and cand[1] not in used:
-                        hit = cand[1]
-                        break
-                if hit >= 0:
-                    out[nm] = hit
-                    used.add(hit)
-                    break
-        # 名串没覆盖到的：按文件序补
-        rest_obj = [k for _o, k in objs if k not in used]
-        for nm in names:
-            if nm not in out and rest_obj:
-                out[nm] = rest_obj.pop(0)
         self._house_keys_memo = (len(self.plain), out)
         return out
 

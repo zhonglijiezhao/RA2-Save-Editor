@@ -88,8 +88,10 @@ app.mv_load(MAP)
 chk(hasattr(app, 'mv_terr_src'), '有下拉 mv_terr_src')
 chk(tuple(app.mv_terr_src.get() if False else GUI.App.TERR_SRC_MODES)
     == ('地图', '地图+存档补格', '存档'), '三档名字正确', GUI.App.TERR_SRC_MODES)
-chk(app.mv_terr_src.get() == '地图', '★默认「地图」（地形不依赖存档）', app.mv_terr_src.get())
-chk(app.mv_src_save.get() is False, '兼容变量 mv_src_save 默认 False', app.mv_src_save.get())
+chk(app.mv_terr_src.get() == '存档', '★默认「存档」（2026-12-26 玩家定）', app.mv_terr_src.get())
+chk(app.mv_src_save.get() is True, '兼容变量 mv_src_save 默认 True', app.mv_src_save.get())
+app.mv_terr_src.set('地图')
+app.mv_load(MAP)
 for label, want in (('地图', 'map'), ('地图+存档补格', 'merge'), ('存档', 'save')):
     app.mv_terr_src.set(label)
     chk(app._mv_terr_mode() == want, '档位 %r → %r' % (label, want), app._mv_terr_mode())
@@ -147,8 +149,9 @@ chk(n_fill == _want, '★补格数 = 存档格数(%d) - 地图格数(%d) = %d' %
 chk(0 < d_ms < tot2 * 0.05, '地图 vs 存档 差异在 5%% 以内（引擎挑的同族变体）', '%d/%d' % (d_ms, tot2))
 chk(d_mm <= d_ms, '合并与地图的差异不比纯地图更大（只补洞不改底图）', (d_mm, d_ms))
 chk(app.mv_state['src'] == 'save', '「存档」档来源标记 = save', app.mv_state.get('src'))
-chk('存档' in app.mv_lbl.cget('text') and '地图' in app.mv_lbl.cget('text'),
-    '标题栏写明了来源', app.mv_lbl.cget('text')[:80])
+# ★2026-12-26：卡内 mv_lbl 已缩成「文件名 ✓/⚠」，完整来源口径搬进 _map_full_text（状态栏）
+chk('存档' in getattr(app, '_map_full_text', ''),
+    '完整状态写明地形来源（_map_full_text）', getattr(app, '_map_full_text', '')[:80])
 
 # 补格后地形格数 == 存档格对象数（全覆盖，没洞）
 app.mv_terr_src.set('地图+存档补格')
@@ -163,7 +166,8 @@ app.mv_terr_src.set('地图')
 app.mv_load(r'E:\YURI\__no_such_map__.MAP')
 chk(app.mv_state.get('src') == 'save', '★地图读不到 ⇒ 自动用存档地形', app.mv_state.get('src'))
 chk(app.mv_state.get('ok') is True, '仍然渲染成功（没退回网格）', app.mv_state.get('ok'))
-chk('存档' in app.mv_lbl.cget('text'), '标题栏提示已降级', app.mv_lbl.cget('text')[:90])
+chk('存档' in getattr(app, '_map_full_text', ''), '完整状态提示已降级（_map_full_text）',
+    getattr(app, '_map_full_text', '')[:90])
 
 # ---------------------------------------------------------------- 5) ★改档不碰地形
 print('\n[5] ★改档（删/移/放单位）不碰地形：全档 +0x4C / +0x12F 逐格比对')

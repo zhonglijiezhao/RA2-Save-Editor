@@ -73,6 +73,17 @@ _build*.log
 _view_*.png
 # 调试图/对比图目录（_tmp_localvar/ 这类，一次几十张 PNG，只对本地排查有用）
 _tmp_*/
+# ★2026-12-26：调试截图/对比图（GUI 验收用）。每次跑 UI 自检或人肉排查都会落几十张
+#   `_shot_*.png` / `_preview_*` / `_cmp_*`，把 git status 淹掉（当时 54 项未跟踪）。
+#   **只忽略、不删文件** —— 本地排查时还想回头看这些图。
+_shot_*.png
+_preview_*.png
+_preview_*.miora
+_cmp_*.png
+_dbg_*.png
+_mapcmp_*.png
+_crop_*.png
+_tmp_ref_*.png
 
 # 图标制作的中间产物（对比图、各尺寸预览、HICON 渲染）
 _icon_build/

@@ -347,10 +347,15 @@ class TriggerEditor(tk.Toplevel):
         self.var_name.set(getattr(self, '_pending_name', '新触发'))
         # 国家默认游戏里当前玩家阵营
         try:
-            hs = [h.get('cn') or h.get('short') for h in (self.doc.houses() or [])]
+            _rows = self.doc.houses() or []
+            hs = [h.get('cn') or h.get('short') for h in _rows]
             self.cb_owner['values'] = hs
+            # ★2026-12-26：player_house() 给的是英文短名（Americans），列表项是中文（美国）
+            #   ⇒ 要按 short 找回对应那一项，否则玩家是苏俄时会默认落成「美国」（列表第 0 个）。
+            _by = {h.get('short'): (h.get('cn') or h.get('short')) for h in _rows}
             me = self.doc.player_house()
-            self.cb_owner.set(me if me in hs else (hs[0] if hs else ''))
+            me_lbl = _by.get(me) or me
+            self.cb_owner.set(me_lbl if me_lbl in hs else (hs[0] if hs else ''))
         except Exception:
             _swallow()
         self.cb_rep.current(0)
@@ -461,12 +466,18 @@ class TriggerEditor(tk.Toplevel):
         self.lbl_sid.config(text=sid, foreground=ui_theme.T['muted'])
         self.var_name.set(det['name'])
         # 国家
-        hs = [h.get('cn') or h.get('short') for h in (self.doc.houses() or [])]
+        _rows = self.doc.houses() or []
+        hs = [h.get('cn') or h.get('short') for h in _rows]
         self.cb_owner['values'] = hs
-        if det['owner'] in hs:
-            self.cb_owner.set(det['owner'])
+        # ★2026-12-26：det['owner'] 是英文短名（Alliance），列表项是中文（韩国）——
+        #   原来直接拿英文去比对，永远比不上 ⇒ 下拉框把"英文短名"或认不出时的
+        #   '?1dee8c50' 原样显示出来（玩家截图里的乱码）。这里按 short 找回中文项。
+        _by = {h.get('short'): (h.get('cn') or h.get('short')) for h in _rows}
+        _lbl = _by.get(det['owner']) or det['owner']
+        if _lbl in hs:
+            self.cb_owner.set(_lbl)
         else:
-            self.cb_owner.set(det['owner'] or '（读不出）')
+            self.cb_owner.set(_lbl or '（读不出）')
         # 重复类型
         rp = det['repeat'] or '0'
         self.cb_rep.current(int(rp) if rp in ('0', '1', '2') else 0)
@@ -955,7 +966,17 @@ class TriggerEditor(tk.Toplevel):
         msgs = []
         try:
             owner = self.cb_owner.get()
-            if owner and owner != det['owner']:
+            # ★2026-12-26：下拉项是中文名（韩国），det['owner'] 是英文短名（Alliance）
+            #   ⇒ 先按 houses() 换回 short 再比，否则每次都当成"改了国家"重复写盘。
+            owner_short = None
+            try:
+                for _h in (self.doc.houses() or []):
+                    if (_h.get('cn') or _h.get('short')) == owner:
+                        owner_short = _h.get('short')
+                        break
+            except Exception:
+                _swallow()
+            if owner and (owner_short or owner) != det['owner']:
                 self.doc.set_trigger_owner(rec, owner)
                 msgs.append('国家 → %s' % owner)
             rep = str(self.cb_rep.current())
