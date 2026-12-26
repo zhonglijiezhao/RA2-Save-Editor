@@ -570,6 +570,35 @@ class MapViewPage(object):
             except Exception:
                 theater = None
         if not theater:
+            # ★2026-12-26（SAVE6E87 玩家）：没有 .MAP ⇒ 先**按存档地形 tile 索引
+            #   自动推断剧场**（tile_render.infer_theater）。存档里没有剧场字段，
+            #   但「新城市 + TX 地形包」的档用默认 TEMPERATE 会整片黑块；
+            #   引擎/地编知道剧场，我们按「哪个剧场的 tileset+TMP 能全覆盖」反推。
+            #   用户手动切过剧场（mv_theater_manual）就尊重手动，不推断。
+            try:
+                _dk = len(self.doc.plain) if self.doc else 0
+            except Exception:
+                _dk = 0
+            if _dk != getattr(self, '_mv_theater_doc_key', None):
+                self.mv_theater_manual = False      # 换了存档 ⇒ 手动标志重置
+                self._mv_theater_doc_key = _dk
+            if not getattr(self, 'mv_theater_manual', False):
+                try:
+                    import tile_render as _tr_i
+                    _tiles = {v[0] for v in (self.doc.terrain_from_save().get('terrain') or {}).values()} if self.doc else set()
+                    _vfs = self._mv_tm_vfs((self.game_dir.get() or '').strip()) if hasattr(self, 'game_dir') else None
+                    _name, _sc = _tr_i.infer_theater(
+                        (self.game_dir.get() or '').strip() if hasattr(self, 'game_dir') else '',
+                        _tiles, vfs=_vfs)
+                    if _name:
+                        theater = _name
+                        self._mv_theater_infer = _name
+                        st['theater_infer'] = True
+                    elif _sc:
+                        st['theater_infer'] = None
+                except Exception:
+                    _swallow()
+        if not theater:
             # 没有地图 ⇒ 用下拉里选的（默认 TEMPERATE：游戏自己的默认剧场）
             theater = (getattr(self, 'mv_theater', None)
                        or (self.mv_theater_var.get() if hasattr(self, 'mv_theater_var')
@@ -647,9 +676,14 @@ class MapViewPage(object):
         ok = bool(mt.get('ok'))
         _srctxt = ''
         if src == 'save':
-            _srctxt = (' ｜ 地形取自**存档**（%s；剧场 %s —— 存档里没这个字段，'
-                       '只影响配色，选位/放建筑不受影响）'
-                       % ('没读到 .MAP: ' + st['map_err'] if st.get('map_err') else '你选的', theater))
+            if st.get('theater_infer'):
+                _thtxt = ('剧场 %s（按地形自动推断；新城市/TX 包的档选错会黑块）' % theater)
+            else:
+                _thtxt = ('剧场 %s —— 存档里没这个字段，只影响配色，选位/放建筑不受影响'
+                          % theater)
+            _srctxt = (' ｜ 地形取自**存档**（%s；%s）'
+                       % ('没读到 .MAP: ' + st['map_err'] if st.get('map_err') else '你选的',
+                          _thtxt))
             ok = False
         elif src == 'merge':
             _srctxt = ' ｜ 地形 = .MAP 底图 + 存档补 %d 格' % filled
@@ -1135,6 +1169,8 @@ class MapViewPage(object):
         if getattr(self, '_mv_terr_sync', False):
             return
         self.mv_theater = self.mv_theater_var.get()
+        # ★2026-12-26：用户手动选了剧场 ⇒ 关掉自动推断（尊重手动）
+        self.mv_theater_manual = True
         p = (getattr(self, 'mv_state', None) or {}).get('path')
         try:
             if p:

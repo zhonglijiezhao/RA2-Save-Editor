@@ -105,7 +105,12 @@ def parse_theater_ini(text, ext):
     """`temperatmd.ini` 文本 → list[str|None]，下标 = tile_id。
 
     规则照 map/theater.rs::parse_tileset_sections：
-      · `[TileSet%04d]` 从 0 连续读；`TilesInSet` 缺失或 = -1 ⇒ 停；
+      · `[TileSet%04d]` 从 0 连续读；**段不存在 ⇒ 停**；
+      · ★2026-12-26（SAVE6E87 玩家实测，仿引擎 atoi 语义）：`TilesInSet` 值解析
+        失败（TX 地形包 urbannmd.ini 段 105 写了 `TilesInSet=o`，字母 o）⇒
+        **当 0 槽、继续读后面的段** —— 引擎/地编就是这么处理的（atoi('o')=0），
+        原来直接停会把段 106..229（TX 追加 1645 个 tile）全丢掉，
+        「新城市+TX 地形包」的档 950 以上的 tile 全渲染成黑块；
       · `TilesInSet<=0` ⇒ 占 0 槽；
       · `FileName` 空 ⇒ 占 N 槽但都是 None（blank tileset）；
       · 否则第 i 个（1 起）= `{FileName}{i:02}.{ext}`。
@@ -129,12 +134,13 @@ def parse_theater_ini(text, ext):
         sec = secs.get('tileset%04d' % idx)
         if sec is None:
             break
-        try:
-            tis = int(sec.get('tilesinset', '-1') or '-1')
-        except ValueError:
-            tis = -1
-        if tis == -1:
-            break
+        if 'tilesinset' in sec:
+            try:
+                tis = int(sec['tilesinset'])
+            except (ValueError, TypeError):
+                tis = 0          # ★坏值（如 'o'）＝引擎 atoi 语义 → 0 槽，继续
+        else:
+            break                # 键整个缺失才停（保持原行为）
         if tis <= 0:
             tis = 0
         fn = (sec.get('filename') or '').strip()
@@ -279,6 +285,34 @@ class GameVfs(object):
         self._tops = None
         self._sub = {}            # (id(top), entry_id) -> parsed mix or None
         self._cache = {}          # 文件名小写 -> bytes | None
+        self._index = None        # ★fid -> (mix, entry)：全库一次性索引（见 _ensure_index）
+
+    def _ensure_index(self):
+        """★2026-12-26（剧场自动推断要读几千个 TMP）：一次性把全库建成本地索引。
+
+        以前 `read()` 每个未命中文件名都要从顶层 BFS 钻 mix 找一遍 —— 像
+        「剧场推断」这种要探几百个不存在文件的用法，一次 = 全库空扫一遍，
+        实测 SAVE6E87 推断 48 秒。建一次索引（顺序与原 BFS 完全一致，保证
+        「同名文件谁优先」不变）之后 read 就是 O(1) 查表。
+        """
+        if self._index is not None:
+            return self._index
+        idx = {}
+        stack = list(self._open_tops())
+        seen = 0
+        while stack:
+            m = stack.pop(0)
+            seen += 1
+            if seen > 4000:
+                break
+            tag = m.get('_name', '?')
+            for e in m['entries']:
+                idx.setdefault(e[0], (m, e))
+            if tag.count('/') < 3:      # 最多钻 3 层（与原 read 一致）
+                for sub in self._children(m, tag):
+                    stack.append(sub)
+        self._index = idx
+        return idx
 
     def _open_tops(self):
         if self._tops is not None:
@@ -349,25 +383,13 @@ class GameVfs(object):
                 res = None
         if res is None:
             fid = mix_hash(name)
-            stack = list(self._open_tops())
-            seen = 0
-            while stack and res is None:
-                m = stack.pop(0)
-                seen += 1
-                if seen > 4000:
-                    break
-                e = _mix.find_by_id(m, fid)
-                if e is not None:
-                    try:
-                        res = bytes(_mix.entry_bytes(m, e))
-                    except Exception:
-                        res = None
-                    break
-                tag = m.get('_name', '?')
-                if tag.count('/') >= 3:      # 最多钻 3 层
-                    continue
-                for sub in self._children(m, tag):
-                    stack.append(sub)
+            ie = self._ensure_index().get(fid)
+            if ie is not None:
+                m, e = ie
+                try:
+                    res = bytes(_mix.entry_bytes(m, e))
+                except Exception:
+                    res = None
         self._cache[key] = res
         return res
 
@@ -378,6 +400,52 @@ class GameVfs(object):
 def _theater_def(name):
     d = THEATER_DEFS.get(str(name or 'TEMPERATE').upper())
     return d or THEATER_DEFS['TEMPERATE']
+
+
+def infer_theater(game_dir, tile_ids, vfs=None):
+    """★2026-12-26（SAVE6E87 玩家）：没有 .MAP 时**按存档地形 tile 索引自动推断剧场**。
+
+    为什么：存档里没有剧场字段（§278 定案），但剧场选错 ⇒ TMP 后缀/取色全错，
+    「新城市 + TX 地形包」的档用默认 TEMPERATE 会整片黑块。引擎/地编知道剧场，
+    我们只能反推 —— 反推依据：每个剧场 ini 的 tileset 覆盖区间与 TMP 素材不同。
+
+    打分 =「越界 + 空槽 + TMP 文件实际读不到」的 tile 数，缺失**唯一最小**的
+    剧场就是它。实测 SAVE6E87（有效 tile 628 种，max=2091）：
+      NEWURBAN 0 ｜ SNOW 95 ｜ URBAN 49 ｜ DESERT 181 ｜ TEMPERATE 204 ｜ LUNAR 338
+      ⇒ NEWURBAN 唯一命中。（SNOW 覆盖 2299 看似全覆盖，但高段 TMP 文件实际不存在。）
+
+    返回 (剧场名或 None, {剧场: 缺失数})；无法唯一判定时剧场名为 None。
+    """
+    try:
+        tiles = sorted({int(t) for t in (tile_ids or ()) if 0 <= int(t) < 0xFFFF})
+    except Exception:
+        return None, {}
+    if not tiles:
+        return None, {}
+    try:
+        if vfs is None:
+            vfs = GameVfs(game_dir)
+        scores = {}
+        for name, td in THEATER_DEFS.items():
+            raw = vfs.read(td['ini'])
+            if not raw:
+                scores[name] = len(tiles)
+                continue
+            try:
+                ent = parse_theater_ini(raw.decode('latin-1', 'ignore'), td['ext'])
+            except Exception:
+                scores[name] = len(tiles)
+                continue
+            miss = 0
+            for t in tiles:
+                if t >= len(ent) or ent[t] is None or vfs.read(ent[t]) is None:
+                    miss += 1
+            scores[name] = miss
+        best = min(scores.values())
+        winners = [k for k, v in scores.items() if v == best]
+        return (winners[0] if len(winners) == 1 else None), scores
+    except Exception:
+        return None, {}
 
 
 # --------------------------------------------------------------------------- #
