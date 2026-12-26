@@ -8,7 +8,7 @@
   ③ 帧号：步兵默认 Ready `0,1,1`（frame=slot）；载具 `StandingFrames=0` → 走 walk 块
      （slot×WalkFrames）；建筑静态帧 0，影子帧 = n//2。
   ④ 实际渲染（SAVE6E87）：
-     - 带实体渲染：meta['units']/['blds'] 计数、体素载具（FV/APOC/AMCV）进 `ufb`；
+     - 带实体渲染：meta['units']/['blds'] 计数；体素载具（FV/APOC/AMCV）已由 VXL 画出（ufb=0）；
      - 与「不带实体」的 buf 像素差 > 0（实体确实画进去了）；
      - 同一单位 facing=0 与 0x8000 的渲染结果不同（朝向生效）；
      - 阵营换色：Americans 与 Russians 渲染出的像素颜色集合不同。
@@ -160,8 +160,20 @@ def main():
     ck(w1 == w0 and h1 == h0, '带实体渲染画布尺寸一致（%dx%d）' % (w1, h1))
     ck(meta1.get('units', 0) > 0, '单位贴图数 > 0（%s）' % meta1.get('units'))
     ck(meta1.get('blds', 0) > 0, '建筑贴图数 > 0（%s）' % meta1.get('blds'))
-    ck(len(meta1.get('ufb') or []) >= 1, '体素/无贴图单位进 fallback（%d 个）'
-       % len(meta1.get('ufb') or []))
+    ck(len(meta1.get('ufb') or []) == 0,
+       '体素载具已用 VXL 画出（无 fallback；ufb=%d）' % len(meta1.get('ufb') or []))
+    _vv = [u for u in S['units'] if u['type'] in ('FV', 'APOC', 'AMCV')]
+    ck(len(_vv) >= 5, '样本含 5 台体素载具（FV×3 + APOC + AMCV；实际 %d）' % len(_vv))
+    _art = tr._vfs_ini(vfs, 'artmd.ini')
+    _rul = tr._vfs_ini(vfs, 'rulesmd.ini')
+    _ok_vxl = True
+    for _u in _vv:
+        _tl = str(_u['type']).lower()
+        _img = ((_art.get(_tl) or {}).get('image') or (_rul.get(_tl) or {}).get('image')
+                or _u['type'])
+        if tr._vxl_vehicle_sprite(vfs, _img, 0) is None:
+            _ok_vxl = False
+    ck(_ok_vxl, 'FV/APOC/AMCV 的 VXL 精灵都能渲染出来')
     ck(len(meta1.get('bfb') or []) == 0, '建筑全部有 SHP（bfb=0）')
     ck(meta1.get('baux') == 10,
        '建筑附加动画层 = 10（ActiveAnim/IdleAnim，同画布叠画）：实际 %s' % meta1.get('baux'))

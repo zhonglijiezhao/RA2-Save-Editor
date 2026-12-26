@@ -1245,8 +1245,8 @@ class MapViewPage(object):
                 self._mv_render_true()
                 tm = st.get('tm') or {}
                 if self.mv_units.get():
-                    self.status.set('已显示真实单位 %d 个 / 建筑 %d 栋（附加动画 %d 层；体素炮塔缺 %d、'
-                                    '体素/无贴图单位 %d 个画方块）'
+                    self.status.set('已显示真实单位 %d 个 / 建筑 %d 栋（附加动画 %d 层；'
+                                    '体素炮塔 %d 座、体素载具已画；未贴图 %d 个画方块）'
                                     % (tm.get('units', 0), tm.get('blds', 0),
                                        tm.get('baux', 0), tm.get('btur_vxl', 0),
                                        len(tm.get('ufb') or []) + len(tm.get('bfb') or [])))
@@ -1838,7 +1838,7 @@ class MapViewPage(object):
             _uinfo = ''
             try:
                 if self.mv_units.get():
-                    _uinfo = ' · 单位 %s/建筑 %s（附加动画 %s 层；体素炮塔缺 %s、未贴图 %s）' % (
+                    _uinfo = ' · 单位 %s/建筑 %s（附加动画 %s 层；体素炮塔 %s 座、未贴图 %s）' % (
                         tm.get('units', 0), tm.get('blds', 0), tm.get('baux', 0),
                         tm.get('btur_vxl', 0),
                         len(tm.get('ufb') or []) + len(tm.get('bfb') or []))

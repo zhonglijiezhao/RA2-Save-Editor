@@ -42,6 +42,7 @@
        （tile 0）画（`cell.cpp`：`ITType != ISOTILE_NONE ? ... : IsometricTileTypes[TILE_CLEAR]`）；
      · 绘制顺序 = 引擎序（`Tactical::Draw_Tiles`）：`rx+ry` 升序（屏幕行），同排 `rx` 升序。
 """
+import math
 import os
 import re
 import struct
@@ -1127,6 +1128,166 @@ def _entity_frames(kind, layout, shp, facing=0):
     return f, body, sh
 
 
+# --------------------------------------------------------------------------- #
+# ⑨ VXL 体素（载具 / 建筑体素炮塔，2026-12-26）—— 实现在 core/vxl_render.py
+# --------------------------------------------------------------------------- #
+def _vxl_vpl(vfs):
+    """`voxels.vpl` 光照页表（按 vfs 缓存；读不到 → None 走无光照回退）。"""
+    c = getattr(vfs, '_vxl_vpl', None)
+    if c is None:
+        import vxl_render as _vr
+        raw = vfs.read('voxels.vpl')
+        c = (_vr.parse_vpl(raw) if raw else None) or False
+        vfs._vxl_vpl = c
+    return c or None
+
+
+def _vxl_cached(vfs, name, kind):
+    """`{name}.vxl` / `{name}.hva` 解析结果（按 vfs 缓存；读不到/坏 → None）。"""
+    import vxl_render as _vr
+    c = getattr(vfs, '_vxl_files', None)
+    if c is None:
+        c = {}
+        vfs._vxl_files = c
+    key = (kind, name.lower())
+    if key not in c:
+        raw = vfs.read('%s.%s' % (name, kind))
+        if not raw:
+            c[key] = None
+        else:
+            c[key] = _vr.parse_vxl(raw) if kind == 'vxl' else _vr.parse_hva(raw)
+    return c[key]
+
+
+def _round_half_away(x):
+    """四舍五入（away from zero，Rust `f32::round` 口径）。"""
+    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
+
+
+def _vxl_merge_layers(layers):
+    """多层体素精灵（body / turret / barrel，`(sprite, dx, dy)`）合成一张。"""
+    if not layers:
+        return None
+    minx = min(sp['offset_x'] + dx for sp, dx, _dy in layers)
+    miny = min(sp['offset_y'] + dy for sp, _dx, dy in layers)
+    maxx = max(sp['offset_x'] + dx + sp['w'] for sp, dx, _dy in layers)
+    maxy = max(sp['offset_y'] + dy + sp['h'] for sp, _dx, dy in layers)
+    x0 = _round_half_away(minx)
+    y0 = _round_half_away(miny)
+    w = int(math.ceil(maxx)) - x0
+    h = int(math.ceil(maxy)) - y0
+    if w <= 0 or h <= 0:
+        return None
+    out = bytearray(w * h)
+    for sp, dx, dy in layers:
+        px0 = _round_half_away(sp['offset_x'] + dx) - x0
+        py0 = _round_half_away(sp['offset_y'] + dy) - y0
+        sw, sh = sp['w'], sp['h']
+        src = sp['indices']
+        for j in range(sh):
+            yy = py0 + j
+            if yy < 0 or yy >= h:
+                continue
+            row = j * sw
+            dst = yy * w
+            for i in range(sw):
+                v = src[row + i]
+                if not v:
+                    continue
+                xx = px0 + i
+                if 0 <= xx < w:
+                    out[dst + xx] = v
+    return {'indices': out, 'w': w, 'h': h, 'offset_x': float(x0), 'offset_y': float(y0)}
+
+
+def _vxl_vehicle_sprite(vfs, img, step, turret=False, turret_offset=0):
+    """载具体素 → 合成 sprite（缓存 `vfs._vxl_sprite_cache`）或 None。
+
+    参考 vera20k `render/vxl_raster.rs`（legacy 投影）+ 地编 `map_sprites.rs
+    ::voxel_frames`：`{img}.vxl/.hva` = 车体；`Turret=yes` 时再叠
+    `{img}tur.vxl`（炮塔）与 `{img}barl.vxl`（炮管），偏移 = `TurretOffset`
+    （lepton）经 `camera*body_facing(step)` 投影（`turret_pivot_screen_offset`）。
+    """
+    import vxl_render as _vr
+    cache = getattr(vfs, '_vxl_sprite_cache', None)
+    if cache is None:
+        cache = {}
+        vfs._vxl_sprite_cache = cache
+    key = ('veh', img.lower(), int(step), bool(turret), int(turret_offset))
+    if key in cache:
+        return cache[key]
+    res = None
+    vx = _vxl_cached(vfs, img, 'vxl')
+    if vx:
+        vpl = _vxl_vpl(vfs)
+        hv = _vxl_cached(vfs, img, 'hva')
+        sp0 = _vr.render_vxl(vx, hv, vpl, step=step)
+        if sp0 and sp0['w'] > 1 and sp0['h'] > 1:
+            layers = [(sp0, 0.0, 0.0)]
+            if turret:
+                for suf in ('tur', 'barl'):
+                    pvx = _vxl_cached(vfs, img + suf, 'vxl')
+                    if not pvx:
+                        continue
+                    phv = _vxl_cached(vfs, img + suf, 'hva')
+                    psp = _vr.render_vxl(pvx, phv, vpl, step=step)
+                    if psp and psp['w'] > 1 and psp['h'] > 1:
+                        dx, dy = _vr.turret_pivot_screen_offset(turret_offset, step)
+                        layers.append((psp, dx, dy))
+            res = _vxl_merge_layers(layers)
+    cache[key] = res
+    return res
+
+
+def _vxl_turret_sprite(vfs, name, step=0):
+    """建筑体素炮塔（`TurretAnimIsVoxel=yes` 的 `TurretAnim`，如 GTGCANTUR）→ sprite。"""
+    import vxl_render as _vr
+    cache = getattr(vfs, '_vxl_sprite_cache', None)
+    if cache is None:
+        cache = {}
+        vfs._vxl_sprite_cache = cache
+    key = ('tur', name.lower(), int(step))
+    if key in cache:
+        return cache[key]
+    res = None
+    vx = _vxl_cached(vfs, name, 'vxl')
+    if vx:
+        hv = _vxl_cached(vfs, name, 'hva')
+        sp = _vr.render_vxl(vx, hv, _vxl_vpl(vfs), step=step)
+        if sp and sp['w'] > 1 and sp['h'] > 1:
+            res = sp
+    cache[key] = res
+    return res
+
+
+def _vxl_entity_of(sp):
+    """sprite → `(伪 shp{w,h}, 伪 frame{x,y,w,h,pixels})`，复用 SHP 的单位绘制管线。
+
+    现有绘制/包围盒代码按 `左上 = 锚点 + frame.x − shp.w//2` 定位；令
+    `frame.x = round(offset_x) + w//2` 即可让左上落到 `锚点 + offset_x`。
+    """
+    w, h = int(sp['w']), int(sp['h'])
+    fr = {'w': w, 'h': h, 'pixels': sp['indices'],
+          'x': _round_half_away(sp['offset_x']) + w // 2,
+          'y': _round_half_away(sp['offset_y']) + h // 2}
+    return {'w': w, 'h': h}, fr
+
+
+def _turret_offset_of(rsec, asec, isec=None):
+    """`TurretOffset=`（lepton，取 X 分量；原版 rules/art 未设 ⇒ 0）。
+
+    单位炮塔 pivot 用它算屏幕位移（`vxl_render.turret_pivot_screen_offset`）。
+    """
+    for sec in (asec, rsec, isec):
+        v = (sec or {}).get('turrettoffset')
+        if v:
+            try:
+                return int(float(str(v).split(',')[0].strip() or 0))
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
 def _terrain_registry(vfs):
     """rulesmd 的地形对象段 → `{名字小写: {'spawns_tiberium','is_animated'}}`。
 
@@ -1428,14 +1589,25 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 s = _sprite_of(vfs, tdef, asec_a.get('image') or nm, asec_a)
                 return s if (s and s.get('frames')) else None
 
-            out = {'bib': _load(_name('bibshape')), 'anims': [], 'turret_vxl': False}
+            out = {'bib': _load(_name('bibshape')), 'anims': [], 'turret_vxl': '',
+                   'turret_dx': 0, 'turret_dy': 0}
             for k in _BANIM_KEYS:
                 nm = _name(k)
                 if not nm:
                     continue
                 if k == 'turretanim' and _yn(asec.get('turretanimisvoxel')
                                              or rsec.get('turretanimisvoxel')):
-                    out['turret_vxl'] = True      # .vxl 炮塔交给体素渲染（这里跳过）
+                    # 体素炮塔：名 → VXL 管线；位置锚 = 同主体锚点 + rules/art 的
+                    # `TurretAnimX/Y`（像素；GTGCAN = 3,28，地编 building.rs 同口径）
+                    out['turret_vxl'] = nm
+                    for dsrc in (rsec, asec):
+                        try:
+                            if dsrc.get('turretanimx') is not None and not out['turret_dx']:
+                                out['turret_dx'] = int(float(dsrc.get('turretanimx')))
+                            if dsrc.get('turretanimy') is not None and not out['turret_dy']:
+                                out['turret_dy'] = int(float(dsrc.get('turretanimy')))
+                        except (TypeError, ValueError):
+                            pass
                     continue
                 s = _load(nm)
                 if s:
@@ -1453,9 +1625,13 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             img = (asec.get('image') or rsec.get('image') or str(tname or '')).strip()
             res = None
             if img:
-                # 载具 art `Voxel=yes` ⇒ 引擎画体素模型（不是 SHP 贴图）⇒ 不画精灵
-                if cls == 'vehicle' and _yn(asec.get('voxel')):
-                    res = None
+                # 载具 `Voxel=yes`（art 的 **Image 对应段**，APOC→MTNK 之类
+                # `Image=` 才指到体素）⇒ 走 VXL 体素；否则 SHP 精灵
+                isec = art_e.get(img.lower()) or asec
+                if cls == 'vehicle' and (_yn(asec.get('voxel')) or _yn(isec.get('voxel'))):
+                    off = _turret_offset_of(rsec, asec, isec)
+                    res = (None, 'vxl', {'img': img, 'turret': _yn(rsec.get('turret')),
+                                         'turret_offset': off})
                 else:
                     shp = _sprite_of(vfs, tdef, img, asec)
                     if shp and shp.get('frames'):
@@ -1475,6 +1651,23 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 fb.append((rx, ry))
                 return
             shp, kind, layout = pl
+            if kind == 'vxl':
+                import vxl_render as _vr
+                step = _vr.facing_step16(facing)
+                sp = _vxl_vehicle_sprite(vfs, layout.get('img'), step,
+                                         bool(layout.get('turret')),
+                                         int(layout.get('turret_offset') or 0))
+                if sp is None:
+                    fb.append((rx, ry))
+                    return
+                lv = _cell_lv(rx, ry)
+                ax = (TILE_W // 2) * (rx - ry)
+                ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
+                epal = _pal_of(house)
+                eshp, efr = _vxl_entity_of(sp)
+                ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
+                n_units += 1
+                return
             fr = _entity_frames(kind, layout, shp, facing)
             if fr is None:
                 fb.append((rx, ry))
@@ -1508,8 +1701,15 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                     if efr:
                         ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
                         n_baux += 1
-                if layout.get('turret_vxl'):
-                    n_btur_vxl += 1
+                tv = layout.get('turret_vxl')
+                if tv:
+                    tsp = _vxl_turret_sprite(vfs, tv, 0)
+                    if tsp is not None:
+                        tshp, tfr = _vxl_entity_of(tsp)
+                        tfr['x'] += int(layout.get('turret_dx') or 0)
+                        tfr['y'] += int(layout.get('turret_dy') or 0)
+                        ent_items.append((rx + ry, rx, ax, ay, tshp, tfr, None, epal))
+                        n_btur_vxl += 1
             if cls == 'building':
                 n_blds += 1
             else:
