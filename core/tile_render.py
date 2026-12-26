@@ -793,6 +793,15 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     if not pal_raw:
         raise RuntimeError('找不到调色板：%s（应从 ra2.mix/cache.mix 取）' % tdef['iso_pal'])
     pal = parse_pal(pal_raw)
+    # ★★2026-12-26（SAVE6E87 玩家「围墙的色盘错误 / 桥的显示有问题」）：
+    #   **overlay 的调色板按 rules.ini 字段分流**（与地编 ra2-map-editor 的
+    #   overlay_palette 同口径）：
+    #     · `Tiberium=yes`（矿/宝石）→ 专用矿调色板（这里沿用 iso pal，实测矿色一直正常）
+    #     · `Wall=yes`（围墙）→ **unit 调色板**（CAKRMW 红砖墙在 iso pal 下就是
+    #       玩家截图里的黄绿斑驳；unitubn.pal 下正常）
+    #     · 其它（桥/栅栏…）→ **iso 调色板**（BRIDGE 用 unit pal 会出大片品红）
+    pal_unit_raw = vfs.read(tdef['unit_pal'])
+    pal_unit = parse_pal(pal_unit_raw) if pal_unit_raw else pal
     # 每个 tile 的解码结果（按文件名缓存）
     tmp_cache = {}
 
@@ -867,7 +876,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
         raise RuntimeError('没有解析出任何可贴图的 tile')
 
     # ---- 覆盖物（SHP 精灵）：帧号 = data 字节 ----
-    ovl_items = []          # (sum, rx, x0, y0, frame)
+    ovl_items = []          # (sum, rx, x0, y0, frame, pal)
     ovl_fallback = []       # 没画成真实贴图的格（UI 退回画标记点）
     if draw_overlays and overlays:
         reg = _overlay_registry(vfs)
@@ -898,7 +907,15 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
             x0 = ax + fr['x'] - shp['w'] // 2
             y0 = ay + fr['y'] - shp['h'] // 2
-            ovl_items.append((rx + ry, rx, x0, y0, fr))
+            # ★调色板分流（见上「overlay 的调色板按 rules.ini 字段分流」注释）
+            fr_pal = pal
+            try:
+                if str((rules.get(nm.lower()) or {}).get('wall', '')).strip().lower() \
+                        in ('yes', 'true', '1'):
+                    fr_pal = pal_unit
+            except Exception:
+                _swallow()
+            ovl_items.append((rx + ry, rx, x0, y0, fr, fr_pal))
 
     # ---- 地形对象（树/石，SHP 精灵）：body 帧 0 + shadow 帧 `帧数//2` ----
     tree_items = []         # (sum, rx, ax, ay, shp, body, shadow)
@@ -937,7 +954,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
         return (x0, y0, x0 + fr['w'], y0 + fr['h'])
 
     rects = [(p[2], p[3], p[2] + p[4]['w'], p[3] + p[4]['h']) for p in placed]
-    for _s, _rx, x0, y0, fr in ovl_items:
+    for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
         rects.append(_rect_of(x0, y0, fr))
     for _s, _rx, ax, ay, shp, body, shadow in tree_items:
         for fr in (shadow, body):
@@ -967,9 +984,9 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 continue
             o = yy * stride + xx * 3
             buf[o:o + len(rgb)] = rgb
-    # 覆盖物：底图之后、按引擎格序
-    for _s, _rx, x0, y0, fr in ovl_items:
-        _blit_runs(buf, stride, w, h, x0 - min_x, y0 - min_y, _frame_runs(fr, pal))
+    # 覆盖物：底图之后、按引擎格序（★每类 overlay 用自己的调色板，墙=unit、其余=iso）
+    for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
+        _blit_runs(buf, stride, w, h, x0 - min_x, y0 - min_y, _frame_runs(fr, fr_pal))
     # 地形对象：影子先压暗，再画本体
     for _s, _rx, ax, ay, shp, body, shadow in tree_items:
         if shadow:
