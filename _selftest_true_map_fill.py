@@ -49,6 +49,14 @@ def main():
     W, H = mp['decl_size']
     terr = mp['terrain']
     print('地图 %s：Size=%dx%d theater=%s pack记录=%d' % (os.path.basename(MAP), W, H, mp['theater'], len(terr)))
+    # ★2026-12-26 样本漂移闸门（铁律 6）：本自检断言全部针对「TEMPERATE 温带图、
+    #   pack 里有 245 条记录、填充格=草地」的原样本编写。游戏根目录的同名 .map
+    #   会被默认档顶替（实测 all01umd.map 变成 SNOW 80x80 pack=0 空图，连 .bak
+    #   也漂移），此时断言全部失义 ⇒ 跳过不 FAIL，等找到有效样本再跑。
+    if mp['theater'] != 'TEMPERATE' or not terr:
+        print('SKIP：样本已被游戏顶替（theater=%s pack=%d），断言不适用'
+              % (mp['theater'], len(terr)))
+        return 0
 
     vfs = tr.GameVfs(GAME)
     w, h, buf, meta = tr.render_true_map(GAME, MAP, vfs=vfs, scale=1, mp=mp)

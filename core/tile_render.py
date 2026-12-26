@@ -57,26 +57,45 @@ TILE_H = 30
 HEIGHT_STEP = 15
 
 # 各 theater 的定义（rules/theater.rs::THEATER_DEFS 的 Python 版）
+#
+# ★2026-12-26 新增 `ovl_pal`（overlay SHP 调色板）与 `nt_letter`（NewTheater 字母）：
+#   · **NEWURBAN 的 overlay SHP（墙/桥）用 `isolun.pal`**！实证（SAVE6E87）：
+#     CNKRMW 墙帧主索引 104-110 与 BRIDGE.UBN 桥帧在 isoubn.pal 下=黄绿粉斑驳、
+#     unitubn.pal 下=红棕/品红，唯独 isolun.pal 内容下=浅灰白墙+深灰桥面白护栏，
+#     与玩家游戏内截图逐色吻合。官方 ra2md.mix 全家桶（13 pal）把新城市的
+#     SHP 盘内容排在了 isolun 槽位（官方盘复用/槽位现象，8 个安装逐字节一致）；
+#     TMP（iso 通道）仍用 isoubn.pal（草地暖黄绿正常）。
+#   · NewTheater=yes（art.ini）按**文件名第 2 个字母**取分剧场 SHP：
+#     T温 A雪 U城 N新城市 D沙 L月，找不到退回 G（Ares 3.0p1 文档 + wiki c17）。
 THEATER_DEFS = {
     'TEMPERATE': {'control': 'temperat', 'ext': 'tem', 'ini': 'temperatmd.ini',
                   'iso_pal': 'isotem.pal', 'unit_pal': 'unittem.pal',
+                  'nt_letter': 'T', 'ovl_pal': 'isotem.pal',
                   'archives': ['temperat.mix', 'tem.mix', 'isotemmd.mix', 'isotemp.mix']},
     'SNOW': {'control': 'snow', 'ext': 'sno', 'ini': 'snowmd.ini',
              'iso_pal': 'isosno.pal', 'unit_pal': 'unitsno.pal',
+             'nt_letter': 'A', 'ovl_pal': 'isosno.pal',
              'archives': ['snowmd.mix', 'snow.mix', 'sno.mix', 'isosnomd.mix', 'isosnow.mix']},
     'URBAN': {'control': 'urban', 'ext': 'urb', 'ini': 'urbanmd.ini',
               'iso_pal': 'isourb.pal', 'unit_pal': 'uniturb.pal',
+              'nt_letter': 'U', 'ovl_pal': 'isourb.pal',
               'archives': ['urban.mix', 'urb.mix', 'isourbmd.mix', 'isourb.mix']},
     'LUNAR': {'control': 'lunar', 'ext': 'lun', 'ini': 'lunarmd.ini',
               'iso_pal': 'isolun.pal', 'unit_pal': 'unitlun.pal',
+              'nt_letter': 'L', 'ovl_pal': 'isolun.pal',
               'archives': ['lunar.mix', 'lun.mix', 'isolunmd.mix', 'isolun.mix']},
     'DESERT': {'control': 'desert', 'ext': 'des', 'ini': 'desertmd.ini',
                'iso_pal': 'isodes.pal', 'unit_pal': 'unitdes.pal',
+               'nt_letter': 'D', 'ovl_pal': 'isodes.pal',
                'archives': ['desert.mix', 'des.mix', 'isodesmd.mix', 'isodes.mix']},
     'NEWURBAN': {'control': 'urbann', 'ext': 'ubn', 'ini': 'urbannmd.ini',
                  'iso_pal': 'isoubn.pal', 'unit_pal': 'unitubn.pal',
+                 'nt_letter': 'N', 'ovl_pal': 'isolun.pal',
                  'archives': ['urbann.mix', 'ubn.mix', 'isoubnmd.mix', 'isoubn.mix']},
 }
+
+# NewTheater 找不到剧场版时的兜底字母（Ares：falls back to GGWEAP）
+NT_FALLBACK_LETTER = 'G'
 
 
 # --------------------------------------------------------------------------- #
@@ -622,12 +641,29 @@ def _shp_rle(data, w, h):
     return bytes(out[:w * h])
 
 
+def _pal_sig(pal):
+    """pal 的内容指纹（帧缓存 key）。pal 每次渲染都新建 list，id(pal) 会被
+    地址复用撞车（frame 缓存跨调用保留）⇒ 用内容 hash。"""
+    try:
+        return hash(tuple(pal))
+    except Exception:
+        return id(pal)
+
+
 def _frame_runs(fr, pal):
-    runs = fr.get('_runs')
+    # ★2026-12-26：缓存 key 必须带调色板！原来只挂在 frame 对象上，同一帧被
+    #   第一个使用者（比如 TMP 通道的 pal）渲过后就永久锁定那套颜色——
+    #   overlay 换盘（isolun）后帧还是 iso 色 = 用户报的「斑驳/错色」元凶之一。
+    key = _pal_sig(pal)
+    runs = fr.get('_runs_map')
     if runs is None:
-        runs = _pix_runs(fr['pixels'], fr['w'], fr['h'], pal)
-        fr['_runs'] = runs
-    return runs
+        runs = {}
+        fr['_runs_map'] = runs
+    got = runs.get(key)
+    if got is None:
+        got = _pix_runs(fr['pixels'], fr['w'], fr['h'], pal)
+        runs[key] = got
+    return got
 
 
 def _frame_mask_runs(fr):
@@ -683,12 +719,42 @@ def _vfs_shp(vfs, name):
 
 
 def _sprite_of(vfs, tdef, image, art_sec):
-    """图像名 + art 段 → SHP：先试 `{img}.{theater ext}`，再试 `{img}.shp`。"""
+    """图像名 + art 段 → SHP。
+
+    ★2026-12-26（SAVE6E87 墙色排查终案）：**art.ini `NewTheater=yes` 的精灵
+    不是换文件后缀，而是换文件名第 2 个字母**（Ares 3.0p1 文档 + wiki c17 定案）：
+      `[CAKRMW]` 在新城市（UBN）剧场取 **CNKRMW.SHP**（isoubn.mix 内），温带取
+      CTKRMW.SHP、雪地取原名 CAKRMW.SHP（A=雪字母）；剧场版不存在退回 G 字母
+      （CCKRMW），再退回原名。CNKRMW 与 CAKRMW 同为 103624B 但内容不同——
+      之前一直用 CAKRMW 渲，帧内容就错了。
+    非 NewTheater 精灵维持旧序：`{img}.{theater ext}` → `{img}.shp`。
+    """
     img = (image or '').strip()
     if not img:
         return None
+
+    def _try(name):
+        s = _vfs_shp(vfs, name)
+        return s
+
+    if str((art_sec or {}).get('newtheater', '')).strip().lower() in ('yes', 'true', '1') \
+            and len(img) >= 2:
+        letter = tdef.get('nt_letter')
+        if letter:
+            # 原名第 2 字母恰好就是本剧场字母时（如雪地取 CAKRMW 原名）无需替换
+            if img[1].upper() != letter.upper():
+                alt = img[0] + letter + img[2:]
+                for cand in ('%s.%s' % (alt, tdef['ext']), '%s.shp' % alt):
+                    s = _try(cand)
+                    if s:
+                        return s
+                fb = img[0] + NT_FALLBACK_LETTER + img[2:]
+                for cand in ('%s.%s' % (fb, tdef['ext']), '%s.shp' % fb):
+                    s = _try(cand)
+                    if s:
+                        return s
     for cand in ('%s.%s' % (img, tdef['ext']), '%s.shp' % img):
-        s = _vfs_shp(vfs, cand)
+        s = _try(cand)
         if s:
             return s
     return None
@@ -793,15 +859,14 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     if not pal_raw:
         raise RuntimeError('找不到调色板：%s（应从 ra2.mix/cache.mix 取）' % tdef['iso_pal'])
     pal = parse_pal(pal_raw)
-    # ★★2026-12-26（SAVE6E87 玩家「围墙的色盘错误 / 桥的显示有问题」）：
-    #   **overlay 的调色板按 rules.ini 字段分流**（与地编 ra2-map-editor 的
-    #   overlay_palette 同口径）：
-    #     · `Tiberium=yes`（矿/宝石）→ 专用矿调色板（这里沿用 iso pal，实测矿色一直正常）
-    #     · `Wall=yes`（围墙）→ **unit 调色板**（CAKRMW 红砖墙在 iso pal 下就是
-    #       玩家截图里的黄绿斑驳；unitubn.pal 下正常）
-    #     · 其它（桥/栅栏…）→ **iso 调色板**（BRIDGE 用 unit pal 会出大片品红）
-    pal_unit_raw = vfs.read(tdef['unit_pal'])
-    pal_unit = parse_pal(pal_unit_raw) if pal_unit_raw else pal
+    # ★★2026-12-26（SAVE6E87 玩家「围墙的色盘错误 / 桥的显示有问题」终案）：
+    #   overlay SHP 的调色板**不用 unit 盘、也不全用本剧场 iso 盘**——
+    #   逐字节比对 + 游戏内截图真值定案：**NEWURBAN 剧场的 overlay（墙 CNKRMW/
+    #   桥 BRIDGE.UBN）用 `isolun.pal` 的内容**（官方全家桶把新城市 SHP 盘排在该
+    #   槽位，见 THEATER_DEFS 注释）；其它剧场 overlay 用各自 iso 盘（原版一直正常）。
+    #   p507 的「Wall=yes → unit 盘」分流撤销：unitubn 渲墙=红棕、渲桥=品红，全错。
+    pal_ovl_raw = vfs.read(tdef['ovl_pal'])
+    pal_ovl = parse_pal(pal_ovl_raw) if pal_ovl_raw else pal
     # 每个 tile 的解码结果（按文件名缓存）
     tmp_cache = {}
 
@@ -895,6 +960,10 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 continue
             asec = art.get(nm.lower()) or {}
             img = asec.get('image') or (rules.get(nm.lower()) or {}).get('image') or nm
+            # ★高桥系统特例：BRIDGE1..4 共用 `BRIDGE.shp/.ubn`（引擎硬编码，
+            #   art.ini 里 [BRIDGE1] 无 Image 键）；不加这条 BRIDGE1 永远找不到图。
+            if nm.upper() in ('BRIDGE1', 'BRIDGE2', 'BRIDGE3', 'BRIDGE4'):
+                img = 'BRIDGE'
             shp = _sprite_of(vfs, tdef, img, asec)
             if not shp or not (0 <= data < len(shp['frames'])):
                 ovl_fallback.append((rx, ry))
@@ -907,15 +976,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
             x0 = ax + fr['x'] - shp['w'] // 2
             y0 = ay + fr['y'] - shp['h'] // 2
-            # ★调色板分流（见上「overlay 的调色板按 rules.ini 字段分流」注释）
-            fr_pal = pal
-            try:
-                if str((rules.get(nm.lower()) or {}).get('wall', '')).strip().lower() \
-                        in ('yes', 'true', '1'):
-                    fr_pal = pal_unit
-            except Exception:
-                _swallow()
-            ovl_items.append((rx + ry, rx, x0, y0, fr, fr_pal))
+            ovl_items.append((rx + ry, rx, x0, y0, fr, pal_ovl))
 
     # ---- 地形对象（树/石，SHP 精灵）：body 帧 0 + shadow 帧 `帧数//2` ----
     tree_items = []         # (sum, rx, ax, ay, shp, body, shadow)
@@ -984,7 +1045,8 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 continue
             o = yy * stride + xx * 3
             buf[o:o + len(rgb)] = rgb
-    # 覆盖物：底图之后、按引擎格序（★每类 overlay 用自己的调色板，墙=unit、其余=iso）
+    # 覆盖物：底图之后、按引擎格序（★overlay 全用 tdef['ovl_pal']——
+    #   NEWURBAN=isolun.pal 内容（实测），其它剧场=各自 iso 盘）
     for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
         _blit_runs(buf, stride, w, h, x0 - min_x, y0 - min_y, _frame_runs(fr, fr_pal))
     # 地形对象：影子先压暗，再画本体
