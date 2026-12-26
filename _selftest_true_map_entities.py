@@ -187,6 +187,62 @@ def main():
     dCD = _diff(bufC, bufD)
     ck(dCD > 20, '同位置 Americans vs Russians 渲染差 %d 像素（所属方换色生效）' % dCD)
 
+    print('⑤ 建筑锚点 = 格菱形中心上方 15px（Render_Coord = Position − (128,128)）')
+    doc = S['doc']
+    bld = next((b for b in (doc.buildings() or [])
+                if b.get('type') == 'CABHUT' and b.get('x') is not None), None)
+    if bld is None:
+        print('  (SKIP：样本无 CABHUT)')
+    else:
+        bx, by = int(bld['x']), int(bld['y'])
+        art2 = tr._vfs_ini(vfs, 'artmd.ini')
+        rules2 = tr._vfs_ini(vfs, 'rulesmd.ini')
+        asec = art2.get('cabhut') or {}
+        rsec = rules2.get('cabhut') or {}
+        shp2 = tr._sprite_of(vfs, tr.THEATER_DEFS['NEWURBAN'],
+                             asec.get('image') or rsec.get('image') or 'CABHUT', asec)
+        fr2 = shp2['frames'][0]
+        pal_n = tr.remap_pal(pal_unit := tr.parse_pal(vfs.read('unitubn.pal')),
+                             tr.house_color_ramp(rules2, 'Neutral'))
+        pts = []
+        for j in range(fr2['h']):
+            for i in range(fr2['w']):
+                v = fr2['pixels'][j * fr2['w'] + i]
+                if v and not (16 <= v <= 31):
+                    pts.append((j, i, v))
+        sub = {k: v for k, v in S['mp']['terrain'].items()
+               if abs(k[0] - bx) <= 6 and abs(k[1] - by) <= 6}
+        w2, h2, buf2, m2 = tr.render_true_map(
+            GAME, '', vfs=vfs, mp=dict(S['mp'], terrain=sub),
+            draw_overlays=False, draw_trees=False,
+            buildings=[{'x': bx, 'y': by, 'type': 'CABHUT', 'house': 'Neutral'}],
+            units=[])
+        ox, oy = m2['offset']
+        lvn = int((S['mp']['terrain'].get((bx, by)) or (0, 0, 0))[2] or 0)
+        ax2 = 30 * (bx - by)
+        ay2 = 15 * (bx + by) + 30 - 15 * lvn - 15      # 建筑锚点上移 15px
+        hit = tot = 0
+        for j, i, v in pts:
+            ex = ax2 + fr2['x'] - shp2['w'] // 2 + i - ox
+            ey = ay2 + fr2['y'] - shp2['h'] // 2 + j - oy
+            if 0 <= ex < w2 and 0 <= ey < h2:
+                tot += 1
+                got = tuple(buf2[(ey * w2 + ex) * 3:(ey * w2 + ex) * 3 + 3])
+                if got == tuple(pal_n[v]):
+                    hit += 1
+        ck(tot > 50 and hit >= tot * 0.98,
+           'CABHUT 帧像素钉在「格中心−15px」锚点上（%d/%d 命中）' % (hit, tot))
+        # 反证：按未减 15 的旧锚点，命中率会明显低
+        hit0 = 0
+        for j, i, v in pts:
+            ex = ax2 + fr2['x'] - shp2['w'] // 2 + i - ox
+            ey = (ay2 + 15) + fr2['y'] - shp2['h'] // 2 + j - oy
+            if 0 <= ex < w2 and 0 <= ey < h2:
+                got = tuple(buf2[(ey * w2 + ex) * 3:(ey * w2 + ex) * 3 + 3])
+                if got == tuple(pal_n[v]):
+                    hit0 += 1
+        ck(hit0 < hit * 0.5, '旧锚点（不减 15）命中率显著更低（%d vs %d）' % (hit0, hit))
+
     print('\n结果：%d 通过 / %d 失败' % (len(OK), len(FAIL)))
     return 1 if FAIL else 0
 

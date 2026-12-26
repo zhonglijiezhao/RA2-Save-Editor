@@ -1483,6 +1483,16 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             lv = _cell_lv(rx, ry)
             ax = (TILE_W // 2) * (rx - ry)
             ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
+            # ★2026-12-26(3)：建筑锚点 = BuildingClass::Render_Coord = PositionCoord −
+            #   (128,128) lepton（ra2-decomp building.cpp:161-164）→ 像素比「格菱形中心」
+            #   **高 15px（HEIGHT_STEP）**；单位/overlay/树是格中心（不动）。
+            #   推导：Coord_To_Pixel(lepton) = (30*(lx-ly), 15*(lx+ly))/256，而 tile 画布
+            #   的格菱形中心 = P + (0,15)（eg. 1×1 建筑 Center_Coord 的 P 与菱形中心差
+            #   (0,15)；2×2 center_xy = loc + 128 与 foundation 几何中心一致，验出 C=P+(0,15)）。
+            #   ⇒ Render_Coord 的 lepton 比格中心少 (128,128)，只把像素 y 抬 15px。
+            #   之前把建筑也按菱形中心画 ⇒ 整体低 15px（尤里心控塔压围墙的成因）。
+            if kind == 'building':
+                ay -= HEIGHT_STEP
             epal = _pal_of(house)
             if kind == 'building' and layout:
                 bib = layout.get('bib')
