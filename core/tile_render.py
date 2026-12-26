@@ -190,6 +190,68 @@ def parse_theater_ini(text, ext):
     return entries
 
 
+def parse_tile_anims(text):
+    """剧场 INI 的 `TileNNAnim / TileNNAttachesTo / TileNNXOffset / TileNNYOffset`
+    → `{tile_id: (动画名, 附着子格号, X偏移, Y偏移)}`（2026-12-26 新增）。
+
+    ★由来（SAVE6E87 隧道拱冠 = 用户报的「隧道显示不全」终案）：
+      · 隧道口上方的**石拱冠不是 tile**，是引擎/FA2 在画完 TMP 之后叠画的一张
+        动画 SHP（`TUNTOP01..04.ubn`）；`dtunn06/wtunnl06/tunnel06` 的第 10 号
+        子格、`dtunn01/05/tunnel01/05` 的第 2 号子格里才会触发。
+      · 规则照 FA2SP `Ext/CMapData/Body.cpp`（TileAnimations 加载）+ `Ext/CIsoView/
+        Body.DrawObjects.cpp::drawTerrainAnim`：
+        1. `[TileSet%04d]` 从 0 连续读（`TilesInSet` 坏值按 atoi→0，同
+           `parse_theater_ini`），累计出每个 tileset 的起始 tile_id；
+        2. 动画键既可能在 `[TileSetNNNN]` 段内，也可能在**以 SetName 命名的段**
+           （例：`[*Tunnels A*]`、`[*Road Tunnels A*]`、`[*Water Tunnels*]`）；
+        3. `TileNNAnim=<名>`（NN 两位、1 起）= 该 tileset 第 NN 个 tile 的
+           **第 AttachesTo 号子格**（`sub == AttachesTo` 才画）；
+        4. 绘制锚点：格菱形锚点 `(30*(rx-ry), 15*(rx+ry)+30-15*lv)` 再
+           `+(XOffset - 宽/2, YOffset - 高/2)`（与 FA2 的 `x-W/2+XOff,
+           y-H/2+YOff+15` 同值：FA2 的格锚点本身比这里多 (+30,+15)）；
+        5. 名称为空读不到 SHP（如 `INVISO`）的条目保留但绘制时自动跳过。
+    """
+    secs = _ini_sections(text)
+
+    def _atoi(s, dv=0):
+        try:
+            return int(str(s).strip())
+        except (TypeError, ValueError):
+            return dv
+
+    out = {}
+    total = 0
+    idx = 0
+    while True:
+        sec = secs.get('tileset%04d' % idx)
+        if sec is None:
+            break
+        sname = (sec.get('setname') or '').strip().lower()
+        srcs = [sec]
+        alt = secs.get(sname) if sname else None
+        if alt is not None and alt is not sec:
+            srcs.append(alt)
+        nums = set()
+        for dd in srcs:
+            for k in dd:
+                if len(k) > 8 and k.startswith('tile') and k.endswith('anim') \
+                        and k[4:-4].isdigit():
+                    nums.add(k[4:-4])
+        for nn in nums:
+            nm = ''
+            for dd in srcs:                       # 段内键优先，其次 [SetName] 段
+                nm = (dd.get('tile%sanim' % nn) or '').strip()
+                if nm:
+                    att = _atoi(dd.get('tile%sattachesto' % nn), 0)
+                    xo = _atoi(dd.get('tile%sxoffset' % nn), 0)
+                    yo = _atoi(dd.get('tile%syoffset' % nn), 0)
+                    out[total + int(nn) - 1] = (nm, att, xo, yo)
+                    break
+        total += max(0, _atoi(sec.get('tilesinset'), 0))
+        idx += 1
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # ③ TMP 解码（assets/tmp_file.rs + tmp_decode.rs）
 # --------------------------------------------------------------------------- #
@@ -876,6 +938,195 @@ def _overlay_pal(flags, pal_iso, pal_unit, pal_tib):
     return pal_iso
 
 
+# --------------------------------------------------------------------------- #
+# ⑧ 所属方换色 + 单位 / 建筑 SHP 精灵（2026-12-26 新增）
+# --------------------------------------------------------------------------- #
+# 【所属方换色】unittem/unitubn 等「单位盘」把索引 16..31 留给阵营色：
+#   引擎启动时按 `[Colors]` 的 HSV 算 16 级明暗梯度替换整段（最亮 16 → 最暗 31）。
+#   · `[<House>] Color=<颜色名>`（如 Americans→Gold、Russians→DarkRed）
+#   · `[<颜色名>] = H,S,V`（3 个 0..255 整数）
+#   梯度算法逐字照 vera20k `rules/house_colors.rs`（gamemd 的 f32 采样系数 +
+#   6 扇区整数 HSV→RGB），系数是 `f32` 位模式，不能换算成十进制近似值
+#   （差 1 LSB 整条色带就变）。
+_SATURATION_FACTOR_BITS = (
+    0x3F4422AA, 0x3F4B7F08, 0x3F5289B4, 0x3F591E6A,
+    0x3F5F397A, 0x3F64C0EE, 0x3F69E0D7, 0x3F6E7DB7,
+    0x3F7284E4, 0x3F76167A, 0x3F791E30, 0x3F7B9107,
+    0x3F7D8284, 0x3F7EE5F9, 0x3F7FB848, 0x3F800000,
+)
+_VALUE_FACTOR_BITS = (
+    0x3F7B14BE, 0x3F68AA48, 0x3F5F397A, 0x3F54330F,
+    0x3F47DE65, 0x3F3A37B6, 0x3F2B561A, 0x3F1B52BB,
+    0x3F0A1E5D, 0x3EF050C4, 0x3ECACE62, 0x3EA3F505,
+    0x3E780CBD, 0x3E25C58B, 0x3DA6522F, 0x250D3000,
+)
+
+# 步兵朝向槽位表（gamemd 的 32 dword 表，N/NW/W/SW/S/SE/E/NE 逆时针，vera20k
+# `sim/animation.rs::INFANTRY_FACING_SLOT_TABLE`）：facing 字节 → step32 → 槽位。
+# 尾部两个 7 是原版「北弧提前收口」（facing 236..255 + 0..11 归槽 7），别"修正"。
+_INFANTRY_FACING_SLOT_TABLE = (
+    7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 3, 3,
+    3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 7, 7,
+)
+
+
+def _f32_of_bits(bits):
+    """f32 位模式 → Python float（经 struct，保证与 gamemd 的 f32 值一模一样）。"""
+    return struct.unpack('<f', struct.pack('<I', bits))[0]
+
+
+def _hsv_to_rgb_gamemd(h, s, v):
+    """gamemd 的 6 扇区整数 HSV→RGB（vera20k `rules/color_scheme.rs::hsv_to_rgb`）。"""
+    h = int(h) & 0xFF
+    s = int(s) & 0xFF
+    v = int(v) & 0xFF
+    f = (h * 6) % 255
+    region = (h * 6) // 255
+    p = ((255 - s) * v) // 255
+    q = ((255 - (f * s) // 255) * v) // 255
+    t = ((255 - ((255 - f) * s) // 255) * v) // 255
+    if region == 0:
+        return (v, t, p)
+    if region == 1:
+        return (q, v, p)
+    if region == 2:
+        return (p, v, t)
+    if region == 3:
+        return (p, q, v)
+    if region == 4:
+        return (t, p, v)
+    if region == 5:
+        return (v, p, q)
+    return (v, t, p)
+
+
+def house_color_ramp(rules, house):
+    """所属方名（'Americans' / 'Neutral' …）→ 16 级阵营色 `[(r,g,b)]*16`（无则 None）。
+
+    `rules` 是 `_vfs_ini(vfs, 'rulesmd.ini')` 的结果。索引 16+i 用 ramp[i]：
+    i=0 最亮（原版 idx16=(252,0,0) 位），i=15 最暗（idx31=(32,0,0) 位）。
+    """
+    hs = str(house or '').strip().lower()
+    if not hs:
+        return None
+    sec = (rules or {}).get(hs)
+    if not sec:
+        return None
+    cname = str(sec.get('color') or '').strip().lower()
+    if not cname:
+        return None
+    raw = ((rules or {}).get('colors') or {}).get(cname)
+    if not raw:
+        return None
+    try:
+        hsv = [int(x.strip()) for x in str(raw).split(',')[:3]]
+    except (TypeError, ValueError):
+        return None
+    if len(hsv) != 3:
+        return None
+    h, s, v = hsv
+    out = []
+    for i in range(16):
+        ms = int(_f32_of_bits(_SATURATION_FACTOR_BITS[i]) * s)   # trunc toward 0
+        mv = int(_f32_of_bits(_VALUE_FACTOR_BITS[i]) * v)
+        out.append(_hsv_to_rgb_gamemd(h, min(255, ms), min(255, mv)))
+    return out
+
+
+def remap_pal(pal, ramp):
+    """单位盘 + 阵营 ramp → 换了 16..31 号的新盘（其余索引原样）。"""
+    out = list(pal)
+    out[16:32] = list(ramp)
+    return out
+
+
+def _infantry_facing_slot(facing):
+    """facing（16 位 0..65535 一整圈）→ 步兵 SHP 方向槽（0..7）。
+
+    gamemd：`step32 = (((f16 >> 10) + 1) >> 1) & 0x1F`
+    → `INFANTRY_FACING_SLOT_TABLE[step32]`（vera20k `step32_from_facing16`）。
+    """
+    f16 = int(facing) & 0xFFFF
+    step32 = (((f16 >> 10) + 1) >> 1) & 0x1F
+    return _INFANTRY_FACING_SLOT_TABLE[step32]
+
+
+def _vehicle_facing_slot(facing):
+    """facing（16 位）→ 载具 SHP 方向块槽（0..7）：`(dir + 1) & 7`。
+
+    dir = `(f16 + 0x1000) >> 13 & 7`（四舍五入到 8 方位，北=0 顺时针；= `(f8+16)//32`）；
+    外层 +1 是原版「第 0 块 = NW」的偏移（vera20k `vehicle_facing_slot`）。
+    """
+    f16 = int(facing) & 0xFFFF
+    d = ((f16 + 0x1000) >> 13) & 7
+    return (d + 1) & 7
+
+
+def _unit_layout(art_sec):
+    """载具 SHP 的帧布局参数：`(facings, walk_frames, stand_frames, start_walk, start_stand)`。
+
+    默认值照 vera20k `rules/shp_vehicle_sequence.rs`（UnitType 构造器 + ART 读取）：
+      Facings=8、WalkFrames=12、StandingFrames=0（默认 → 待机回退用 walk 块首帧）、
+      StartWalkFrame=0、StartStandFrame=WalkFrames×Facings（仅 StandingFrames>0 才有意义）。
+    """
+    sec = art_sec or {}
+
+    def _int(k, dv):
+        try:
+            return int(float(str(sec.get(k, '')).strip()))
+        except (TypeError, ValueError):
+            return dv
+
+    fac = _int('facings', 8)
+    if fac <= 0:
+        fac = 1
+    walk = _int('walkframes', 12)
+    if walk < 0:
+        walk = 0
+    stand = _int('standingframes', 0)
+    if stand < 0:
+        stand = 0
+    sw = _int('startwalkframe', 0)
+    ss = _int('startstandframe', walk * fac)
+    return fac, walk, stand, sw, ss
+
+
+def _entity_frames(kind, layout, shp, facing=0):
+    """（kind='infantry'/'vehicle'/'building'）→ `(f, body_fr, shadow_fr)` 或 None。
+
+    影子帧 = 本体帧 + 总帧数//2（SHP 两倍帧结构；空槽是 None 自然跳过）。
+    步兵：默认 Ready `0,1,1`（frame = slot）。载具：StandingFrames>0 →
+    `StartStand + slot*StandingFrames`，否则 `StartWalk + slot*WalkFrames`。
+    建筑：静态第 0 帧。越界/空帧退回第 0 帧；连第 0 帧也没有 ⇒ None。
+    """
+    frames = shp.get('frames') or []
+    n = len(frames)
+    if not n:
+        return None
+    if kind == 'building':
+        f = 0
+    elif kind == 'infantry':
+        f = _infantry_facing_slot(facing)
+    else:
+        fac, walk, stand, sw, ss = layout
+        slot = _vehicle_facing_slot(facing) if fac == 8 else 0
+        if stand > 0:
+            f = ss + slot * stand
+        else:
+            f = sw + slot * walk
+    if not (0 <= f < n) or frames[f] is None:
+        f = 0 if frames[0] is not None else None
+    if f is None:
+        return None
+    body = frames[f]
+    sh = None
+    if n >= 2:
+        hi = f + n // 2
+        if 0 <= hi < n:
+            sh = frames[hi]
+    return f, body, sh
+
+
 def _terrain_registry(vfs):
     """rulesmd 的地形对象段 → `{名字小写: {'spawns_tiberium','is_animated'}}`。
 
@@ -888,7 +1139,8 @@ def _terrain_registry(vfs):
 
 def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                     mp=None, use_level=True, overlays=None, terrain_objs=None,
-                    draw_overlays=True, draw_trees=True):
+                    draw_overlays=True, draw_trees=True,
+                    units=None, buildings=None, draw_entities=True):
     """真实 TMP 底图 → (w, h, bytearray RGB, meta)。
 
     `mp` 取 `map_render.parse_map` 的结果（IsoMapPack5 原始 (x,y) 等距坐标）。
@@ -929,6 +1181,21 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     if not pal_raw:
         raise RuntimeError('找不到调色板：%s（应从 ra2.mix/cache.mix 取）' % tdef['iso_pal'])
     pal = parse_pal(pal_raw)
+    # ③-2 剧场附着的 tile 动画（隧道石拱冠 TUNTOP01..04 / 瀑布 WAxx 等）：
+    #   tile 画完后叠画的 SHP，见 parse_tile_anims 注释。
+    tanims = parse_tile_anims(ini_raw.decode('utf-8', 'replace'))
+    tanim_cache = {}
+
+    def _tanim_sprite(name):
+        """动画名 → (shp, 帧0) 或 None（读不到/空帧）。按名缓存。"""
+        if name in tanim_cache:
+            return tanim_cache[name]
+        nm = name.strip()
+        raw = vfs.read('%s.%s' % (nm, tdef['ext'])) or vfs.read('%s.shp' % nm)
+        shp = parse_shp(raw) if raw else None
+        fr = shp['frames'][0] if (shp and shp['frames']) else None
+        tanim_cache[name] = (shp, fr) if fr else None
+        return tanim_cache[name]
     # ★★2026-12-26 第二轮定案（vera20k overlay_atlas / bridge_atlas）：
     #   overlay SHP 的盘按**类型 flags 分流**（不再全用同一套）：
     #     · Wall=yes/IsVeins/IsVeinholeMonster → unit 盘（unitubn.pal：红砖墙/灰铁栅）
@@ -1008,7 +1275,23 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             cell = clear_cell
         sx = (TILE_W // 2) * (rx - ry) - (TILE_W // 2) + cell['ox']
         sy = (TILE_H // 2) * (rx + ry) + (TILE_H // 2) - HEIGHT_STEP * int(lv) + cell['oy']
-        placed.append((rx + ry, rx, sx, sy, cell))
+        # tile 动画（拱冠/瀑布）：附着子格对上了才画，紧跟该格 TMP 之后（引擎序）
+        pl_anim = None
+        ta = tanims.get(tid)
+        if ta and sub == ta[1]:
+            aspr = _tanim_sprite(ta[0])
+            if aspr is not None:
+                ashp, afr = aspr
+                ax = (TILE_W // 2) * (rx - ry)
+                ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * int(lv)
+                # 位置校准 (+60, +67)：FA2SP HDM（12-19 实装 dll）画出的拱冠比
+                # FA2sp master 公式（x-W/2+XOff, y-H/2+YOff+15）整体偏右 60、偏下 67；
+                # 拿 SAVE6E87 的 3 处 TUNTOP04 与 FA2 截图做带掩膜 NCC，位移
+                # (60,67) 处相关度 1.000（±1px 掉到 0.77）→ 定死这两个像素常量。
+                pl_anim = (ashp, afr,
+                           ax + (TILE_W - ashp['w']) // 2 + ta[2] + 60,
+                           ay + (TILE_H - ashp['h']) // 2 + ta[3] + 67)
+        placed.append((rx + ry, rx, sx, sy, cell, pl_anim))
     if not placed:
         raise RuntimeError('没有解析出任何可贴图的 tile')
 
@@ -1089,13 +1372,137 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             tree_items.append((rx + ry, rx, ax, ay, shp, shp['frames'][0], shadow,
                                pal_unit if spawns else pal))
 
+    # ---- 单位 / 建筑（SHP 精灵，2026-12-26）----
+    # 锚点 = 格菱形中心 `(30*(rx-ry), 15*(rx+ry)+30-15*lv)`，再加 `帧 x,y − 画布中心`
+    #   （与 overlay / 树同一公式）。调色板 = 单位盘 + 所属方 16..31 色带
+    #   （`house_color_ramp`）；影子帧 = 本体 + 总帧数//2（两倍帧结构）。
+    # 绘制序与地形一致：`rx+ry` 升序、同排 `rx` 升序（等距遮挡）。
+    ent_items = []           # (sum, rx, ax, ay, shp, body, shadow, pal)
+    unit_fallback = []       # 没有可用 SHP（VXL 载具/无素材）或帧解不出的单位
+    bld_fallback = []
+    n_units = n_blds = 0
+    if draw_entities and (units or buildings):
+        art_e = _vfs_ini(vfs, 'artmd.ini')
+        rules_e = _vfs_ini(vfs, 'rulesmd.ini')
+        pal_house_cache = {}
+
+        def _pal_of(house):
+            key = str(house or '').strip().lower()
+            if key in pal_house_cache:
+                return pal_house_cache[key]
+            ramp = house_color_ramp(rules_e, key)
+            p = remap_pal(pal_unit, ramp) if ramp else pal_unit
+            pal_house_cache[key] = p
+            return p
+
+        def _yn(v):
+            return str(v or '').strip().lower() in ('yes', 'true', '1')
+
+        plan_cache = {}
+
+        def _plan(tname, cls):
+            """→ `(shp, kind, layout)` 或 None（无 SHP / 体素单位）。按 (类型, 类) 缓存。"""
+            k = (str(tname or '').upper(), cls)
+            if k in plan_cache:
+                return plan_cache[k]
+            tl = str(tname or '').strip().lower()
+            asec = art_e.get(tl) or {}
+            rsec = rules_e.get(tl) or {}
+            img = (asec.get('image') or rsec.get('image') or str(tname or '')).strip()
+            res = None
+            if img:
+                # 载具 art `Voxel=yes` ⇒ 引擎画体素模型（不是 SHP 贴图）⇒ 不画精灵
+                if cls == 'vehicle' and _yn(asec.get('voxel')):
+                    res = None
+                else:
+                    shp = _sprite_of(vfs, tdef, img, asec)
+                    if shp and shp.get('frames'):
+                        if cls == 'infantry':
+                            res = (shp, 'infantry', None)
+                        elif cls == 'vehicle':
+                            res = (shp, 'vehicle', _unit_layout(asec))
+                        else:
+                            res = (shp, 'building', None)
+            plan_cache[k] = res
+            return res
+
+        def _put(rx, ry, tname, cls, house, facing, fb):
+            nonlocal n_units, n_blds
+            pl = _plan(tname, cls)
+            if not pl:
+                fb.append((rx, ry))
+                return
+            shp, kind, layout = pl
+            fr = _entity_frames(kind, layout, shp, facing)
+            if fr is None:
+                fb.append((rx, ry))
+                return
+            _f, body, shadow = fr
+            lv = _cell_lv(rx, ry)
+            ax = (TILE_W // 2) * (rx - ry)
+            ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
+            ent_items.append((rx + ry, rx, ax, ay, shp, body, shadow, _pal_of(house)))
+            if cls == 'building':
+                n_blds += 1
+            else:
+                n_units += 1
+
+        for it in (units or ()):              # dict 或 (x, y, type, house[, class[, facing]])
+            if isinstance(it, dict):
+                rx, ry = it.get('x'), it.get('y')
+                tname = it.get('type')
+                house = it.get('house')
+                cls = str(it.get('class') or '').strip().lower()
+                facing = it.get('facing') or 0
+            else:
+                t = tuple(it) + ('',) * max(0, 6 - len(it))
+                rx, ry, tname, house = t[0], t[1], t[2], t[3]
+                cls = str(t[4] or '').strip().lower()
+                facing = t[5] or 0
+            if rx is None or ry is None or not tname:
+                continue
+            rx, ry = int(rx), int(ry)
+            if cls not in ('infantry', 'vehicle'):
+                cat = str((rules_e.get(str(tname).strip().lower()) or {})
+                          .get('category', '')).strip().lower()
+                cls = 'infantry' if cat == 'soldier' else 'vehicle'
+            try:
+                facing = int(facing) & 0xFFFF
+            except (TypeError, ValueError):
+                facing = 0
+            _put(rx, ry, tname, cls, house, facing, unit_fallback)
+
+        for it in (buildings or ()):          # dict 或 (x, y, type, house)
+            if isinstance(it, dict):
+                rx, ry, tname, house = (it.get('x'), it.get('y'),
+                                        it.get('type'), it.get('house'))
+            else:
+                t = tuple(it) + ('',) * max(0, 4 - len(it))
+                rx, ry, tname, house = t[0], t[1], t[2], t[3]
+            if rx is None or ry is None or not tname:
+                continue
+            _put(int(rx), int(ry), tname, 'building', house, 0, bld_fallback)
+
+        ent_items.sort(key=lambda e: (e[0], e[1]))
+
     def _rect_of(x0, y0, fr):
         return (x0, y0, x0 + fr['w'], y0 + fr['h'])
 
     rects = [(p[2], p[3], p[2] + p[4]['w'], p[3] + p[4]['h']) for p in placed]
+    n_tanim = 0
+    for p in placed:                      # tile 动画（拱冠/瀑布）的包围盒也要算进画布
+        if p[5] is not None:
+            _ashp, _afr, ax0, ay0 = p[5]
+            rects.append((ax0, ay0, ax0 + _afr['w'], ay0 + _afr['h']))
+            n_tanim += 1
     for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
         rects.append(_rect_of(x0, y0, fr))
     for _s, _rx, ax, ay, shp, body, shadow, _tpal in tree_items:
+        for fr in (shadow, body):
+            if fr:
+                rects.append(_rect_of(ax + fr['x'] - shp['w'] // 2,
+                                      ay + fr['y'] - shp['h'] // 2, fr))
+    for _s, _rx, ax, ay, shp, body, shadow, _epal in ent_items:
         for fr in (shadow, body):
             if fr:
                 rects.append(_rect_of(ax + fr['x'] - shp['w'] // 2,
@@ -1111,7 +1518,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     buf = bytearray(bytes(bg) * (w * h)) if bg != (0, 0, 0) else bytearray(w * h * 3)
     # 绘制序 = 引擎序（rx+ry 升序，同排 rx 升序）—— 已在 diamond_cells 里排好
     stride = w * 3
-    for _s, _rx, sx, sy, cell in placed:
+    for _s, _rx, sx, sy, cell, pl_anim in placed:
         dx = sx - min_x
         dy = sy - min_y
         for j, i, rgb in _cell_runs(cell, pal):
@@ -1123,6 +1530,11 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 continue
             o = yy * stride + xx * 3
             buf[o:o + len(rgb)] = rgb
+        if pl_anim is not None:
+            # ★tile 动画（TUNTOP 拱冠/瀑布）：紧跟该格 TMP 之后画（FA2 同序）
+            _ashp, _afr, ax0, ay0 = pl_anim
+            _blit_runs(buf, stride, w, h, ax0 - min_x, ay0 - min_y,
+                       _frame_runs(_afr, pal))
     # 覆盖物：底图之后、按引擎格序（盘按类型分流：墙/围栏=unit、矿=theater、桥/岩石=iso）
     for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
         _blit_runs(buf, stride, w, h, x0 - min_x, y0 - min_y, _frame_runs(fr, fr_pal))
@@ -1137,6 +1549,17 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                    ax + body['x'] - shp['w'] // 2 - min_x,
                    ay + body['y'] - shp['h'] // 2 - min_y,
                    _frame_runs(body, tpal))
+    # 单位 / 建筑：按深度序逐个「先影后体」（影子只压暗，与树同法）
+    for _s, _rx, ax, ay, shp, body, shadow, epal in ent_items:
+        if shadow:
+            _blit_shadow(buf, stride, w, h,
+                         ax + shadow['x'] - shp['w'] // 2 - min_x,
+                         ay + shadow['y'] - shp['h'] // 2 - min_y,
+                         _frame_mask_runs(shadow))
+        _blit_runs(buf, stride, w, h,
+                   ax + body['x'] - shp['w'] // 2 - min_x,
+                   ay + body['y'] - shp['h'] // 2 - min_y,
+                   _frame_runs(body, epal))
     if scale > 1:
         out = bytearray(w * h * scale * scale * 3)
         ow = w * scale
@@ -1154,7 +1577,9 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             'ini': tdef['ini'], 'pal': tdef['iso_pal'],
             'tiles': len(placed), 'fill': n_fill, 'fill_tile': 0, 'lv0': lv0,
             'files': len(tmp_cache),
-            'ovl': len(ovl_items), 'trees': len(tree_items),
+            'ovl': len(ovl_items), 'trees': len(tree_items), 'tanim': n_tanim,
+            'units': n_units, 'blds': n_blds,
+            'ufb': unit_fallback, 'bfb': bld_fallback,
             'ovl_fallback': ovl_fallback, 'tree_fallback': tree_fallback,
             'missing': [k for k, v in tmp_cache.items() if v is None][:10],
             'offset': (min_x, min_y), 'px': (w * scale, h * scale)}

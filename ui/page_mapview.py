@@ -82,6 +82,9 @@ class MapViewPage(object):
                        '路径点**以存档为准**（引擎读档走存档）：绿圆白字 = 存档里的号、画在存档坐标；'
                        '橙圈 +「号*」= 地图 [Waypoints] 里同号坐标不同（两边不一致，看绿圆）；'
                        '灰空心圈 = 只有地图有、存档里没有的号。单位要 ≥5 倍才画。\n'
+                       '★真地形（TMP）模式下勾「单位」= 把存档里的**单位与建筑**按真实 SHP 精灵'
+                       '画进底图（所属方 16 级换色、影子帧、朝向帧；体素载具（Voxel=yes）没有 SHP '
+                       '贴图 ⇒ 保留琥珀方块标记）。取消勾选即整层撤掉。\n'
                        '单元标记（CellTag 挂接点）：默认开，同一个 CellTag 的格子画成同色。点中一格，'
                        '信息栏会写「★单元标记：N 个（CellTag → 触发名）」；'
                        '「🧹 删该格标记」把这格从 CellTag 上解挂（清 CellClass +80、挂接数 −1，'
@@ -432,7 +435,7 @@ class MapViewPage(object):
         self.mv_power_lbl.pack(anchor='w', pady=(2, 0))
         self.mv_state = {'mp': None, 'ok': False, 'scale': 8, 'img': None,
                          'blds': [], 'occ': {}, 'sel': None, 'path': None,
-                         'gdata': None, 'wpdata': None, 'udata': None,
+                         'gdata': None, 'wpdata': None, 'udata': None, 'bdata': None,
                          'marks': None, 'canv': None, 'last_disp': None,
                          'ortho': None, 'size0': None}
         return f
@@ -453,7 +456,7 @@ class MapViewPage(object):
         p = getattr(getattr(self.doc, '_map', None), 'path', st.get('path')) if self.doc else None
         st.update({'mp': None, 'ok': False, 'img': None, 'blds': [],
                    'occ': {}, 'sel': None, 'path': p, 'gdata': None, 'dims': None,
-                   'wpdata': None, 'udata': None, 'canv': None, 'marks': None,
+                   'wpdata': None, 'udata': None, 'bdata': None, 'canv': None, 'marks': None,
                    'last_disp': None, 'ortho': None, 'size0': None})
         self.mv_canvas.delete('all')
         self.mv_info.config(text='')
@@ -612,6 +615,7 @@ class MapViewPage(object):
         st['gdata'] = None          # 换地图/换档 ⇒ 缓存的建筑/单位/路径点全部作废
         st['wpdata'] = None
         st['udata'] = None
+        st['bdata'] = None
         self.status.set('正在校验「地图 ↔ 存档」…')
         self.update_idletasks()
         try:
@@ -1233,6 +1237,25 @@ class MapViewPage(object):
         st = getattr(self, 'mv_state', None) or {}
         if not st.get('ok') and not st.get('canv'):
             return
+        # ★2026-12-26：真图模式下「单位」开关管的是**烘焙进底图的 SHP 精灵层**
+        #   （单位 + 建筑，含所属方换色/影子）⇒ 切换必须整图重渲染；
+        #   未贴图的（体素载具等）仍用方块标记画在画布上。
+        if self._mv_tm_on():
+            try:
+                self._mv_render_true()
+                tm = st.get('tm') or {}
+                if self.mv_units.get():
+                    self.status.set('已显示真实单位 %d 个 / 建筑 %d 栋（体素/无贴图 %d 个画方块）'
+                                    % (tm.get('units', 0), tm.get('blds', 0),
+                                       len(tm.get('ufb') or []) + len(tm.get('bfb') or [])))
+                else:
+                    self.status.set('已隐藏单位/建筑（SHP 精灵层）')
+            except Exception as e:
+                try:
+                    self.status.set('重绘单位/建筑失败：%s' % e)
+                except Exception:
+                    _swallow()
+            return
         try:
             c.delete('unit')
             if self.mv_units.get():
@@ -1252,15 +1275,14 @@ class MapViewPage(object):
             except Exception:
                 _swallow()
 
-    def _mv_units(self):
-        """存档里的**单位**（步兵/载具实例记录）→ `[(x, y, 类型, 所属方)]`。
+    def _mv_unit_rows(self):
+        """单位**完整记录**（含 class/facing）→ `[dict]`（缓存 `mv_state['udata']`）。
 
         ★数据源用 `doc.unit_records()`（单位实例记录，权威）而不是 `house_placements()`：
           后者是"建筑与单位混排"的布置表，在**测试/重开局的档里经常是空的**
           （实测 `SAVE5AF1` / `SAVE26E9` 都是 0 条），只有正儿八经的任务档才有内容。
           `unit_records()` 在 `光棱 飞碟干净.SAV` 上读出 1420 条（1365 条带坐标）、耗时 0.4 秒，
           其中 55 条没有坐标 = 模板/未部署的记录，直接丢掉。
-        缓存到 `mv_state['udata']`，换图/换档时清。
         """
         st = self.mv_state
         if st.get('udata') is not None:
@@ -1272,11 +1294,49 @@ class MapViewPage(object):
                     x, y = r.get('x'), r.get('y')
                     if x is None or y is None:
                         continue
-                    out.append((int(x), int(y), str(r.get('type') or '?'),
-                                str(r.get('house') or '')))
+                    try:
+                        facing = int(r.get('facing') or 0) & 0xFFFF
+                    except (TypeError, ValueError):
+                        facing = 0
+                    out.append({'x': int(x), 'y': int(y),
+                                'type': str(r.get('type') or '?'),
+                                'house': str(r.get('house') or ''),
+                                'class': str(r.get('class') or ''),
+                                'facing': facing})
             except Exception:
                 out = []
         st['udata'] = out
+        return out
+
+    def _mv_units(self):
+        """存档里的**单位**（步兵/载具实例记录）→ `[(x, y, 类型, 所属方)]`（旧接口）。"""
+        return [(r['x'], r['y'], r['type'], r['house']) for r in self._mv_unit_rows()]
+
+    def _mv_blds(self):
+        """存档里的**建筑** → `[{'x','y','type','house'}]`（house 键转名字；缓存 `bdata`）。"""
+        st = self.mv_state
+        if st.get('bdata') is not None:
+            return st['bdata']
+        gk = {}
+        try:
+            gk = {v: k for k, v in (self.doc.house_keys() or {}).items()}
+        except Exception:
+            gk = {}
+        out = []
+        for b in (st.get('blds') or []):
+            x, y = b.get('x'), b.get('y')
+            if x is None or y is None:
+                continue
+            h = b.get('house')
+            if isinstance(h, int) or (isinstance(h, str) and h.isdigit()):
+                try:
+                    h = gk.get(int(h), str(h))
+                except (TypeError, ValueError):
+                    h = str(h)
+            out.append({'x': int(x), 'y': int(y),
+                        'type': str(b.get('type') or '?'),
+                        'house': str(h or '')})
+        st['bdata'] = out
         return out
 
     def _mv_terr_text(self, x, y):
@@ -1773,11 +1833,20 @@ class MapViewPage(object):
             except Exception:
                 _swallow()
             tm = st.get('tm') or {}
-            self.status.set('真实地形（TMP）：%d× · %s 格（填充 %s + 地图 %s）· 覆盖物 %s · 树/石 %s'
-                            '（滚轮/± 调 1~4×；点格选位/叠加层照旧）'
+            _uinfo = ''
+            try:
+                if self.mv_units.get():
+                    _uinfo = ' · 单位 %s/建筑 %s（未贴图 %s）' % (
+                        tm.get('units', 0), tm.get('blds', 0),
+                        len(tm.get('ufb') or []) + len(tm.get('bfb') or []))
+            except Exception:
+                _swallow()
+            self.status.set('真实地形（TMP）：%d× · %s 格（填充 %s + 地图 %s）· 覆盖物 %s · 树/石 %s · 拱冠动画 %s'
+                            '%s（滚轮/± 调 1~4×；点格选位/叠加层照旧）'
                             % (int(st.get('scale') or 1), tm.get('tiles'),
                                tm.get('fill'), len(st['mp'].get('terrain') or {}),
-                               tm.get('ovl'), tm.get('trees')))
+                               tm.get('ovl'), tm.get('trees'), tm.get('tanim', 0),
+                               _uinfo))
 
     def _mv_render_true(self):
         """真实地形渲染（mv_render 的分支）：TMP 底图 → PhotoImage → 叠加层。"""
@@ -1817,11 +1886,27 @@ class MapViewPage(object):
         except Exception:
             trees = None
             _swallow()
+        # 单位 / 建筑（2026-12-26）：勾了「单位」才把真实 SHP 精灵烘焙进底图
+        #   （所属方换色 + 影子；体素载具/无素材的退回方块标记，见 _mv_tm_draw_units）
+        want_u = bool(self.mv_units.get()) if hasattr(self, 'mv_units') else False
+        us_rows = bd_rows = None
+        if self.doc and want_u:
+            try:
+                us_rows = self._mv_unit_rows()
+            except Exception:
+                us_rows = None
+                _swallow()
+            try:
+                bd_rows = self._mv_blds()
+            except Exception:
+                bd_rows = None
+                _swallow()
         w, h, buf, meta = tr.render_true_map(
             gdir, st.get('path') or '', vfs=self._mv_tm_vfs(gdir),
             scale=1, use_level=True, mp=st['mp'],
             overlays=ovl, terrain_objs=trees,
-            draw_overlays=draw_ovl, draw_trees=draw_tree)
+            draw_overlays=draw_ovl, draw_trees=draw_tree,
+            units=us_rows, buildings=bd_rows, draw_entities=want_u)
         png = mr.to_png(w, h, buf, level=1)
         try:
             img = tk.PhotoImage(data=base64.b64encode(png))
@@ -1838,6 +1923,9 @@ class MapViewPage(object):
                     'files': meta.get('files'), 'tiles': meta.get('tiles'),
                     'fill': meta.get('fill'), 'lv0': meta.get('lv0', 0),
                     'ovl': meta.get('ovl', 0), 'trees': meta.get('trees', 0),
+                    'tanim': meta.get('tanim', 0),
+                    'units': meta.get('units', 0), 'blds': meta.get('blds', 0),
+                    'ufb': meta.get('ufb') or [], 'bfb': meta.get('bfb') or [],
                     'ovl_fb': meta.get('ovl_fallback') or [],
                     'tree_fb': meta.get('tree_fallback') or []}
         c = self.mv_canvas
@@ -1981,14 +2069,23 @@ class MapViewPage(object):
         return n
 
     def _mv_tm_draw_units(self, c):
+        """真图模式的单位/建筑标记层：SHP 已经画进底图，这里只给**没贴图的**画方块。
+
+        fallback 来自 `tm['ufb']`（单位：体素载具 `Voxel=yes` / 读不到素材）与
+        `tm['bfb']`（建筑）；两者皆空 ⇒ 什么都不画。
+        """
         if not (self.mv_units.get() if hasattr(self, 'mv_units') else False):
             return 0
-        us = self._mv_units()
-        if not us:
-            return 0
+        st = self.mv_state
+        tm = st.get('tm') or {}
+        pts = list(tm.get('ufb') or []) + list(tm.get('bfb') or [])
         per = {}
-        for x0, y0, _t, _h in us:
-            per[(int(x0), int(y0))] = per.get((int(x0), int(y0)), 0) + 1
+        for p in pts:
+            try:
+                k = (int(p[0]), int(p[1]))
+            except Exception:
+                continue
+            per[k] = per.get(k, 0) + 1
         r = 4.0
         n = 0
         for (x, y), cnt in per.items():

@@ -8943,6 +8943,13 @@ class SaveDoc(object):
                                 'key': struct.unpack_from('<I', pl, ro + 16)[0],
                                 'cell': _ck,
                                 'x': _pxy[0], 'y': _pxy[1], 'pos_src': _pos_src,
+                                # ★2026-12-26 朝向社会 16 位（0..65535 一整圈，FacingClass 的
+                                #   Current）：跨 6 种单位类/3 份档验证 —— CLEG/SHK/E1/FV/APOC/AMCV
+                                #   与 SAVE4823 的 653 台**全不相同**、范围 51..65460，且紧跟的
+                                #   `+990` 为 0、`+992`=1（转向状态位），符合朝向结构。
+                                #   只读参考（地图真图选朝向帧用），不是编辑字段。
+                                'facing': (struct.unpack_from('<H', pl, ro + 988)[0]
+                                           if size > 990 else 0),
                                 'house_key': struct.unpack_from('<I', pl, ro + self.UNIT_HOUSE_OFF[0])[0]
                                 if size > self.UNIT_HOUSE_OFF[0] + 4 else 0,
                                 'house': hname.get(

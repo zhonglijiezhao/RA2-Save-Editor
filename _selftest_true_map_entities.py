@@ -1,0 +1,191 @@
+# -*- coding: utf-8 -*-
+"""自检：真图模式下的单位 / 建筑 SHP 精灵（2026-12-26）。
+
+核心断言（不依赖 Tk）：
+  ① 所属方颜色 ramp（rules `[Colors]` HSV → 16 级，vera20k `house_colors.rs` 同款）：
+     Americans=Gold、Russians=DarkRed；16 级单调变暗；索引 16..31 整段替换、其余不动。
+  ② 朝向 → 帧槽：步兵方向表（facing 16 位 → step32 → 槽）、载具 `(dir+1)&7`。
+  ③ 帧号：步兵默认 Ready `0,1,1`（frame=slot）；载具 `StandingFrames=0` → 走 walk 块
+     （slot×WalkFrames）；建筑静态帧 0，影子帧 = n//2。
+  ④ 实际渲染（SAVE6E87）：
+     - 带实体渲染：meta['units']/['blds'] 计数、体素载具（FV/APOC/AMCV）进 `ufb`；
+     - 与「不带实体」的 buf 像素差 > 0（实体确实画进去了）；
+     - 同一单位 facing=0 与 0x8000 的渲染结果不同（朝向生效）；
+     - 阵营换色：Americans 与 Russians 渲染出的像素颜色集合不同。
+依赖 E:/YURI 与 SAVE6E87.SAV；缺样本跳过不 FAIL（铁律 6）。
+"""
+import io
+import os
+import struct
+import sys
+
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, 'core'))
+
+import tile_render as tr
+
+GAME = r'E:/YURI'
+SAV = r'E:/YURI/SAVE6E87.SAV'
+OK, FAIL = [], []
+
+
+def ck(c, msg):
+    (OK if c else FAIL).append(msg)
+    print('  [%s] %s' % ('PASS' if c else 'FAIL', msg))
+
+
+def _state():
+    """加载样本档 → dict（SKIP 时返回 None）。"""
+    if not (os.path.exists(SAV) and os.path.isdir(GAME)):
+        print('SKIP：样本存档/游戏目录不存在')
+        return None
+    from core.editor_core import SaveDoc
+    import map_render as mr
+    doc = SaveDoc(SAV)
+    mp = doc.terrain_from_save('NEWURBAN')
+    if not (mp.get('terrain') or {}):
+        print('SKIP：样本地形为空')
+        return None
+    ovc = doc.overlay_cells() or {}
+    ovd = doc.overlay_data_cells() or {}
+    overlays = {xy: (t, ovd.get(xy, 0)) for xy, t in ovc.items()}
+    trees = [(t.get('x'), t.get('y'), t.get('type')) for t in (doc.terrain_objects() or [])]
+    gk = {v: k for k, v in (doc.house_keys() or {}).items()}
+    units = []
+    for r in doc.unit_records() or []:
+        if r.get('x') is None or r.get('y') is None:
+            continue
+        units.append({'x': int(r['x']), 'y': int(r['y']), 'type': r.get('type'),
+                      'house': r.get('house'), 'class': r.get('class'),
+                      'facing': int(r.get('facing') or 0)})
+    blds = []
+    for b in doc.buildings() or []:
+        h = b.get('house')
+        if isinstance(h, int):
+            h = gk.get(h, str(h))
+        blds.append({'x': int(b['x']), 'y': int(b['y']), 'type': b.get('type'),
+                     'house': h})
+    return {'doc': doc, 'mp': mp, 'overlays': overlays, 'trees': trees,
+            'units': units, 'blds': blds, 'vfs': tr.GameVfs(GAME)}
+
+
+def _render(S, units=None, blds=None, with_ent=True):
+    w, h, buf, meta = tr.render_true_map(
+        GAME, '', vfs=S['vfs'], scale=1, mp=S['mp'],
+        overlays=S['overlays'], terrain_objs=S['trees'],
+        units=units, buildings=blds, draw_entities=with_ent)
+    return w, h, buf, meta
+
+
+def _diff(a, b):
+    if len(a) != len(b):
+        return -1
+    return sum(1 for i in range(0, len(a), 3) if a[i:i + 3] != b[i:i + 3])
+
+
+def main():
+    S = _state()
+    if S is None:
+        return 0
+    vfs = S['vfs']
+    rules = tr._vfs_ini(vfs, 'rulesmd.ini')
+
+    print('① 所属方颜色 ramp（rules [Colors] HSV → 16 级）')
+    ramp_am = tr.house_color_ramp(rules, 'Americans')
+    ramp_ru = tr.house_color_ramp(rules, 'Russians')
+    ck(ramp_am and len(ramp_am) == 16, 'Americans → 16 级 ramp')
+    ck(ramp_ru and len(ramp_ru) == 16, 'Russians → 16 级 ramp')
+    if ramp_am:
+        # Gold = 43,239,255：亮（黄）→ 暗；首级最亮
+        l0 = sum(ramp_am[0])
+        l15 = sum(ramp_am[-1])
+        ck(l0 > l15, 'Americans ramp 由亮到暗（首 %s 亮于末 %s）' % (l0, l15))
+        ck(ramp_am[0][2] < 120 and ramp_am[0][0] > 150 and ramp_am[0][1] > 150,
+           'Gold 首级为黄（高 R/G 低 B）：%s' % (ramp_am[0],))
+        ck(all(ramp_am[i] != ramp_am[i + 1] for i in range(15)), '16 级两两不同')
+    if ramp_ru:
+        ck(ramp_ru[0][0] > ramp_ru[0][2] * 2, 'DarkRed 首级偏红：%s' % (ramp_ru[0],))
+    pal = [(i, i, i) for i in range(256)]
+    rp = tr.remap_pal(pal, ramp_am)
+    ck(rp[:16] == pal[:16] and rp[32:] == pal[32:], 'remap_pal 只改 16..31，其余不变')
+    ck(rp[16:32] == list(ramp_am), 'remap_pal 16..31 = ramp 16 级')
+    ck(tr.house_color_ramp(rules, 'NoSuchHouse') is None, '未知所属方 → None')
+    ck(tr.house_color_ramp(rules, '') is None, '空所属方 → None')
+
+    print('② 朝向 → 帧槽（16 位 facing）')
+    ck(tr._infantry_facing_slot(0) == 7, '步兵 facing=0 → 槽 7（表首项，北弧收口）')
+    ck(tr._infantry_facing_slot(0x2000) == 6, '步兵 facing=0x2000 → 槽 6')
+    ck(tr._infantry_facing_slot(0xFFFF) == 7, '步兵 facing=0xFFFF → 槽 7')
+    ck(tr._vehicle_facing_slot(0) == 1, '载具 facing=0 → 槽 1（NW 起步）')
+    ck(tr._vehicle_facing_slot(0x2000) == 2, '载具 facing=0x2000 → 槽 2')
+    ck(tr._vehicle_facing_slot(0xE000) == 0, '载具 facing=0xE000 → 槽 0（回绕）')
+    ck(len({tr._infantry_facing_slot(v) for v in range(0, 0x10000, 0x800)}) == 8,
+       '步兵全周覆盖 8 个槽')
+    ck(len({tr._vehicle_facing_slot(v) for v in range(0, 0x10000, 0x800)}) == 8,
+       '载具全周覆盖 8 个槽')
+
+    print('③ 帧号选择（_entity_frames）')
+
+    def _fake(n):
+        return {'frames': [{'x': 0, 'y': 0, 'w': 1, 'h': 1, 'pixels': b'\x01'}
+                           for _ in range(n)]}
+    shp = _fake(16)
+    f, body, shadow = tr._entity_frames('infantry', None, shp, 0)
+    ck(f == 7 and shadow is shp['frames'][7 + 8], '步兵 stand 帧 = 槽（7），影子 = +n/2')
+    f2, _, _ = tr._entity_frames('infantry', None, shp, 0x2000)
+    ck(f2 == 6, '步兵 0x2000 → 帧 6（方向槽）')
+    layout = tr._unit_layout({})
+    ck(layout == (8, 12, 0, 0, 96), '载具默认布局 (facings=8, walk=12, stand=0, sw=0, ss=96)：%s'
+       % (layout,))
+    f3, _, _ = tr._entity_frames('vehicle', layout, _fake(200), 0)
+    ck(f3 == 12, '载具 stand=0 → walk 块首帧（slot1×12=12）')
+    lay2 = tr._unit_layout({'facings': '8', 'standingframes': '1', 'startstandframe': '32'})
+    f4, _, _ = tr._entity_frames('vehicle', lay2, _fake(200), 0x2000)
+    ck(f4 == 32 + 2 * 1, '载具 StandingFrames=1 → StartStand + slot×1 = 34')
+    fb = _fake(6)
+    f5, b5, s5 = tr._entity_frames('building', None, fb, 0)
+    ck(f5 == 0 and b5 is fb['frames'][0] and s5 is fb['frames'][3],
+       '建筑静态帧 0 + 影子帧 n//2')
+    ck(tr._entity_frames('infantry', None, {'frames': [None, None]}, 0) is None,
+       '全空帧 SHP → None（走 fallback）')
+    f7, _, _ = tr._entity_frames('infantry', None, shp, 0xF000)
+    ck(0 <= f7 < 16, '越界/回绕仍在帧范围内（%s）' % f7)
+
+    print('④ 实际渲染（SAVE6E87：单位 22 / 建筑 73）')
+    w0, h0, buf0, meta0 = _render(S, with_ent=False)
+    ck(meta0.get('units') == 0 and meta0.get('blds') == 0, '不传实体时 units=blds=0')
+    w1, h1, buf1, meta1 = _render(S, S['units'], S['blds'], True)
+    ck(w1 == w0 and h1 == h0, '带实体渲染画布尺寸一致（%dx%d）' % (w1, h1))
+    ck(meta1.get('units', 0) > 0, '单位贴图数 > 0（%s）' % meta1.get('units'))
+    ck(meta1.get('blds', 0) > 0, '建筑贴图数 > 0（%s）' % meta1.get('blds'))
+    ck(len(meta1.get('ufb') or []) >= 1, '体素/无贴图单位进 fallback（%d 个）'
+       % len(meta1.get('ufb') or []))
+    ck(len(meta1.get('bfb') or []) == 0, '建筑全部有 SHP（bfb=0）')
+    nd = _diff(buf0, buf1)
+    ck(nd > 500, '带实体 vs 无实体 像素差 %d > 500（实体确实画上）' % nd)
+    # 采样某个已贴图单位中心附近：带实体版颜色集合不同于无实体版
+    u0 = S['units'][0]
+    ck(u0['type'] in ('CLEG', 'SHK', 'E1'), '首个单位为可贴图步兵（%s）' % u0['type'])
+
+    # 朝向生效：同一单位 facing 换半圈 → 渲染像素不同
+    base = {'x': S['units'][0]['x'], 'y': S['units'][0]['y'],
+            'type': S['units'][0]['type'], 'house': S['units'][0]['house'],
+            'class': S['units'][0]['class']}
+    wA, hA, bufA, mA = _render(S, [dict(base, facing=0)], [], True)
+    wB, hB, bufB, mB = _render(S, [dict(base, facing=0x8000)], [], True)
+    dAB = _diff(bufA, bufB)
+    ck(dAB > 20, '同单位 facing 0 vs 0x8000 渲染差 %d 像素（朝向生效）' % dAB)
+    # 换阵营：Americans vs Russians
+    wC, hC, bufC, mC = _render(S, [dict(base, house='Americans', facing=0)], [], True)
+    wD, hD, bufD, mD = _render(S, [dict(base, house='Russians', facing=0)], [], True)
+    dCD = _diff(bufC, bufD)
+    ck(dCD > 20, '同位置 Americans vs Russians 渲染差 %d 像素（所属方换色生效）' % dCD)
+
+    print('\n结果：%d 通过 / %d 失败' % (len(OK), len(FAIL)))
+    return 1 if FAIL else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main() or 0)
