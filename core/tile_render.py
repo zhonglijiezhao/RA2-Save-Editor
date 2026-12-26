@@ -58,44 +58,62 @@ HEIGHT_STEP = 15
 
 # 各 theater 的定义（rules/theater.rs::THEATER_DEFS 的 Python 版）
 #
-# ★2026-12-26 新增 `ovl_pal`（overlay SHP 调色板）与 `nt_letter`（NewTheater 字母）：
-#   · **NEWURBAN 的 overlay SHP（墙/桥）用 `isolun.pal`**！实证（SAVE6E87）：
-#     CNKRMW 墙帧主索引 104-110 与 BRIDGE.UBN 桥帧在 isoubn.pal 下=黄绿粉斑驳、
-#     unitubn.pal 下=红棕/品红，唯独 isolun.pal 内容下=浅灰白墙+深灰桥面白护栏，
-#     与玩家游戏内截图逐色吻合。官方 ra2md.mix 全家桶（13 pal）把新城市的
-#     SHP 盘内容排在了 isolun 槽位（官方盘复用/槽位现象，8 个安装逐字节一致）；
-#     TMP（iso 通道）仍用 isoubn.pal（草地暖黄绿正常）。
-#   · NewTheater=yes（art.ini）按**文件名第 2 个字母**取分剧场 SHP：
+# ★2026-12-26 第二轮定案（推翻 p509 的「overlay 全用 isolun」）：
+#   overlay SHP 的调色板**按类型分流**（vera20k src/render/overlay_atlas.rs
+#   与 bridge_atlas.rs，逐条对照 ra2-decomp：`flags.tiberium → theater palette` /
+#   `flags.wall | is_veins | is_veinhole_monster → unit palette` / 其余 → iso palette）：
+#     · 墙/围栏（Wall=yes：CAKRMW 红砖墙、CAFNCB/CAFNCP 铁栅）→ **unit 盘**
+#       （unitubn.pal 下红砖墙/灰铁丝网与游戏截图一致；isolun 下呈蓝灰＝p509 误判之源）
+#     · 矿/宝石（Tiberium=yes：TIB11/GEM04）→ **theater 盘**（urbann.pal 下金矿、
+#       彩宝；iso 盘下是斑驳错色）
+#     · 桥/低桥/岩石（其余）→ **iso 盘**（isoubn.pal 下 BRIDGE.UBN=深灰路+白护栏、
+#       LOBRDG01.UBN=棕木桥，均与游戏截图一致；isolun 下木桥变蓝灰）
+#   `nt_letter`：NewTheater=yes（art.ini）按**文件名第 2 个字母**取分剧场 SHP：
 #     T温 A雪 U城 N新城市 D沙 L月，找不到退回 G（Ares 3.0p1 文档 + wiki c17）。
 THEATER_DEFS = {
     'TEMPERATE': {'control': 'temperat', 'ext': 'tem', 'ini': 'temperatmd.ini',
                   'iso_pal': 'isotem.pal', 'unit_pal': 'unittem.pal',
-                  'nt_letter': 'T', 'ovl_pal': 'isotem.pal',
+                  'tib_pal': 'temperat.pal', 'nt_letter': 'T',
                   'archives': ['temperat.mix', 'tem.mix', 'isotemmd.mix', 'isotemp.mix']},
     'SNOW': {'control': 'snow', 'ext': 'sno', 'ini': 'snowmd.ini',
              'iso_pal': 'isosno.pal', 'unit_pal': 'unitsno.pal',
-             'nt_letter': 'A', 'ovl_pal': 'isosno.pal',
+             'tib_pal': 'snow.pal', 'nt_letter': 'A',
              'archives': ['snowmd.mix', 'snow.mix', 'sno.mix', 'isosnomd.mix', 'isosnow.mix']},
     'URBAN': {'control': 'urban', 'ext': 'urb', 'ini': 'urbanmd.ini',
               'iso_pal': 'isourb.pal', 'unit_pal': 'uniturb.pal',
-              'nt_letter': 'U', 'ovl_pal': 'isourb.pal',
+              'tib_pal': 'urban.pal', 'nt_letter': 'U',
               'archives': ['urban.mix', 'urb.mix', 'isourbmd.mix', 'isourb.mix']},
     'LUNAR': {'control': 'lunar', 'ext': 'lun', 'ini': 'lunarmd.ini',
               'iso_pal': 'isolun.pal', 'unit_pal': 'unitlun.pal',
-              'nt_letter': 'L', 'ovl_pal': 'isolun.pal',
+              'tib_pal': 'lunar.pal', 'nt_letter': 'L',
               'archives': ['lunar.mix', 'lun.mix', 'isolunmd.mix', 'isolun.mix']},
     'DESERT': {'control': 'desert', 'ext': 'des', 'ini': 'desertmd.ini',
                'iso_pal': 'isodes.pal', 'unit_pal': 'unitdes.pal',
-               'nt_letter': 'D', 'ovl_pal': 'isodes.pal',
+               'tib_pal': 'desert.pal', 'nt_letter': 'D',
                'archives': ['desert.mix', 'des.mix', 'isodesmd.mix', 'isodes.mix']},
     'NEWURBAN': {'control': 'urbann', 'ext': 'ubn', 'ini': 'urbannmd.ini',
                  'iso_pal': 'isoubn.pal', 'unit_pal': 'unitubn.pal',
-                 'nt_letter': 'N', 'ovl_pal': 'isolun.pal',
+                 'tib_pal': 'urbann.pal', 'nt_letter': 'N',
                  'archives': ['urbann.mix', 'ubn.mix', 'isoubnmd.mix', 'isoubn.mix']},
 }
 
 # NewTheater 找不到剧场版时的兜底字母（Ares：falls back to GGWEAP）
 NT_FALLBACK_LETTER = 'G'
+
+# ---- overlay 渲染的引擎常量（vera20k src/rules/overlay_types.rs / bridges.rs）----
+# `Wall=yes | Tiberium=yes | Crate=yes` 的 overlay 绘制 Y bias（像素，负 = 抬）
+OVERLAY_TYPE_Y_DRAW_BIAS = -12
+# `Land=Railroad` 再抬 1px
+OVERLAY_RAILROAD_Y_BIAS = -1
+# 高桥（OverlayType 索引 24/25/237/238 = BRIDGE1/2、BRIDGEB1/2）：
+#   状态字节 0..8 = NS 轴（BRIDGE1）、9..17 = EW 轴（BRIDGE2）；
+#   state 0/9（完好）帧号 = state + 拉丁方[(ry&3)*4 + (rx&3)]（gamemd g_LatinSquare 实测）
+#   state 0..8 Y 抬 -16；state 9..17 Y 抬 -31（CellClass::Get_Draw_Offset）
+BRIDGE_BODY_LATIN_SQUARE = (0, 1, 2, 3, 3, 2, 1, 0, 2, 3, 0, 1, 1, 0, 3, 2)
+HIGH_BRIDGE_IDX = (24, 25, 237, 238)
+HIGH_BRIDGE_NAMES = ('BRIDGE1', 'BRIDGE2', 'BRIDGEB1', 'BRIDGEB2')
+HIGH_BRIDGE_Y_NS = -16
+HIGH_BRIDGE_Y_EW = -31
 
 
 # --------------------------------------------------------------------------- #
@@ -806,6 +824,58 @@ def _overlay_registry(vfs):
     return {i: nm for i, (_k, nm) in enumerate(rows)}
 
 
+def _ovl_flags(rules, name):
+    """overlay 类型（rules 同名段）→ 渲染要用的 flags（vera20k OverlayTypeFlags 子集）。
+
+    只取影响贴图的三类：`Wall=yes`（墙/围栏）、`Tiberium=yes`（矿/宝石）、
+    `Crate=yes`（箱子）—— 它们走 unit 或 theater 盘且自带 -12px Y bias；
+    `Land=Railroad` 再 -1。`IsVeins/IsVeinholeMonster` 只改盘不改 bias。
+    """
+    sec = rules.get(str(name or '').lower()) or {}
+
+    def _yn(k):
+        return str(sec.get(k, '')).strip().lower() in ('yes', 'true', '1')
+
+    return {'wall': _yn('wall'), 'tiberium': _yn('tiberium'), 'crate': _yn('crate'),
+            'veins': _yn('isveins'), 'veinhole': _yn('isveinholemonster'),
+            'land': str(sec.get('land', '')).strip().lower()}
+
+
+def _overlay_frame_and_bias(oid, name, flags, data, rx, ry):
+    """overlay 格的 SHP 帧号 + 额外 Y 偏移（像素，负 = 抬）。
+
+    · 高桥（BRIDGE1/2、BRIDGEB1/2）：data = **桥状态字节**（0..8 NS / 9..17 EW），
+      不是帧号！state 0/9（完好）帧号 = state + 拉丁方[(ry&3)*4 + (rx&3)]
+      （gamemd g_LatinSquare；否则全图同帧 0 ⇒ 每格贴同一段桥、接缝处「断裂」）；
+      Y 偏移 state 0..8 = -16、9..17 = -31（CellClass::Get_Draw_Offset）。
+    · 其余：data 直接是帧号；`Wall/Tiberium/Crate=yes` → Y bias -12，
+      `Land=Railroad` 再 -1。
+    """
+    state = int(data or 0)
+    if oid in HIGH_BRIDGE_IDX or str(name or '').upper() in HIGH_BRIDGE_NAMES:
+        if state in (0, 9):
+            frame = state + BRIDGE_BODY_LATIN_SQUARE[((int(ry) & 3) << 2) + (int(rx) & 3)]
+        else:
+            frame = state
+        ybias = HIGH_BRIDGE_Y_NS if state <= 8 else HIGH_BRIDGE_Y_EW
+        return frame, ybias
+    ybias = OVERLAY_TYPE_Y_DRAW_BIAS if (flags.get('tiberium') or flags.get('wall')
+                                         or flags.get('crate')) else 0
+    if flags.get('land') == 'railroad':
+        ybias += OVERLAY_RAILROAD_Y_BIAS
+    return state, ybias
+
+
+def _overlay_pal(flags, pal_iso, pal_unit, pal_tib):
+    """overlay 用哪套盘（vera20k overlay_atlas.rs 分流）：tiberium→theater 盘；
+    wall/veins/veinhole→unit 盘；其余→iso 盘。"""
+    if flags.get('tiberium'):
+        return pal_tib
+    if flags.get('wall') or flags.get('veins') or flags.get('veinhole'):
+        return pal_unit
+    return pal_iso
+
+
 def _terrain_registry(vfs):
     """rulesmd 的地形对象段 → `{名字小写: {'spawns_tiberium','is_animated'}}`。
 
@@ -859,14 +929,16 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     if not pal_raw:
         raise RuntimeError('找不到调色板：%s（应从 ra2.mix/cache.mix 取）' % tdef['iso_pal'])
     pal = parse_pal(pal_raw)
-    # ★★2026-12-26（SAVE6E87 玩家「围墙的色盘错误 / 桥的显示有问题」终案）：
-    #   overlay SHP 的调色板**不用 unit 盘、也不全用本剧场 iso 盘**——
-    #   逐字节比对 + 游戏内截图真值定案：**NEWURBAN 剧场的 overlay（墙 CNKRMW/
-    #   桥 BRIDGE.UBN）用 `isolun.pal` 的内容**（官方全家桶把新城市 SHP 盘排在该
-    #   槽位，见 THEATER_DEFS 注释）；其它剧场 overlay 用各自 iso 盘（原版一直正常）。
-    #   p507 的「Wall=yes → unit 盘」分流撤销：unitubn 渲墙=红棕、渲桥=品红，全错。
-    pal_ovl_raw = vfs.read(tdef['ovl_pal'])
-    pal_ovl = parse_pal(pal_ovl_raw) if pal_ovl_raw else pal
+    # ★★2026-12-26 第二轮定案（vera20k overlay_atlas / bridge_atlas）：
+    #   overlay SHP 的盘按**类型 flags 分流**（不再全用同一套）：
+    #     · Wall=yes/IsVeins/IsVeinholeMonster → unit 盘（unitubn.pal：红砖墙/灰铁栅）
+    #     · Tiberium=yes → theater 盘（urbann.pal：金矿/彩宝）
+    #     · 其余（桥/低桥/岩石）→ iso 盘（isoubn.pal：深灰桥面白护栏 / 棕木桥）
+    #   p509 的「全用 isolun」作废：那会让 CAKRMW 红砖墙变蓝灰、木桥变蓝灰+黄斑。
+    pal_unit_raw = vfs.read(tdef['unit_pal'])
+    pal_unit = parse_pal(pal_unit_raw) if pal_unit_raw else pal
+    pal_tib_raw = vfs.read(tdef.get('tib_pal') or '')
+    pal_tib = parse_pal(pal_tib_raw) if pal_tib_raw else pal
     # 每个 tile 的解码结果（按文件名缓存）
     tmp_cache = {}
 
@@ -940,7 +1012,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     if not placed:
         raise RuntimeError('没有解析出任何可贴图的 tile')
 
-    # ---- 覆盖物（SHP 精灵）：帧号 = data 字节 ----
+    # ---- 覆盖物（SHP 精灵）：帧号 = data 字节（高桥例外，见 _overlay_frame_and_bias）----
     ovl_items = []          # (sum, rx, x0, y0, frame, pal)
     ovl_fallback = []       # 没画成真实贴图的格（UI 退回画标记点）
     if draw_overlays and overlays:
@@ -958,6 +1030,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             if not nm:
                 ovl_fallback.append((rx, ry))
                 continue
+            fl = _ovl_flags(rules, nm)
             asec = art.get(nm.lower()) or {}
             img = asec.get('image') or (rules.get(nm.lower()) or {}).get('image') or nm
             # ★高桥系统特例：BRIDGE1..4 共用 `BRIDGE.shp/.ubn`（引擎硬编码，
@@ -965,18 +1038,20 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             if nm.upper() in ('BRIDGE1', 'BRIDGE2', 'BRIDGE3', 'BRIDGE4'):
                 img = 'BRIDGE'
             shp = _sprite_of(vfs, tdef, img, asec)
-            if not shp or not (0 <= data < len(shp['frames'])):
+            fidx, ybias = _overlay_frame_and_bias(tid, nm, fl, data, rx, ry)
+            if not shp or not (0 <= fidx < len(shp['frames'])):
                 ovl_fallback.append((rx, ry))
                 continue
-            fr = shp['frames'][data]
+            fr = shp['frames'][fidx]
             if not fr:
                 continue                    # 空帧（低桥两侧列 data=0/2）：引擎也不画
             lv = _cell_lv(rx, ry)
             ax = (TILE_W // 2) * (rx - ry)
             ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
             x0 = ax + fr['x'] - shp['w'] // 2
-            y0 = ay + fr['y'] - shp['h'] // 2
-            ovl_items.append((rx + ry, rx, x0, y0, fr, pal_ovl))
+            y0 = ay + fr['y'] - shp['h'] // 2 + ybias
+            ovl_items.append((rx + ry, rx, x0, y0, fr,
+                              _overlay_pal(fl, pal, pal_unit, pal_tib)))
 
     # ---- 地形对象（树/石，SHP 精灵）：body 帧 0 + shadow 帧 `帧数//2` ----
     tree_items = []         # (sum, rx, ax, ay, shp, body, shadow)
@@ -1007,9 +1082,12 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             lv = _cell_lv(rx, ry)
             ax = (TILE_W // 2) * (rx - ry)
             ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
-            if str(rsec.get('spawnstiberium', '')).strip().lower() in ('yes', 'true', '1'):
-                ay -= 16
-            tree_items.append((rx + ry, rx, ax, ay, shp, shp['frames'][0], shadow))
+            spawns = str(rsec.get('spawnstiberium', '')).strip().lower() in ('yes', 'true', '1')
+            if spawns:
+                ay -= 16                     # Terrain DrawIt 的 16px 抬升（vera20k）
+            # SpawnsTiberium 树用 unit 盘，其余用 iso 盘（overlay_atlas.rs 同口径）
+            tree_items.append((rx + ry, rx, ax, ay, shp, shp['frames'][0], shadow,
+                               pal_unit if spawns else pal))
 
     def _rect_of(x0, y0, fr):
         return (x0, y0, x0 + fr['w'], y0 + fr['h'])
@@ -1017,7 +1095,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     rects = [(p[2], p[3], p[2] + p[4]['w'], p[3] + p[4]['h']) for p in placed]
     for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
         rects.append(_rect_of(x0, y0, fr))
-    for _s, _rx, ax, ay, shp, body, shadow in tree_items:
+    for _s, _rx, ax, ay, shp, body, shadow, _tpal in tree_items:
         for fr in (shadow, body):
             if fr:
                 rects.append(_rect_of(ax + fr['x'] - shp['w'] // 2,
@@ -1045,12 +1123,11 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 continue
             o = yy * stride + xx * 3
             buf[o:o + len(rgb)] = rgb
-    # 覆盖物：底图之后、按引擎格序（★overlay 全用 tdef['ovl_pal']——
-    #   NEWURBAN=isolun.pal 内容（实测），其它剧场=各自 iso 盘）
+    # 覆盖物：底图之后、按引擎格序（盘按类型分流：墙/围栏=unit、矿=theater、桥/岩石=iso）
     for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
         _blit_runs(buf, stride, w, h, x0 - min_x, y0 - min_y, _frame_runs(fr, fr_pal))
     # 地形对象：影子先压暗，再画本体
-    for _s, _rx, ax, ay, shp, body, shadow in tree_items:
+    for _s, _rx, ax, ay, shp, body, shadow, tpal in tree_items:
         if shadow:
             _blit_shadow(buf, stride, w, h,
                          ax + shadow['x'] - shp['w'] // 2 - min_x,
@@ -1059,7 +1136,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
         _blit_runs(buf, stride, w, h,
                    ax + body['x'] - shp['w'] // 2 - min_x,
                    ay + body['y'] - shp['h'] // 2 - min_y,
-                   _frame_runs(body, pal))
+                   _frame_runs(body, tpal))
     if scale > 1:
         out = bytearray(w * h * scale * scale * 3)
         ow = w * scale
