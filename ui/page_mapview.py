@@ -424,6 +424,8 @@ class MapViewPage(object):
         cw.rowconfigure(0, weight=1)
         cw.columnconfigure(0, weight=1)
         self.mv_canvas.bind('<Button-1>', self.mv_click)
+        # ★2026-12-27：双击地图上的建筑/单位 → 弹出地编同款「选项」窗口（所属方/生命/面向等）
+        self.mv_canvas.bind('<Double-1>', self.mv_open_options_at_click)
         # ★2026-12-25（玩家要求）：鼠标滚轮缩放地图 + 右键拖动平移画面
         self.mv_canvas.bind('<MouseWheel>', self._mv_wheel)      # Windows / macOS
         self.mv_canvas.bind('<Button-4>', self._mv_wheel)        # X11 上滚
@@ -3448,6 +3450,51 @@ class MapViewPage(object):
         except Exception:
             _swallow()
         self.mv_info.config(text=self._mv_info_text(x, y))
+
+    # ---------------- 双击地图建筑/单位 → 地编式「选项」弹窗（2026-12-27） ----------------
+    def _mv_objects_on_cell(self, cell):
+        """返回 (cell 上的建筑 dict 或 None, [cell 上的单位记录, ...])。以存档数据为准。"""
+        x, y = int(cell[0]), int(cell[1])
+        st = getattr(self, 'mv_state', None) or {}
+        b = (st.get('occ') or {}).get((x, y))
+        if b is None and self.doc:
+            try:
+                b = next((bb for bb in self.doc.buildings()
+                          if (bb['x'], bb['y']) == (x, y)), None)
+            except Exception:
+                b = None
+        urs = []
+        if self.doc:
+            try:
+                urs = [r for r in self.doc.unit_records()
+                       if r.get('x') == x and r.get('y') == y]
+            except Exception:
+                urs = []
+        return b, urs
+
+    def mv_open_options_at_click(self, event):
+        """画布 <Double-1>：选中该格；格上有建筑弹「建筑选项」，有单位弹「单位选项」。"""
+        try:
+            self.mv_click(event)
+        except Exception:
+            pass
+        if not self.doc:
+            return
+        st = getattr(self, 'mv_state', None) or {}
+        sel = st.get('sel')
+        if not sel:
+            return
+        b, urs = self._mv_objects_on_cell(sel)
+        from ui.obj_options_dlg import open_obj_options
+        if b is not None:
+            open_obj_options(self, 'building', b['base'])
+        elif urs:
+            open_obj_options(self, 'unit', urs[0]['off'])
+        else:
+            try:
+                self.status.set('格 (%d,%d) 上没有建筑或单位' % (sel[0], sel[1]))
+            except Exception:
+                pass
 
     def mv_backup(self):
         """一键备份当前存档（只复制、不删改；用户钦定：尺寸一致即认定同图 ⇒ 动手前先备份）"""
