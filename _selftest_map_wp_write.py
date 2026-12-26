@@ -57,7 +57,15 @@ app._set_doc(SaveDoc(TMP))
 app.update()
 app.nb.select(6)
 app.update()
+# ★2026-12-26：真图（TMP）现在是默认视图（且默认方向=原始）⇒ 本自检按**旧俯视展开**
+#   画布坐标量图元位置（94,818 之类），显式回到旧分支（俯视 kind=4）。
+app.mv_true.set(False)
+app.mv_rot_kind.set(0)          # 标签按 (x+0.5)*scale 断言 ⇒ 原始菱形（1:1 显示格）
+app._mv_sync_rot_cb()
 app.mv_load(MAP)
+app.update()
+# 切页时默认真图曾把视口居中过 ⇒ 旧画布坐标测试要复位滚动到 (0,0)
+app.mv_canvas.xview_moveto(0.0); app.mv_canvas.yview_moveto(0.0)
 app.update()
 d = app.doc
 st = app.mv_state

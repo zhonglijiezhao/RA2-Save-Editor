@@ -162,6 +162,23 @@ C_SEL = (60, 200, 255)         # 选中格
 
 
 # --------------------------------------------------------------------------- #
+def parse_map_theater(path):
+    """只读 .MAP 的 `[Map] Theater=`（毫秒级；★2026-12-26）。
+
+    默认地形源「存档」时只需要剧场名（TMP 后缀/取色），不必为拿它把整张 .MAP
+    `parse_map()` 一遍（IsoMapPack5 解码对大地图要十秒）。
+    """
+    try:
+        raw = open(path, 'rb').read().decode('latin-1', 'replace')
+        m = re.search(r'(?m)^\[Map\](.*?)(?=^\[|\Z)', raw, re.S)
+        if not m:
+            return None
+        mm = re.search(r'(?m)^Theater=(\S+)', m.group(1))
+        return mm.group(1).strip().upper() if mm else 'TEMPERATE'
+    except Exception:
+        return None
+
+
 def parse_map(path, use_cache=True):
     """→ {'size':(W,H) 声明值, 'theater', 'terrain':{(x,y):(tile,sub,level)},
           'structures':[{owner,type,x,y,tag}], 'has_terrain':bool, 'info', 'name'}

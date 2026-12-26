@@ -53,7 +53,7 @@ class MapViewPage(object):
         self.mv_urule.pack(side='right', padx=(0, 10))
         _note, self._note_btn_mapview = ui_theme.note_box(f, _ph)
         self._note_box_mapview = _note          # 折叠说明的容器（默认不 pack）
-        ttk.Label(_note, text='地图俯视图 + 落位判定　★安全闸：以不变量判定「存档 ↔ 地图」是否同一张图'
+        ttk.Label(_note, text='真实地形图（TMP，与游戏/地编同源）+ 落位判定　★安全闸：以不变量判定「存档 ↔ 地图」是否同一张图'
                           '——主判据是「地图 [Map] Size == 存档自带尺寸」（存档固定头部 0x348E 的 (W,H)），'
                           '与建筑是否被摧毁无关（后期档建筑大量被毁也照常匹配）；'
                           '建筑重合率只作参考提示，不参与放行。尺寸读不出时才退化为「建筑是否都在图上」。',
@@ -78,13 +78,14 @@ class MapViewPage(object):
                   justify='left').pack(anchor='w', pady=(4, 0))
         # ★§SOV12：单元标记（CellTag 挂接点）的用法
         ttk.Label(_note,
-                  text='显示（视图区第二行）：路径点 / 单元标记 / 单位 / 树·石 四个勾选直接横排。'
+                  text='显示（视图区）：路径点 / 单元标记 / 单位 / 树·石 / 覆盖物 勾选横排（真图默认**全开**：'
+                       '单位+建筑、树/石、覆盖物都按真实贴图画进底图；想关哪层手动取消即可）。'
                        '路径点**以存档为准**（引擎读档走存档）：绿圆白字 = 存档里的号、画在存档坐标；'
                        '橙圈 +「号*」= 地图 [Waypoints] 里同号坐标不同（两边不一致，看绿圆）；'
-                       '灰空心圈 = 只有地图有、存档里没有的号。单位要 ≥5 倍才画。\n'
-                       '★真地形（TMP）模式下勾「单位」= 把存档里的**单位与建筑**按真实 SHP 精灵'
-                       '画进底图（所属方 16 级换色、影子帧、朝向帧；体素载具（Voxel=yes）没有 SHP '
-                       '贴图 ⇒ 保留琥珀方块标记）。取消勾选即整层撤掉。\n'
+                       '灰空心圈 = 只有地图有、存档里没有的号。\n'
+                       '★真图（默认视图）下勾「单位」= 把存档里的**单位与建筑**按真实 SHP 精灵画进底图'
+                       '（所属方 16 级换色、影子帧、朝向帧；体素载具（Voxel=yes）与`TurretAnimIsVoxel`'
+                       '建筑炮塔按 VXL 体素模型画出——含炮塔/炮管部件）；取消勾选即整层撤掉。\n'
                        '单元标记（CellTag 挂接点）：默认开，同一个 CellTag 的格子画成同色。点中一格，'
                        '信息栏会写「★单元标记：N 个（CellTag → 触发名）」；'
                        '「🧹 删该格标记」把这格从 CellTag 上解挂（清 CellClass +80、挂接数 −1，'
@@ -150,37 +151,21 @@ class MapViewPage(object):
         ttk.Button(r, text='＋', width=3,
                    command=lambda: self.mv_zoom(1)).pack(side='left', padx=(3, 0))
         ttk.Button(r, text='适应窗口', command=self.mv_fit).pack(side='left', padx=(6, 0))
+        # ★2026-12-26（玩家「老的网格地图可以扔掉了 默认就显示单位 建筑 树石 覆盖物」）：
+        #   旧的网格/色块示意地图不再露在界面上 ⇒ 真图（TMP）是唯一地图视图：
+        #   · 「网格」勾选框删掉（`mv_grid` 变量保留：仅真图失败回退旧色块时用）
+        #   · 「真地形」开关删掉（`mv_true` 默认 **True**；失败时不永久关掉，填好游戏目录重绘即可）
+        #   · 「方向」下拉删掉（真图只有原始等距方向；`mv_rot_kind` 默认 0=原始）
         self.mv_grid = tk.BooleanVar(value=True)
-        ttk.Checkbutton(r, text='网格', variable=self.mv_grid, command=self.mv_render,
-                        style='Surface.TCheckbutton').pack(side='left', padx=(14, 0))
-        # ★§283：覆盖物 —— 默认开（金黄=矿/宝石、灰块=挡路、蓝线=桥/铁轨）
+        self.mv_true = tk.BooleanVar(value=True)
+        self.mv_rot_kind = tk.IntVar(value=0)
+        self._cb_mv_rot = None
+        # ★§283：覆盖物 —— 默认开（桥/围栏/矿等 SHP 真图）
         self.mv_ovl = tk.BooleanVar(value=True)
         ttk.Checkbutton(r, text='覆盖物', variable=self.mv_ovl, command=self.mv_render,
                         style='Surface.TCheckbutton').pack(side='left', padx=(8, 0))
-        # ★2026-12-26（玩家「向地编中看齐」）：真实地形（TMP）—— 用游戏/地编同一套
-        #   素材（theater ini + TMP + 调色板）按 2:1 等距真图绘制（core/tile_render.py）。
-        #   只有「原始」方向有意义（真图自带 60×30 菱形）；勾选时自动切回原始方向。
-        #   ★§289 布局约束：这一行已经很挤（缩放/网格/覆盖物/重绘/方向），加这个勾选框
-        #     会把整行撑到 632px > 卡片 628px ⇒ 右缘被裁。故间距收紧、文字缩为「真地形」。
-        self.mv_true = tk.BooleanVar(value=False)
-        ttk.Checkbutton(r, text='真地形', variable=self.mv_true, command=self._mv_on_true,
-                        style='Surface.TCheckbutton').pack(side='left', padx=(4, 0))
-        # ★2026-12-26（玩家「全屏下菜单向右排列」）：重绘 / 方向 是低频渲染参数，
-        #   挪到**行尾靠右**（side='right'，从右往左依次：方向下拉、方向、重绘），
-        #   全屏时这一行不再右半边全空。
+        # ★2026-12-26（玩家「全屏下菜单向右排列」）：重绘 是低频渲染参数，靠行尾。
         ttk.Button(r, text='重绘', command=self.mv_render).pack(side='right', padx=(10, 0))
-        # ★★2026-11-07（玩家：「地图的显示方式 能不能向左旋转90度 更符合观感」）：
-        #   存档地形是**等距坐标**（0..2W × 0..2H 的菱形空间），按直角坐标画出来就是一整块
-        #   斜 45° 的菱形。给四个方向让人自己挑"看着顺"的那个（默认左旋 90°）。
-        #   旋转**只影响显示**：点格子、定位、写盘用的永远是存档原始坐标。
-        self.mv_rot_kind = tk.IntVar(value=4)          # 4 = 俯视（展开），玩家 2026-11-07 要的
-        ttk.Label(r, text='方向', style=LB).pack(side='right', padx=(0, 4))
-        self._cb_mv_rot = ttk.Combobox(
-            r, width=11, state='readonly',
-            values=['俯视（展开）', '原始（菱形）', '左旋 90°', '转 180°', '右旋 90°'])
-        self._cb_mv_rot.current(0)
-        self._cb_mv_rot.pack(side='right', padx=(0, 6))
-        self._cb_mv_rot.bind('<<ComboboxSelected>>', self._mv_on_rot_cb)
 
         # ★★§SOV13（2026-11-04 玩家：「路径点、单元标记、单位、树石这些选项，不用叠加，
         #   直接向右边排列显示」）⇒ 原来收在「叠加 ▾」里的 4 个勾选**摊平成一行**，
@@ -219,13 +204,14 @@ class MapViewPage(object):
         ttk.Checkbutton(r, text='单元标记', variable=self.mv_marks,
                         command=self._mv_on_marks,
                         style='Surface.TCheckbutton').pack(side='left', padx=(10, 0))
-        self.mv_units = tk.BooleanVar(value=False)
+        # ★2026-12-26（玩家「默认就显示单位 建筑 树石 覆盖物」）：单位+建筑（含树/石）
+        #   默认开；仍是勾选框，想关掉可手动取消。
+        self.mv_units = tk.BooleanVar(value=True)
         ttk.Checkbutton(r, text='单位', variable=self.mv_units,
                         command=self._mv_toggle_units,
                         style='Surface.TCheckbutton').pack(side='left', padx=(10, 0))
-        self.mv_terr = tk.BooleanVar(value=False)
-        # ★2026-12-26：普通色块图默认不画树圆点（不变）；真图默认把树/石 SHP 画出来，
-        #   玩家手动取消过一次「树/石」后才按勾选状态走（`_mv_tree_on` 判定）。
+        self.mv_terr = tk.BooleanVar(value=True)
+        # 兼容旧字段（`_mv_on_terr_toggle` 会置 True）：现在树/石就按勾选走（默认开）
         self._mv_terr_explicit = False
         ttk.Checkbutton(r, text='树/石', variable=self.mv_terr, command=self._mv_on_terr_toggle,
                         style='Surface.TCheckbutton').pack(side='left', padx=(10, 0))
@@ -433,7 +419,7 @@ class MapViewPage(object):
         self.mv_power_lbl = ttk.Label(f, text='', style=MU, anchor='w',
                                       justify='left', wraplength=700)
         self.mv_power_lbl.pack(anchor='w', pady=(2, 0))
-        self.mv_state = {'mp': None, 'ok': False, 'scale': 8, 'img': None,
+        self.mv_state = {'mp': None, 'ok': False, 'scale': 1, 'img': None,
                          'blds': [], 'occ': {}, 'sel': None, 'path': None,
                          'gdata': None, 'wpdata': None, 'udata': None, 'bdata': None,
                          'marks': None, 'canv': None, 'last_disp': None,
@@ -569,7 +555,11 @@ class MapViewPage(object):
         if path:
             try:
                 import map_render as _mr0
-                theater = _mr0.parse_map(path).get('theater')
+                # ★2026-12-26：只读 `[Map] Theater=`（轻量）—— 默认地形源「存档」时
+                #   整张图不必 parse_map 一遍（大地图 IsoMapPack5 解码要 10 秒）
+                theater = _mr0.parse_map_theater(path)
+                if theater is None:
+                    theater = _mr0.parse_map(path).get('theater')
             except Exception:
                 theater = None
         if not theater:
@@ -1147,14 +1137,11 @@ class MapViewPage(object):
         self.mv_render()
 
     def _mv_tree_on(self):
-        """树/石是否要画：普通色块图按勾选；真图默认画（除非玩家手动取消过「树/石」）。"""
+        """树/石是否要画（★默认开；玩家手动取消「树/石」后按勾选状态）。"""
         try:
-            on = bool(self.mv_terr.get())
+            return bool(self.mv_terr.get())
         except Exception:
-            on = False
-        if self._mv_tm_on():
-            return bool(on or not getattr(self, '_mv_terr_explicit', False))
-        return on
+            return True
 
     def _mv_terr_mode(self):
         """当前地形来源档位 → `'map'` / `'merge'` / `'save'`（控件不在时按"地图"）。"""
@@ -1625,12 +1612,12 @@ class MapViewPage(object):
             try:
                 self._mv_render_true()
             except Exception as _e_tm:
+                # ★2026-12-26：失败时**临时**退回旧示意色块（不再 mv_true=False 永久关掉——
+                #   真图是默认唯一视图、没有开关了；填好游戏目录/修好后点「重绘」即恢复真图）
+                st['tm'] = None
                 try:
-                    self.mv_true.set(False)
-                except Exception:
-                    _swallow()
-                try:
-                    self.status.set('真实地形渲染失败：%s —— 已退回示意色块' % _e_tm)
+                    self.status.set('真实地形渲染失败：%s —— 临时用示意色块（检查游戏目录后点重绘）'
+                                    % _e_tm)
                 except Exception:
                     _swallow()
             else:
@@ -1800,6 +1787,25 @@ class MapViewPage(object):
                 bd, best, blv = dd, (rx, ry), lv
         return best
 
+    def _mv_tm_view_center_default(self):
+        """真图：把视口居中到地形记录（池塘/台地）重心；没记录居中到地图中心。
+
+        ★2026-12-26：`_mv_on_true` 原来内联这段；现在真图是默认视图（没有开关），
+          加载完/适应窗口时也要居中（否则 3000×1515 的整图停在左上角只看到草地）。
+        """
+        st = getattr(self, 'mv_state', None) or {}
+        try:
+            ks = list((st['mp'].get('terrain') or {}).keys())
+            if ks:
+                fx = sum(k[0] for k in ks) / float(len(ks))
+                fy = sum(k[1] for k in ks) / float(len(ks))
+            else:
+                W, H = st['mp'].get('decl_size') or st['mp']['size']
+                fx = fy = (W + H) / 2.0
+            self._mv_tm_center_on(int(round(fx)), int(round(fy)))
+        except Exception:
+            _swallow()
+
     def _mv_on_true(self):
         """勾/取消「真实地形」：勾上 ⇒ 强制「原始（菱形）」方向 + 缩放落 1×；重绘。"""
         try:
@@ -1823,17 +1829,7 @@ class MapViewPage(object):
         if on and self._mv_tm_on():
             # ★整图现在是「整张 Size 菱形」= 3000×1515，勾上时若停在左上角只看到一片草地
             #   ⇒ 把视口居中到地形记录（池塘/台地）的重心；没记录就居中到地图中心。
-            try:
-                ks = list((st['mp'].get('terrain') or {}).keys())
-                if ks:
-                    fx = sum(k[0] for k in ks) / float(len(ks))
-                    fy = sum(k[1] for k in ks) / float(len(ks))
-                else:
-                    W, H = st['mp'].get('decl_size') or st['mp']['size']
-                    fx = fy = (W + H) / 2.0
-                self._mv_tm_center_on(int(round(fx)), int(round(fy)))
-            except Exception:
-                _swallow()
+            self._mv_tm_view_center_default()
             tm = st.get('tm') or {}
             _uinfo = ''
             try:
@@ -1910,14 +1906,34 @@ class MapViewPage(object):
             overlays=ovl, terrain_objs=trees,
             draw_overlays=draw_ovl, draw_trees=draw_tree,
             units=us_rows, buildings=bd_rows, draw_entities=want_u)
-        png = mr.to_png(w, h, buf, level=1)
+        # ★2026-12-26（默认真图+全显示后切页渲染 12-17s）：PhotoImage 改走 **PPM 临时文件**
+        #   —— Tk 原生读 PPM（73MP 大图 0.5s）vs base64 PNG（to_png 2.2s + Tk 解码 3.2s）
+        #   实测省 ~4.7s；读入后即删文件。不支持/失败回退原 PNG 路径。
+        img = None
         try:
-            img = tk.PhotoImage(data=base64.b64encode(png))
-        except tk.TclError:                 # 退路：落临时文件再读
-            import tempfile
-            fp = os.path.join(tempfile.gettempdir(), '_ra2_mapview_true.png')
-            open(fp, 'wb').write(png)
-            img = tk.PhotoImage(file=fp)
+            import tempfile as _tf
+            _fp = os.path.join(_tf.gettempdir(), '_ra2_mapview_true_%d.ppm' % os.getpid())
+            with open(_fp, 'wb') as _f:
+                _f.write(b'P6\n%d %d\n255\n' % (w, h))
+                _f.write(buf)
+            try:
+                img = tk.PhotoImage(file=_fp)
+            finally:
+                try:
+                    os.remove(_fp)
+                except Exception:
+                    _swallow()
+        except Exception:
+            img = None
+        if img is None:
+            png = mr.to_png(w, h, buf, level=1)
+            try:
+                img = tk.PhotoImage(data=base64.b64encode(png))
+            except tk.TclError:                 # 退路：落临时文件再读
+                import tempfile
+                fp = os.path.join(tempfile.gettempdir(), '_ra2_mapview_true.png')
+                open(fp, 'wb').write(png)
+                img = tk.PhotoImage(file=fp)
         if z > 1:
             img = img.zoom(z, z)            # 放大交给 Tk（C 层，比 py 逐像素快）
         st['img'] = img
@@ -2396,14 +2412,19 @@ class MapViewPage(object):
             self.update_idletasks()
             m = self._mv_tm_geom()
             if not m:
+                # ★首次渲染先按 1×（另一个默认 8 会让 _mv_render_true 先渲 4× 巨图，慢 10 倍）
+                st['scale'] = 1
                 self.mv_render()
                 m = self._mv_tm_geom()
             bw, bh = m.get('base') or (1, 1)
             vw = max(200, c.winfo_width())
             vh = max(200, c.winfo_height())
             _f = min(vw / float(bw), vh / float(bh)) * 0.96
-            st['scale'] = max(1, min(4, int(round(_f)) or 1))
-            self.mv_render()
+            z = max(1, min(4, int(round(_f)) or 1))
+            if int(st.get('scale') or 1) != z:
+                st['scale'] = z
+                self.mv_render()
+            self._mv_tm_view_center_default()
             return
         self.update_idletasks()
         cw = max(self.mv_canvas.winfo_width(), 400)
@@ -2512,6 +2533,8 @@ class MapViewPage(object):
 
     def _mv_on_rot_cb(self, _e=None):
         """下拉选了某一项 ⇒ 写进变量再重绘。"""
+        if getattr(self, '_cb_mv_rot', None) is None:
+            return
         try:
             i = self._cb_mv_rot.current()
             if 0 <= i < len(self.MV_ROT_KINDS):
@@ -2522,6 +2545,8 @@ class MapViewPage(object):
 
     def _mv_sync_rot_cb(self):
         """把变量里的 kind 反映到下拉（自检/程序改 kind 时用）。"""
+        if getattr(self, '_cb_mv_rot', None) is None:   # 方向下拉已移除（真图唯一视图）
+            return
         try:
             k = self._mv_rot_kind_now()
             i = self.MV_ROT_KINDS.index(k)

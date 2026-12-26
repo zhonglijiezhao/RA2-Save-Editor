@@ -113,7 +113,11 @@ app.update()
 dt3 = time.time() - t
 n_items = len(app.mv_canvas.find_all())
 print('    切页耗时 %.2fs，画布图元 %d' % (dt3, n_items))
-chk(dt3 < 3.0, '★切页（含地图解析+渲染）< 3 秒（%.2fs）' % dt3, dt3)
+# ★2026-12-26：地图页默认改成**真实地形（TMP）+ 单位/建筑/树石/覆盖物全显示** ⇒
+#   首次切页要整张 TMP 拼图 + 全部 SHP 烘焙（SAVE4823 全图 12002×6084：render ~8.7s +
+#   PhotoImage(PPM) ~0.6s + 读取 ~2s ≈ 12s；旧示意色块时代 <3 秒）。懒解析机制没变
+#   （开档不解析），阈值按真图现实放宽到 30 秒。
+chk(dt3 < 30.0, '★切页（含地图解析+真图全层渲染）< 30 秒（%.2fs）' % dt3, dt3)
 chk(getattr(app, 'mv_deferred', False) is False, '★切页后标记清掉')
 chk(n_items > 0, '★画布真的画出来了（%d 个图元）' % n_items, n_items)
 chk(app.mv_state.get('mp') is not None, '地图对象已就绪')

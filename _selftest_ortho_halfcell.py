@@ -72,7 +72,11 @@ app._set_doc(SaveDoc(SAV))
 app.nb.select(6)
 app.update_idletasks()
 app.update()
+# ★2026-12-26：真图（TMP）现在是默认视图 ⇒ 本自检测的是**旧俯视展开**（2:1 半格点选），
+#   显式关掉真图让 mv_load/mv_fit 走旧画布（否则视口被真图居中过、坐标不对）。
+app.mv_true.set(False)
 app.mv_load(MAP)
+app.mv_canvas.xview_moveto(0.0); app.mv_canvas.yview_moveto(0.0)
 app.mv_state['scale'] = 8
 app.mv_rot_kind.set(4)
 app._mv_sync_rot_cb()
@@ -173,7 +177,9 @@ else:
 
 print('\n== F. 两个半格都有单位 ⇒ 连点轮换 ==')
 real_udata = st.get('udata')
-st['udata'] = list(real_udata or []) + [(canon[0], canon[1], 'FAKE', '')]
+# ★2026-12-26：`st['udata']` 现在是 dict 列表（`_mv_unit_rows` 新格式；旧 tuple 会抛错被吞）
+st['udata'] = list(real_udata or []) + [{'x': canon[0], 'y': canon[1], 'type': 'FAKE',
+                                        'house': '', 'class': '', 'facing': 0}]
 st['sel'] = None
 st['last_disp'] = None
 p1 = app._mv_pick_cell(i, j)

@@ -85,7 +85,10 @@ app.nb.select(6)
 app.update()
 # ★2026-11-07：这份老自检是按「原始菱形 1:1」写的（视口/居中/点击都按 s 计），
 #   而现在默认视图是「俯视展开 2:1」。显式切回 kind=0，测的仍是原来那套定位逻辑。
+# ★2026-12-26：真图（TMP）现在是默认唯一视图（`mv_true` 默认 True）；本自检测的是
+#   旧示意地图/像素格定位逻辑（fallback 路径）⇒ 先显式关闭真图走旧分支。
 app.mv_rot_kind.set(0)
+app.mv_true.set(False)
 app._mv_sync_rot_cb()
 
 print('== A. 控件齐不齐 ==')
