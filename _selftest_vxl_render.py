@@ -181,6 +181,18 @@ def main():
     ck(tsp is not None and (tsp['w'], tsp['h']) == (78, 76), 'GTGCANTUR 炮塔 78×76（%s×%s）'
        % (tsp and tsp['w'], tsp and tsp['h']))
     ck(sum(1 for v in tsp['indices'] if v) > 500, 'GTGCANTUR 体素像素 > 500')
+    bsp = tr._vxl_turret_sprite(vfs, 'gtgcanbarl', 0)
+    ck(bsp is not None and (bsp['w'], bsp['h']) == (55, 45),
+       'GTGCANBARL 炮管 sprite 55×45（%s×%s）' % (bsp and bsp['w'], bsp and bsp['h']))
+    ck(sum(1 for v in bsp['indices'] if v) == 500 + 68 and bsp['offset_x'] == 6
+       and bsp['offset_y'] == -69, '炮管像素 568、offset (6,-69)')
+    da = {'indices': bytearray([1]), 'depth': [5.0], 'w': 1, 'h': 1,
+          'offset_x': 0.0, 'offset_y': 0.0}
+    db = {'indices': bytearray([2]), 'depth': [3.0], 'w': 1, 'h': 1,
+          'offset_x': 0.0, 'offset_y': 0.0}
+    ck(tr._vxl_merge_layers([(db, 0, 0), (da, 0, 0)])['indices'][0] == 1
+       and tr._vxl_merge_layers([(da, 0, 0), (db, 0, 0)])['indices'][0] == 1,
+       '深度合成：depth 大的层胜（与追加先后无关）')
     eshp, efr = tr._vxl_entity_of(sp0)
     ck(efr['x'] - eshp['w'] // 2 == sp0['offset_x'] and efr['y'] - eshp['h'] // 2 == sp0['offset_y'],
        '伪 frame 定位：帧 x/y − w,h//2 = offset（%d vs %s）'

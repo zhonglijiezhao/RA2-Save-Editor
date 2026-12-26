@@ -1165,7 +1165,11 @@ def _round_half_away(x):
 
 
 def _vxl_merge_layers(layers):
-    """多层体素精灵（body / turret / barrel，`(sprite, dx, dy)`）合成一张。"""
+    """多层体素精灵（body / turret / barrel，`(sprite, dx, dy)`）合成一张。
+
+    ★2026-12-26：按各层 `depth`（wz，大 = 近）合成（vera20k `merge_voxels`
+      口径）；没有 depth 的（自检假 sprite）按后层覆盖前层。
+    """
     if not layers:
         return None
     minx = min(sp['offset_x'] + dx for sp, dx, _dy in layers)
@@ -1179,11 +1183,13 @@ def _vxl_merge_layers(layers):
     if w <= 0 or h <= 0:
         return None
     out = bytearray(w * h)
+    odepth = [float('-inf')] * (w * h)
     for sp, dx, dy in layers:
         px0 = _round_half_away(sp['offset_x'] + dx) - x0
         py0 = _round_half_away(sp['offset_y'] + dy) - y0
         sw, sh = sp['w'], sp['h']
         src = sp['indices']
+        dpt = sp.get('depth')
         for j in range(sh):
             yy = py0 + j
             if yy < 0 or yy >= h:
@@ -1195,9 +1201,17 @@ def _vxl_merge_layers(layers):
                 if not v:
                     continue
                 xx = px0 + i
-                if 0 <= xx < w:
-                    out[dst + xx] = v
-    return {'indices': out, 'w': w, 'h': h, 'offset_x': float(x0), 'offset_y': float(y0)}
+                if xx < 0 or xx >= w:
+                    continue
+                bi = dst + xx
+                if dpt is not None:
+                    dv = dpt[row + i]
+                    if dv <= odepth[bi]:
+                        continue
+                    odepth[bi] = dv
+                out[bi] = v
+    return {'indices': out, 'w': w, 'h': h, 'offset_x': float(x0), 'offset_y': float(y0),
+            'depth': odepth}
 
 
 def _vxl_vehicle_sprite(vfs, img, step, turret=False, turret_offset=0):
@@ -1590,7 +1604,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 return s if (s and s.get('frames')) else None
 
             out = {'bib': _load(_name('bibshape')), 'anims': [], 'turret_vxl': '',
-                   'turret_dx': 0, 'turret_dy': 0}
+                   'barrel_vxl': '', 'turret_dx': 0, 'turret_dy': 0}
             for k in _BANIM_KEYS:
                 nm = _name(k)
                 if not nm:
@@ -1608,6 +1622,19 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                                 out['turret_dy'] = int(float(dsrc.get('turretanimy')))
                         except (TypeError, ValueError):
                             pass
+                    # ★体素炮管（GTGCANBARL，巨炮「无炮管」缺的这层）：vera20k
+                    #   `building_voxel_pair_names`：TurretAnim 名第 4 位之后含 `TUR`
+                    #   ⇒ 炮管名 = 该 `TUR` 前的串 + `BARL`（GTGCANTUR → GTGCANBARL）；
+                    #   名字无 TUR 时用 `BarrelAnimIsVoxel` 的 `VoxelBarrelFile`/Image。
+                    tn = nm.upper()
+                    i_tur = tn.find('TUR', 4)
+                    barl = (tn[:i_tur] + 'BARL') if i_tur >= 0 else ''
+                    if not barl and _yn(rsec.get('barrelanimisvoxel')
+                                        or asec.get('barrelanimisvoxel')):
+                        barl = str(rsec.get('voxelbarrelfile') or asec.get('voxelbarrelfile')
+                                   or asec.get('image') or rsec.get('image') or '').strip().upper()
+                    if barl and vfs.read(barl.lower() + '.vxl') is not None:
+                        out['barrel_vxl'] = barl
                     continue
                 s = _load(nm)
                 if s:
@@ -1625,22 +1652,25 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             img = (asec.get('image') or rsec.get('image') or str(tname or '')).strip()
             res = None
             if img:
-                # 载具 `Voxel=yes`（art 的 **Image 对应段**，APOC→MTNK 之类
-                # `Image=` 才指到体素）⇒ 走 VXL 体素；否则 SHP 精灵
+                # ★art 配置一律取**图像名对应段**（`art_e[img]`）：类型名≠Image 的
+                #   建筑（ATESLA→GAPRIS、TESLA→NATSLA）的 ActiveAnim / TurretAnim /
+                #   BibShape / NewTheater 都写在 image 段（`[GAPRIS]`）—— 只看类型名段
+                #   会全丢（光棱塔「无头」＝ ActiveAnim GAPRIS_B 没加载）。
+                #   载具 `Voxel=yes` 同理（APOC→MTNK）。
                 isec = art_e.get(img.lower()) or asec
                 if cls == 'vehicle' and (_yn(asec.get('voxel')) or _yn(isec.get('voxel'))):
                     off = _turret_offset_of(rsec, asec, isec)
                     res = (None, 'vxl', {'img': img, 'turret': _yn(rsec.get('turret')),
                                          'turret_offset': off})
                 else:
-                    shp = _sprite_of(vfs, tdef, img, asec)
+                    shp = _sprite_of(vfs, tdef, img, isec)
                     if shp and shp.get('frames'):
                         if cls == 'infantry':
                             res = (shp, 'infantry', None)
                         elif cls == 'vehicle':
-                            res = (shp, 'vehicle', _unit_layout(asec))
+                            res = (shp, 'vehicle', _unit_layout(isec))
                         else:
-                            res = (shp, 'building', _building_parts(asec, rsec))
+                            res = (shp, 'building', _building_parts(isec, rsec))
             plan_cache[k] = res
             return res
 
@@ -1703,13 +1733,25 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                         n_baux += 1
                 tv = layout.get('turret_vxl')
                 if tv:
+                    # 体素炮塔 + 体素炮管（GTGCANBARL）先按 depth 合成一张再叠
+                    # （同一 TurretAnimX/Y 偏移，避免「巨炮无炮管」/ 层间遮挡错）
+                    layers = []
                     tsp = _vxl_turret_sprite(vfs, tv, 0)
                     if tsp is not None:
-                        tshp, tfr = _vxl_entity_of(tsp)
-                        tfr['x'] += int(layout.get('turret_dx') or 0)
-                        tfr['y'] += int(layout.get('turret_dy') or 0)
-                        ent_items.append((rx + ry, rx, ax, ay, tshp, tfr, None, epal))
-                        n_btur_vxl += 1
+                        layers.append((tsp, 0.0, 0.0))
+                    bv = layout.get('barrel_vxl')
+                    if bv:
+                        bsp = _vxl_turret_sprite(vfs, bv, 0)
+                        if bsp is not None:
+                            layers.append((bsp, 0.0, 0.0))
+                    if layers:
+                        gsp = layers[0][0] if len(layers) == 1 else _vxl_merge_layers(layers)
+                        if gsp is not None:
+                            tshp, tfr = _vxl_entity_of(gsp)
+                            tfr['x'] += int(layout.get('turret_dx') or 0)
+                            tfr['y'] += int(layout.get('turret_dy') or 0)
+                            ent_items.append((rx + ry, rx, ax, ay, tshp, tfr, None, epal))
+                            n_btur_vxl += 1
             if cls == 'building':
                 n_blds += 1
             else:

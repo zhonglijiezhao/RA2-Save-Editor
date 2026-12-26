@@ -255,6 +255,24 @@ def main():
                     hit0 += 1
         ck(hit0 < hit * 0.5, '旧锚点（不减 15）命中率显著更低（%d vs %d）' % (hit0, hit))
 
+    print('⑥ 类型名≠Image 的建筑取 Image 段 art 配置（ATESLA→GAPRIS / TESLA→NATSLA）')
+    sub = {k: v for k, v in S['mp']['terrain'].items()
+           if 150 <= k[0] <= 170 and 180 <= k[1] <= 195}
+    w3, h3, buf3, m3 = tr.render_true_map(
+        GAME, '', vfs=vfs,
+        mp={'terrain': sub, 'theater': 'NEWURBAN', 'size': (21, 16), 'decl_size': None},
+        draw_overlays=False, draw_trees=False, units=[],
+        buildings=[{'x': 154, 'y': 186, 'type': 'ATESLA', 'house': 'Russians'},
+                   {'x': 160, 'y': 186, 'type': 'TESLA', 'house': 'Russians'},
+                   {'x': 166, 'y': 186, 'type': 'GTGCAN', 'house': 'YuriCountry'}])
+    ck(m3.get('baux') == 2,
+       'ATESLA/TESLA 的 ActiveAnim（光棱塔/磁暴线圈「头」）已加载：baux=2（实际 %s）'
+       % m3.get('baux'))
+    ck(m3.get('btur_vxl') == 1, 'GTGCAN 体素炮塔+炮管合成一张已画（实际 %s）'
+       % m3.get('btur_vxl'))
+    ck(m3.get('bfb') == [] and m3.get('units') == 0,
+       '无 fallback、无多余单位（bfb=%s units=%s）' % (m3.get('bfb'), m3.get('units')))
+
     print('\n结果：%d 通过 / %d 失败' % (len(OK), len(FAIL)))
     return 1 if FAIL else 0
 

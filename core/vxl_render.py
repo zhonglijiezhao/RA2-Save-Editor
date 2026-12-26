@@ -591,4 +591,4 @@ def render_vxl(vxl, hva=None, vpl=None, facing=None, frame=0, scale=1.0,
                             depth[bi] = wz
                             indices[bi] = fc
     return {'indices': indices, 'w': width, 'h': height,
-            'offset_x': offset_x, 'offset_y': offset_y}
+            'offset_x': offset_x, 'offset_y': offset_y, 'depth': depth}
