@@ -16,7 +16,7 @@
 2. `cell_visible()` 对玩家那三个点判定正确；
 3. 四条边界逐一对（x=10/9、x=357/358、y=8/7、y=221/222）；
 4. 地图没挂载时返回 None（= 不拦人，别猜）；
-5. GUI `_mv_check_visible()`：界外会弹确认框（桩函数计数），界内不问。
+5. GUI `_mv_check_visible()`（2026-12-27 更新）：蓝线提示已按玩家要求移除，界内/界外均直接放行不弹框。
 """
 import io
 import os
@@ -97,8 +97,10 @@ chk(d.cell_visible(1, 180, map_path='Z:/__no_such_map__.map') is None,
     '指定一个不存在的 map_path ⇒ None（找不到地图就不拦）',
     d.cell_visible(1, 180, map_path='Z:/__no_such_map__.map'))
 
-# ---------- 5) GUI 确认框 ----------
-print('\n[5] GUI _mv_check_visible')
+# ---------- 5) GUI 蓝线提示已移除（2026-12-27 玩家定案） ----------
+# 玩家：地图可见区域可以用触发调整，工具没读触发，提示「不在蓝线内」是误报，要求去掉提示。
+# ⇒ GUI 不再因蓝线弹任何确认框（_mv_check_visible 恒 True 放行）。
+print('\n[5] GUI _mv_check_visible（已移除蓝线弹窗）')
 app = m.App()
 app.withdraw()
 app._set_doc(SaveDoc(SAV))
@@ -112,13 +114,10 @@ def _ask(*a, **k):
 
 m.messagebox.askyesno = _ask
 r1 = app._mv_check_visible((16, 179), '放置')
-chk(r1 is True and not asks, '界内 ⇒ 直接放行，不弹框', (r1, asks))
+chk(r1 is True and not asks, '静态界内 ⇒ 直接放行，不弹框', (r1, asks))
 r2 = app._mv_check_visible((1, 180), '放置')
-chk(r2 is False and len(asks) == 1, '界外 ⇒ 弹一次确认框', (r2, len(asks)))
-if asks:
-    txt = asks[0][1] if len(asks[0]) > 1 else ''
-    chk('蓝线' in txt and '5,4,174,107' in txt and '10..357' in txt,
-        '确认框里写明可见区域与换算范围', txt[:100])
+chk(r2 is True and not asks, '★静态界外也直接放行、零弹框（不因未读触发而误拦）', (r2, asks))
+app.destroy()
 
 print('-' * 72)
 print('§271 可见区域（蓝线）校验：PASS %d / FAIL %d' % (OK, FAIL))

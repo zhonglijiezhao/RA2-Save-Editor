@@ -3343,11 +3343,8 @@ class MapViewPage(object):
                         head += '　⚠ 同格另一半：%s（点该格切过去）' % '、'.join(_notes)
             except Exception:
                 _swallow()
-        try:
-            if self.doc and self.doc.cell_visible(x, y, map_path=st.get('path')) is False:
-                head += '　⚠ 在蓝线外（游戏里不显示这块地图）'
-        except Exception:
-            _swallow()
+        # ★2026-12-27 玩家定案：可见区域可被触发调整（工具不读触发），静态蓝线判断会误报，
+        #   故状态栏不再显示「在蓝线外（游戏里不显示这块地图）」提示。
         try:
             head += self._mv_terr_text(x, y)
         except Exception:

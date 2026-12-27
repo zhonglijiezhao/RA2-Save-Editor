@@ -855,34 +855,16 @@ class GiftPage(object):
                                                   c['cell'][0], c['cell'][1])
 
     def _mv_check_visible(self, cell, action='放置'):
-        """目标格在**可见区域（蓝线）外**时问一句；返回 True = 继续。
+        """恒放行（不再弹「蓝线外」提示框）。
 
-        ★§271：蓝线 = 地图 `[Map] LocalSize`（地编「地图参数 → 可见区域」）。
-          存档格坐标 = 地编 tile 坐标 × 2。地图没读出来时一律放行（不猜）。
+        ★2026-12-27 玩家定案移除：地图的可见区域可以用触发调整，而工具不读触发，
+          只按静态 `[Map] LocalSize`（地编蓝线）判断就会误报（触发扩大视野后原蓝线外照样可见）。
+          故放置/移动/粘贴时不再弹「蓝线外」确认框。
+          保留本方法恒 True 兼容旧调用；真正超出地图对象范围的格子仍由
+          `add_unit_by_clone` 的 `coord_limit()` 与格对象存在性硬校验兜底。
+          底层 `cell_visible()` 保留（仅供地图参考标注，不再拦截放置操作）。
         """
-        _mp = (getattr(self, 'mv_state', None) or {}).get('path')
-        try:
-            v = self.doc.cell_visible(cell[0], cell[1], map_path=_mp)
-        except Exception:
-            v = None
-        if v is not False:
-            return True
-        tip = ''
-        try:
-            ls = self.doc.map_local_size(_mp)
-            if ls:
-                tip = ('\n\n地图可见区域（地编「地图参数 → 可见区域」）= %d,%d,%d,%d\n'
-                       '换算成编辑器格坐标：x %d..%d、y %d..%d'
-                       % (ls[0], ls[1], ls[2], ls[3],
-                          2 * ls[0], 2 * (ls[0] + ls[2]) - 1,
-                          2 * ls[1], 2 * (ls[1] + ls[3]) - 1))
-        except Exception:
-            tip = ''
-        return messagebox.askyesno(
-            '%s位置在「蓝线」外' % action,
-            '格 (%d,%d) 在**可见区域（蓝线）之外** —— 游戏里这块地图根本不显示，\n'
-            '%s了也看不见（等于白做）。%s\n\n仍要继续吗？'
-            % (cell[0], cell[1], action, tip), icon='warning')
+        return True
 
     def _mv_ovl_text(self, x, y):
         """信息栏补充文字：该格的**覆盖物**（矿/宝石/墙/桥面/铁轨…）—— 读格对象 `+0x58`（§283）。"""
