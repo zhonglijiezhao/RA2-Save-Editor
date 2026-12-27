@@ -436,7 +436,11 @@ class MapViewPage(object):
         hs.grid(row=1, column=0, sticky='ew')
         cw.rowconfigure(0, weight=1)
         cw.columnconfigure(0, weight=1)
-        self.mv_canvas.bind('<Button-1>', self.mv_click)
+        # ★2026-12-27 地编式左键拖拽：按下即选中，按住不放拖到目标格松手放下（>6px 才算拖）；
+        #   单击（未超阈值松开）行为与旧 `mv_click` 完全一致，双击选项窗照旧。
+        self.mv_canvas.bind('<Button-1>', self._mv_left_press)
+        self.mv_canvas.bind('<B1-Motion>', self._mv_left_motion)
+        self.mv_canvas.bind('<ButtonRelease-1>', self._mv_left_release)
         # ★2026-12-27：双击地图上的建筑/单位 → 弹出地编同款「选项」窗口（所属方/生命/面向等）
         self.mv_canvas.bind('<Double-1>', self.mv_open_options_at_click)
         # ★2026-12-25（玩家要求）：鼠标滚轮缩放地图 + 右键拖动平移画面
@@ -472,6 +476,8 @@ class MapViewPage(object):
         # ★§290：换档 ⇒ 建筑类型列表要重填；如果玩家当前就停在本页（不会有切页事件），
         #   用 after_idle 立刻补上，免得下拉里还留着上一份档的类型
         self._mv_types_loaded = False
+        self._mv_l_press = None
+        self._mv_fp_memo = None          # 换档/换 mod ⇒ 地基尺寸缓存作废
         try:
             if self.nb.index(self.nb.select()) == 6:
                 self.after_idle(self._mv_ensure_types)
@@ -3421,6 +3427,32 @@ class MapViewPage(object):
             msgs = []
         return head + ('\n' + '\n'.join(msgs) if msgs else '')
 
+    def _mv_event_cell(self, event):
+        """画布鼠标事件 → 地图格 `(x, y)`（越界/不在地图上返回 None）。供点选与拖拽共用。"""
+        st = getattr(self, 'mv_state', None) or {}
+        c = self.mv_canvas
+        try:
+            px, py = c.canvasx(event.x), c.canvasy(event.y)
+        except Exception:
+            return None
+        if self._mv_tm_on():
+            return self._mv_tm_pick(px, py)
+        if not st.get('ok') or not st.get('mp'):
+            if not self.doc:
+                return None
+            s = max(2, int(st.get('scale') or 8))
+            sx = s * self._mv_xscale()
+            u, v = int(px // sx), int(py // s)
+            W, H = self._mv_disp_size()
+            if not (0 <= u < W and 0 <= v < H):
+                return None
+        else:
+            s = st['scale']
+            sx = s * self._mv_xscale()
+            u, v = int(px // sx), int(py // s)
+        x, y = self._mv_pick_cell(u, v)
+        return (x, y)
+
     def mv_click(self, event):
         """点画布 → 选中该格（信息栏与「定位」共用同一套文案，§SOV11）。"""
         st = getattr(self, 'mv_state', None)
@@ -3428,30 +3460,17 @@ class MapViewPage(object):
             return
         if self._mv_tm_on():
             return self._mv_tm_click(event)
-        if not st['ok'] or not st['mp']:
-            # ★无地图模式：照样按网格选位（触发法放置不需要地图）
-            if not self.doc:
-                return
-            s = max(2, int(st.get('scale') or 8))
-            sx = s * self._mv_xscale()
-            u = int(self.mv_canvas.canvasx(event.x) // sx)
-            v = int(self.mv_canvas.canvasy(event.y) // s)
-            W, H = self._mv_disp_size()
-            if not (0 <= u < W and 0 <= v < H):
-                return
-            x, y = self._mv_pick_cell(u, v)  # ★旋转：显示格 → 存档格（俯视挑有东西的半格）
-            st['sel'] = (x, y)
-            st['last_disp'] = (u, v) if self._mv_ortho_ready() else None
-            self._mv_refresh_sel()
-        else:
-            s = st['scale']
-            sx = s * self._mv_xscale()
-            u = int(self.mv_canvas.canvasx(event.x) // sx)
-            v = int(self.mv_canvas.canvasy(event.y) // s)
-            x, y = self._mv_pick_cell(u, v)  # ★旋转：显示格 → 存档格（俯视挑有东西的半格）
-            st['sel'] = (x, y)
-            st['last_disp'] = (u, v) if self._mv_ortho_ready() else None
-            self._mv_refresh_sel()
+        xy = self._mv_event_cell(event)
+        if not xy:
+            return
+        x, y = int(xy[0]), int(xy[1])
+        s = max(2, int(st.get('scale') or 8)) if not (st['ok'] and st['mp']) else st['scale']
+        sx = s * self._mv_xscale()
+        u = int(self.mv_canvas.canvasx(event.x) // sx)
+        v = int(self.mv_canvas.canvasy(event.y) // s)
+        st['sel'] = (x, y)
+        st['last_disp'] = (u, v) if self._mv_ortho_ready() else None
+        self._mv_refresh_sel()
         # ★§SOV11：坐标回填到「定位」的两个输入框 —— 点一格就能看到精确坐标，
         #   想微调/复制也不必再算（拖到别处后点「居中选中」也能回来）。
         try:
@@ -3460,6 +3479,305 @@ class MapViewPage(object):
         except Exception:
             _swallow()
         self.mv_info.config(text=self._mv_info_text(x, y))
+
+    # ---------------- 地编式左键拖拽移动单位/建筑（2026-12-27 玩家要求） ----------------
+    # 手感对齐地编：左键点在单位/建筑上即选中；按住左键不放拖动时出现地基/格预览框
+    #   （绿 = 可放，红 = 放不下），松开左键落到目标格；拖回原格或拖到非法位置不移动。
+    # 兼容性：位移 < 6px 松开视为普通单击（按下时已调 `mv_click` 完成选中）；
+    #   双击第二次按下走 `<Double-1>`（Tk 只触发最具体的绑定），弹选项窗不受影响。
+
+    def _mv_bld_size(self, b):
+        """建筑真实地基 `(W, H)`（`doc.buildings()` 不带 `fp`，统一查 `foundation_of`）。"""
+        memo = getattr(self, '_mv_fp_memo', None)
+        if memo is None:
+            memo = self._mv_fp_memo = {}
+        t = b.get('type') or ''
+        if t not in memo:
+            try:
+                w, h = self.doc.foundation_of(t)
+            except Exception:
+                w, h = 1, 1
+            memo[t] = (int(w or 1), int(h or 1))
+        return memo[t]
+
+    def _mv_pick_drag_target(self, cell):
+        """点选格 → `('building', b)` / `('unit', rec)` / None（建筑按真实地基多格命中）。"""
+        if not self.doc or not cell:
+            return None
+        x, y = int(cell[0]), int(cell[1])
+        # ① 建筑地基覆盖（点 3×3 建造厂任意一格都能抓起整栋）
+        try:
+            for b in (self.mv_state.get('blds') or self.doc.buildings()):
+                if not isinstance(b.get('x'), int):
+                    continue
+                w, h = self._mv_bld_size(b)
+                if b['x'] <= x < b['x'] + w and b['y'] <= y < b['y'] + h:
+                    return ('building', b)
+        except Exception:
+            _swallow()
+        # ② 该格上的单位（用 `unit_records()` 全量记录，不用漏型号的 house_placements）
+        try:
+            urs = [r for r in (self.doc.unit_records() or [])
+                   if r.get('x') == x and r.get('y') == y]
+            if urs:
+                return ('unit', urs[0])
+        except Exception:
+            _swallow()
+        # ③ 视觉容差兜底（只在 cell 本身无建筑也无单位时）：高楼 SHP 往屏幕上方延伸，
+        #   点在楼顶图案上时换算格落在地基外**上方** 1~2 格 ⇒ 楼地基在点击格下方
+        #   （iso 屏幕下方 = x+y 变大，即 x+1 / y+1 方向）。
+        blds = self.mv_state.get('blds') or []
+        for cx, cy in ((x + 1, y), (x, y + 1), (x + 1, y + 1),
+                       (x + 2, y), (x, y + 2), (x + 2, y + 1), (x + 1, y + 2),
+                       (x + 3, y), (x, y + 3), (x + 2, y + 2)):
+            for b in blds:
+                if not isinstance(b.get('x'), int):
+                    continue
+                w, h = self._mv_bld_size(b)
+                if b['x'] <= cx < b['x'] + w and b['y'] <= cy < b['y'] + h:
+                    return ('building', b)
+        return None
+
+    def _mv_left_press(self, event):
+        """左键按下：先照旧选中该格，再记录拖拽起点与候选对象。"""
+        self._mv_l_press = None
+        try:
+            self.mv_click(event)
+        except Exception:
+            _swallow()
+        if not self.doc:
+            return
+        cell = self._mv_event_cell(event)
+        if not cell:
+            return
+        tgt = self._mv_pick_drag_target(cell)
+        if not tgt:
+            return
+        kind, obj = tgt
+        cx, cy = int(cell[0]), int(cell[1])
+        # 建筑保持「抓起偏移」：抓着 4×4 楼的哪个位置，拖着时那部分就一直在鼠标下（抓起不跳格）
+        if kind == 'building':
+            ox0, oy0 = int(obj['x']), int(obj['y'])
+            b_off = (cx - ox0, cy - oy0)
+        else:
+            ox0, oy0 = cx, cy
+            b_off = (0, 0)
+        self._mv_l_press = {
+            'cell': (cx, cy), 'src': (ox0, oy0), 'b_off': b_off,
+            'px': int(getattr(event, 'x', 0)), 'py': int(getattr(event, 'y', 0)),
+            'kind': kind, 'obj': obj, 'dragging': False, 'rcache': {},
+        }
+
+    def _mv_left_motion(self, event):
+        """按住左键移动：超 6px 进入拖拽态，画绿/红落点预览（只动图元，不重烘底图）。"""
+        p = getattr(self, '_mv_l_press', None)
+        if not p or not p.get('kind'):
+            return
+        if not p['dragging']:
+            if (int(event.x) - p['px']) ** 2 + (int(event.y) - p['py']) ** 2 < 36:
+                return
+            p['dragging'] = True
+            try:
+                self.mv_canvas.config(cursor='fleur')
+            except Exception:
+                _swallow()
+            self.status.set('拖拽移动中：%s —— 拖到目标位置松开左键放下（绿可放 / 红不可放）'
+                            % (p['obj'].get('type') or ''))
+        cell = self._mv_event_cell(event)
+        p['hover_cell'] = tuple(cell) if cell else None
+        if not cell:
+            self.mv_canvas.delete('dragghost')
+            return
+        offx, offy = p.get('b_off', (0, 0))
+        nx, ny = int(cell[0]) - offx, int(cell[1]) - offy
+        kind, obj = p['kind'], p['obj']
+        ck = (nx, ny)
+        cached = p['rcache'].get(ck)
+        if cached is None:
+            try:
+                ctx = p.get('ctx')
+                if ctx is None:
+                    ctx = p['ctx'] = self.doc.drop_context(
+                        ini_path=self._mv_rules_path())
+                if kind == 'building':
+                    ok, msg = self.doc.check_building_drop(obj, nx, ny, ctx=ctx)
+                else:
+                    ok, msg = self.doc.check_unit_drop(obj, nx, ny, ctx=ctx)
+            except Exception as e:
+                ok, msg = False, '检查失败：%s' % e
+            cached = (ok, msg)
+            if len(p['rcache']) < 512:
+                p['rcache'][ck] = cached
+        ok, msg = cached
+        self._mv_draw_drag_ghost(p, nx, ny, ok, msg)
+
+    def _mv_left_release(self, event):
+        """松开左键：未拖动则不动（单击已处理）；拖动则体检并原地移动。"""
+        p = getattr(self, '_mv_l_press', None)
+        self._mv_l_press = None
+        try:
+            self.mv_canvas.delete('dragghost')
+            self.mv_canvas.config(cursor='')
+        except Exception:
+            _swallow()
+        if not p or not p.get('dragging'):
+            return
+        if not self.doc:
+            return
+        kind, obj = p['kind'], p['obj']
+        sx, sy = p.get('src') or p['cell']
+        offx, offy = p.get('b_off', (0, 0))
+        cell = self._mv_event_cell(event) or p.get('hover_cell')
+        nx = int(cell[0]) - offx if cell else -99999
+        ny = int(cell[1]) - offy if cell else -99999
+        if not cell or (nx, ny) == (sx, sy):
+            self._mv_refresh_sel()
+            self.status.set('已放回原位 (%d,%d)，未改动' % (sx, sy))
+            return
+        label = obj.get('type') or '?'
+        try:
+            # 落盘前用**最新**上下文再体检一次（不沿用拖拽中途的旧缓存）
+            ini_path = self._mv_rules_path()
+            ctx = self.doc.drop_context(ini_path=ini_path)
+            if kind == 'building':
+                ok, why = self.doc.check_building_drop(obj, nx, ny, ctx=ctx)
+            else:
+                ok, why = self.doc.check_unit_drop(obj, nx, ny, ctx=ctx)
+            if not ok:
+                self.status.set('未移动 %s：%s' % (label, why))
+                self.mv_info.config(text='未移动 %s（仍在格 (%d,%d)）：\n%s'
+                                         % (label, sx, sy, why))
+                try:
+                    self.bell()
+                except Exception:
+                    _swallow()
+                self._mv_refresh_sel()
+                return
+            self.status.set('正在把 %s 从 (%d,%d) 移到 (%d,%d)…' % (label, sx, sy, nx, ny))
+            self.update_idletasks()
+            if kind == 'building':
+                lv_delta = 0
+                try:
+                    terr = (self.mv_state.get('mp') or {}).get('terrain') or {}
+                    lv_old = int((terr.get((sx, sy)) or (0, 0, 0))[2] or 0)
+                    lv_new = int((terr.get((nx, ny)) or (0, 0, lv_old))[2] or 0)
+                    lv_delta = lv_new - lv_old
+                except Exception:
+                    lv_delta = 0
+                r = self.doc.move_building_to(obj['base'], nx, ny,
+                                              lv_delta=lv_delta, ini_path=ini_path)
+            else:
+                r = self.doc.set_unit_cell(obj, nx, ny)
+            self._mv_after_move_refresh(nx, ny)
+            extra = ''
+            if kind == 'building' and r.get('anims_moved'):
+                extra = '，附着动画 %d 个已同步' % r['anims_moved']
+            self.mv_info.config(
+                text='已把 %s %s 从格 (%d,%d) 移到 (%d,%d)（地基与格占用已更新%s）。\n'
+                     '改的是当前内存里的存档，确认无误后请点「另存为新文件」写盘。'
+                     % (('建筑' if kind == 'building' else '单位'), label, sx, sy, nx, ny, extra))
+            self.status.set('移动完成：%s (%d,%d) → (%d,%d)' % (label, sx, sy, nx, ny))
+        except Exception as e:
+            self.status.set('移动失败（未落盘）：%s' % e)
+            try:
+                self._mv_after_move_refresh(sx, sy, render=True)
+            except Exception:
+                pass
+            messagebox.showerror('移动失败', '%s %s 移动到 (%d,%d) 失败：\n%s'
+                                             % ('建筑' if kind == 'building' else '单位',
+                                                label, nx, ny, e))
+
+    def _mv_after_move_refresh(self, sel_x, sel_y, render=True):
+        """移动落盘后刷新建筑/单位/占格缓存并重绘，选中新格。"""
+        st = self.mv_state
+        st['blds'] = self.doc.buildings()
+        st['gdata'] = None
+        st['udata'] = None
+        st['bdata'] = None
+        st['occ'] = None
+        st['sel'] = (int(sel_x), int(sel_y))
+        if render:
+            self.mv_render()
+        self._mv_draw_sel()
+        try:
+            self.mv_gx.set(str(sel_x))
+            self.mv_gy.set(str(sel_y))
+        except Exception:
+            _swallow()
+
+    def _mv_draw_drag_ghost(self, p, nx, ny, ok, msg):
+        """画拖拽预览：地基逐格绿/红菱形（或矩形）+ 顶部说明标签 + 原位置虚线框。"""
+        c = self.mv_canvas
+        try:
+            c.delete('dragghost')
+        except Exception:
+            _swallow()
+        kind, obj = p['kind'], p['obj']
+        if kind == 'building':
+            w, h = self._mv_bld_size(obj)
+        else:
+            w, h = 1, 1
+        outline = '#16A34A' if ok else '#DC2626'
+        fill = '#86EFAC' if ok else '#FCA5A5'
+        sx, sy = p.get('src') or p['cell']
+        tm = self._mv_tm_on()
+
+        def _rect_cell(x, y, **kw):
+            if tm:
+                z = int(self._mv_tm_geom().get('zoom') or 1)
+                cx, cy = self._mv_tm_c(x, y)
+                pts = (cx, cy - 15 * z, cx + 30 * z, cy, cx, cy + 15 * z, cx - 30 * z, cy)
+                return c.create_polygon(*pts, tags=('dragghost',), **kw)
+            dx, dy = self._mv_cell(x, y)
+            s = self._mv_scale_now()
+            sxp = s * self._mv_xscale()
+            return c.create_rectangle(dx * sxp, dy * s, (dx + 1) * sxp, (dy + 1) * s,
+                                      tags=('dragghost',), **kw)
+
+        for i in range(w):
+            for j in range(h):
+                try:
+                    _rect_cell(nx + i, ny + j, fill=fill, outline='', stipple='gray50')
+                except Exception:
+                    _swallow()
+        # 外框：把地基外圈格的菱形/矩形边加粗描一遍（贴合地形起伏，坡地也不会画歪）
+        for i in range(w):
+            for j in range(h):
+                if i in (0, w - 1) or j in (0, h - 1):
+                    try:
+                        _rect_cell(nx + i, ny + j, fill='', outline=outline, width=2)
+                    except Exception:
+                        _swallow()
+        try:
+            _rect_cell(sx, sy, fill='', outline='#FACC15', width=2, dash=(4, 3))
+        except Exception:
+            _swallow()
+        # 标签放在地基首格上方
+        label = '%s  (%d,%d)%s' % (obj.get('type') or '?', nx, ny,
+                                   '' if ok else ('\n不可放：' + msg))
+        try:
+            if tm:
+                z = int(self._mv_tm_geom().get('zoom') or 1)
+                tx, ty = self._mv_tm_c(nx, ny)
+                ty -= (20 * z + 10)
+            else:
+                dx, dy = self._mv_cell(nx, ny)
+                s = self._mv_scale_now()
+                tx, ty = (dx + 0.5) * s * self._mv_xscale(), dy * s - 6
+            tid = c.create_text(tx + 4, ty - 10, anchor='w', text=label,
+                                fill='#14532D' if ok else '#991B1B',
+                                font=('Microsoft YaHei UI', 9, 'bold'), tags=('dragghost',))
+            bb = c.bbox(tid)
+            if bb:
+                rid = c.create_rectangle(bb[0] - 5, bb[1] - 3, bb[2] + 5, bb[3] + 3,
+                                         fill='#FFF8DC' if ok else '#FEE2E2',
+                                         outline=outline, width=1, tags=('dragghost',))
+                try:
+                    c.tag_lower(rid, tid)
+                except Exception:
+                    _swallow()
+        except Exception:
+            _swallow()
 
     # ---------------- 双击地图建筑/单位 → 地编式「选项」弹窗（2026-12-27） ----------------
     def _mv_objects_on_cell(self, cell):

@@ -8723,6 +8723,250 @@ class SaveDoc(object):
                 for r in recs]
         return {'from': src, 'to': dst, 'count': len(done), 'items': done}
 
+    # ---------- 地编式左键拖拽：单位/建筑落点体检与建筑原地移动（2026-12-27） ----------
+    # 坐标偏移约定（均以建筑记录起点 R = buildings()['base'] - 72 为基准，多档实测 + 源码核对）：
+    #   R+176/180/184  = ObjectClass::Position（lepton X/Y/Z，内存偏移 156 = 文件 R+20+156，Z 步进 416/层）
+    #   R+616/620/624  = TechnoClass::LastSightCoords 镜像（内存偏移 596，与 Position 同步平移）
+    #   R+1616/1620    = 当前相机下屏幕坐标（30*(cx-cy)+camX、15*(cx+cy)+camY）⇒ 按格差增量平移
+    #   R+1632/1636    = 左角 lepton 镜像（x*256, y*256，与 b+104 差 128）⇒ 仅当原值接近 x*256 时按差值平移
+    # 格占用（源码 CellClass::Set_Occupy_Bit / clear_cell_slots 删除实证）：
+    #   格槽 348B（`cell_offsets()` 返回的正是格槽起点，+0x38 为 u16(x,y)），
+    #   建筑占 `+0xF0 / +0xF8(占用键) / +0x114 / +0x138(Flag.Occupy，Building 位 = 0x80)`。
+    BLD_POS_X_R = 176
+    BLD_SIGHT_X_R = 616
+    BLD_SCREEN_X_R = 1616
+    BLD_ANCHOR_X_R = 1632
+    BLD_Z_OFFS_R = (184, 624, 1640)
+    BLD_Z_PER_LEVEL = 416
+    CELL_OCC_BUILDING_BIT = 0x80
+
+    def drop_context(self, ini_path=None):
+        """预计算拖放落点体检上下文（拖拽过程中复用，鼠标每动一次只做 O(1) 集合查询）。"""
+        pl = self.plain
+        co = self.cell_offsets()
+        bld_cells = {}          # {(x,y): 占用建筑自键}（仅建筑地基 WxH）
+        for b in self.buildings():
+            try:
+                w, h = self.foundation_of(b['type'])
+            except Exception:
+                w, h = 1, 1
+            bkey = struct.unpack_from('<I', pl, b['base'] - 72 + 16)[0]
+            for i in range(w):
+                for j in range(h):
+                    bld_cells[(b['x'] + i, b['y'] + j)] = bkey
+        unit_cells = {}
+        for r in self.unit_records():
+            if isinstance(r.get('x'), int) and isinstance(r.get('y'), int):
+                unit_cells.setdefault((r['x'], r['y']), []).append(r['key'])
+        tree_cells = set()
+        try:
+            for t in (self.terrain_objects() or []):
+                if isinstance(t.get('x'), int) and isinstance(t.get('y'), int):
+                    tree_cells.add((t['x'], t['y']))
+        except Exception:
+            pass
+        return {'co': co, 'bld_cells': bld_cells, 'unit_cells': unit_cells,
+                'tree_cells': tree_cells, 'ini_path': ini_path}
+
+    def check_unit_drop(self, rec, nx, ny, ctx=None):
+        """单位能否落到 (nx,ny) → `(ok, reason)`（只读，不改任何字节）。"""
+        nx, ny = int(nx), int(ny)
+        own_key = rec.get('key')
+        ctx = ctx if ctx is not None else self.drop_context()
+        co = ctx['co']
+        if (nx, ny) not in co:
+            return False, '目标 (%d,%d) 不在存档格对象表里（超出地图/格子表范围）' % (nx, ny)
+        if (rec.get('x'), rec.get('y')) == (nx, ny):
+            return True, ''
+        if (nx, ny) in ctx['bld_cells']:
+            return False, '目标 (%d,%d) 被建筑地基占着' % (nx, ny)
+        others = [k for k in ctx['unit_cells'].get((nx, ny), []) if k != own_key]
+        if others:
+            return False, '目标 (%d,%d) 已有其它单位' % (nx, ny)
+        if (nx, ny) in ctx['tree_cells']:
+            return False, '目标 (%d,%d) 长着树/石头等地形对象' % (nx, ny)
+        s = co[(nx, ny)]
+        pl = self.plain
+        occ = struct.unpack_from('<I', pl, s + self.CELL_OCC_OFF)[0]
+        kb = struct.unpack_from('<I', pl, s + self.CELL_OCC_KIND_OFF)[0]
+        if occ not in (0, own_key) and (kb & 0xE0):
+            return False, '目标 (%d,%d) 被其它对象占用（格掩码 %#x）' % (nx, ny, kb)
+        if self.cell_ovl_blocked(nx, ny, ini_path=ctx.get('ini_path')):
+            return False, '目标 (%d,%d) 有挡路的墙/沙袋/石头等覆盖物' % (nx, ny)
+        return True, ''
+
+    def check_building_drop(self, b, nx, ny, ctx=None):
+        """建筑以 (nx,ny) 为地基左上角放下能否成功 → `(ok, reason)`（只读）。"""
+        nx, ny = int(nx), int(ny)
+        try:
+            w, h = self.foundation_of(b['type'])
+        except Exception:
+            w, h = 1, 1
+        R = b['base'] - 72
+        own_key = struct.unpack_from('<I', self.plain, R + 16)[0]
+        ctx = ctx if ctx is not None else self.drop_context()
+        co, pl = ctx['co'], self.plain
+        for i in range(w):
+            for j in range(h):
+                x, y = nx + i, ny + j
+                if (x, y) not in co:
+                    return False, '地基格 (%d,%d) 超出存档格子表范围' % (x, y)
+                other_b = ctx['bld_cells'].get((x, y))
+                if other_b is not None and other_b != own_key:
+                    return False, '地基格 (%d,%d) 压着另一栋建筑' % (x, y)
+                if ctx['unit_cells'].get((x, y)):
+                    return False, '地基格 (%d,%d) 压着单位（请先移开该格单位）' % (x, y)
+                if (x, y) in ctx['tree_cells']:
+                    return False, '地基格 (%d,%d) 长着树/石头等地形对象' % (x, y)
+                s = co[(x, y)]
+                cur_occ = struct.unpack_from('<I', pl, s + self.CELL_OCC_OFF)[0]
+                kb = struct.unpack_from('<I', pl, s + self.CELL_OCC_KIND_OFF)[0]
+                if cur_occ not in (0, own_key) or (kb & 0x40 and cur_occ != own_key):
+                    return False, '地基格 (%d,%d) 格占用槽非空（占用键 %#x，掩码 %#x）' % (
+                        x, y, cur_occ, kb)
+                if self.cell_ovl_blocked(x, y, ini_path=ctx.get('ini_path')):
+                    return False, '地基格 (%d,%d) 有挡路的墙/沙袋/石头等覆盖物' % (x, y)
+        return True, ''
+
+    def move_building_to(self, b_or_base, nx, ny, lv_delta=0, ini_path=None):
+        """把一栋建筑原地移到地基左上角 `(nx,ny)`（**零增长**：不改记录长度与任何指针表）。
+
+        写入内容（全部平移差值，保留原锚点/相机偏移与子格修正量）：
+          1. `Position`（R+176/180）与 `LastSightCoords` 镜像（R+616/620）：X += dx*256，Y += dy*256；
+          2. 屏幕坐标（R+1616/1620，原值非 0 才写）：X += 30*(dx-dy)，Y += 15*(dx+dy)；
+          3. 左角 lepton 镜像（R+1632/1636，原值接近 x*256 才写）：按差值平移；
+          4. Z 三处（R+184/624/1640）：`lv_delta != 0` 时加 `lv_delta * 416`（跨台地层高度差）；
+          5. 楼 `ANIM_SLOTS` 引用的全部动画对象坐标（g+0xB0/0xB4）按 `dx*256/dy*256` 平移；
+          6. 格占用：先清掉指向本楼 key 的全部旧格槽（4 字段清 0），再把新地基 WxH
+             写成 `+0xF8=key` + 参照本楼原格槽的 `+0xF0/+0x114` + `+0x138` 含 `0x80` Building 位。
+
+        失败（落点不合法）在写任何字节之前抛 `RuntimeError`，存档保持不变。
+        """
+        base = int(b_or_base.get('base') if isinstance(b_or_base, dict) else b_or_base)
+        b = next((bb for bb in self.buildings() if bb['base'] == base), None)
+        if b is None:
+            raise RuntimeError('建筑 base=%#x 已不在建筑列表里（可能已删除）' % base)
+        nx, ny = int(nx), int(ny)
+        ox, oy = b['x'], b['y']
+        if (nx, ny) == (ox, oy):
+            return {'moved': False, 'from': (ox, oy), 'to': (nx, ny),
+                    'type': b['type'], 'note': '目标与原位置相同，未改动'}
+        ctx = self.drop_context(ini_path=ini_path)
+        ok, why = self.check_building_drop(b, nx, ny, ctx=ctx)
+        if not ok:
+            raise RuntimeError(why)
+
+        pl = bytearray(self.plain)
+        orig_plain = self.plain
+        co = ctx['co']
+        try:
+            w, h = self.foundation_of(b['type'])
+        except Exception:
+            w, h = 1, 1
+        R = base - 72
+        key = struct.unpack_from('<I', pl, R + 16)[0]
+        dx, dy = nx - ox, ny - oy
+
+        # ---- ① 在清旧格之前取「本楼原格槽」的占用字段参照值（只读当前楼自己的值最准）----
+        old_cells = [(ox + i, oy + j) for i in range(w) for j in range(h)]
+        old_slots = [co[c] for c in old_cells if c in co]
+        # 再加上 cell_struct_slots(key)（防旧地基格不完全在 WxH 内），一并清掉
+        first, cnt = self.cell_struct_array()
+        extra_slots = []
+        if first is not None and key:
+            pat = struct.pack('<I', key)
+            p = first
+            for _i in range(cnt):
+                if struct.unpack_from('<I', pl, p + self.CELL_STRUCT_OCC)[0] == key:
+                    extra_slots.append(p)
+                p += self.CELL_STRUCT_STRIDE
+        clear_set = sorted(set(old_slots) | set(extra_slots))
+        import collections as _coll
+        f0_bank, f114_bank, k138_bank = _coll.Counter(), _coll.Counter(), _coll.Counter()
+        for s in old_slots:
+            f0_bank[struct.unpack_from('<I', pl, s + 0xF0)[0]] += 1
+            f114_bank[struct.unpack_from('<I', pl, s + 0x114)[0]] += 1
+            k138_bank[struct.unpack_from('<I', pl, s + self.CELL_OCC_KIND_OFF)[0]] += 1
+        tmpl_f0 = (f0_bank.most_common(1)[0][0] if f0_bank else 0) or 1
+        tmpl_f114 = f114_bank.most_common(1)[0][0] if f114_bank else 0
+        tmpl_k138 = (k138_bank.most_common(1)[0][0] if k138_bank else 0)
+
+        # ---- ② 建筑自身位置字段（差值平移）----
+        px0, py0 = struct.unpack_from('<ii', pl, R + self.BLD_POS_X_R)
+        struct.pack_into('<i', pl, R + self.BLD_POS_X_R, px0 + dx * 256)
+        struct.pack_into('<i', pl, R + self.BLD_POS_X_R + 4, py0 + dy * 256)
+        sx0, sy0 = struct.unpack_from('<ii', pl, R + self.BLD_SIGHT_X_R)
+        struct.pack_into('<i', pl, R + self.BLD_SIGHT_X_R, sx0 + dx * 256)
+        struct.pack_into('<i', pl, R + self.BLD_SIGHT_X_R + 4, sy0 + dy * 256)
+        scx, scy = struct.unpack_from('<ii', pl, R + self.BLD_SCREEN_X_R)
+        if scx or scy:
+            struct.pack_into('<i', pl, R + self.BLD_SCREEN_X_R,
+                             scx + 30 * (dx - dy))
+            struct.pack_into('<i', pl, R + self.BLD_SCREEN_X_R + 4,
+                             scy + 15 * (dx + dy))
+        ax0, ay0 = struct.unpack_from('<ii', pl, R + self.BLD_ANCHOR_X_R)
+        if abs(ax0 - ox * 256) <= 256 and abs(ay0 - oy * 256) <= 256:
+            struct.pack_into('<i', pl, R + self.BLD_ANCHOR_X_R, ax0 + dx * 256)
+            struct.pack_into('<i', pl, R + self.BLD_ANCHOR_X_R + 4, ay0 + dy * 256)
+        if lv_delta:
+            dz = int(lv_delta) * self.BLD_Z_PER_LEVEL
+            for zo in self.BLD_Z_OFFS_R:
+                zv = struct.unpack_from('<i', pl, R + zo)[0]
+                struct.pack_into('<i', pl, R + zo, zv + dz)
+
+        # ---- ③ 附着动画对象坐标平移（同一 anim 键只平移一次）----
+        amap = {}
+        for g, k in self.anim_records(pl):
+            amap.setdefault(k, g)
+        seen_anim = set()
+        anims_moved = 0
+        for off in self.ANIM_SLOTS:
+            v = struct.unpack_from('<I', pl, R + off)[0]
+            if not v or v not in amap:
+                continue
+            g = amap[v]
+            if g in seen_anim:
+                continue
+            seen_anim.add(g)
+            ax = struct.unpack_from('<i', pl, g + self.ANIM_CELLX_OFF)[0]
+            ay = struct.unpack_from('<i', pl, g + self.ANIM_CELLY_OFF)[0]
+            struct.pack_into('<i', pl, g + self.ANIM_CELLX_OFF, ax + dx * 256)
+            struct.pack_into('<i', pl, g + self.ANIM_CELLY_OFF, ay + dy * 256)
+            anims_moved += 1
+
+        # ---- ④ 格占用：先清旧、后写新 ----
+        for s in clear_set:
+            for fo in self.CELL_STRUCT_CLEAR:
+                struct.pack_into('<I', pl, s + fo, 0)
+        kind_after = (tmpl_k138 & ~0x3F) | self.CELL_OCC_BUILDING_BIT
+        new_n = 0
+        for i in range(w):
+            for j in range(h):
+                s = co.get((nx + i, ny + j))
+                if s is None:
+                    continue
+                struct.pack_into('<I', pl, s + 0xF0, tmpl_f0)
+                struct.pack_into('<I', pl, s + self.CELL_OCC_OFF, key)
+                struct.pack_into('<I', pl, s + 0x114, tmpl_f114)
+                struct.pack_into('<I', pl, s + self.CELL_OCC_KIND_OFF, kind_after)
+                new_n += 1
+
+        self.plain = pl
+        self._blds = None
+        self._occ_memo = None
+        self._cellbase_memo = None
+        # 回读校验：建筑列表必须立刻看到新坐标；失败则整体回滚
+        nb = next((bb for bb in self.buildings() if bb['base'] == base), None)
+        if nb is None or (nb['x'], nb['y']) != (nx, ny):
+            self.plain = orig_plain
+            self._blds = None
+            self._occ_memo = None
+            raise RuntimeError('移动后回读坐标未更新，已回滚（存档未损坏）')
+        return {'moved': True, 'from': (ox, oy), 'to': (nx, ny), 'type': b['type'],
+                'w': w, 'h': h, 'key': key, 'anims_moved': anims_moved,
+                'cells_written': new_n, 'slots_cleared': len(clear_set),
+                'lv_delta': lv_delta}
+
     def unit_key_refs(self, rec):
         """该单位的**自键**在明文里出现的所有位置 → `[{'off','kind',…}]`（删除前的体检）。
 
