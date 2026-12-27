@@ -98,6 +98,8 @@ class MapViewPage(object):
                   text='放置建筑：勾「触发法」= 引擎自己造（有建造动画、模型完整，悬崖 / 水面等不可建'
                        '地形会被引擎拒绝）；不勾 = 直接落成（立即写档、可指定所属方，引擎仍会播一遍'
                        '建造动画，读档后 1~2 秒长出来）。\n'
+                       '建筑 / 单位框可直接手动输入：类型 ID（如 AMCV）、中文名（如 灰熊）或英文名都能筛选；'
+                       '输入后按回车选定，或点「放置 / 放单位」自动识别。括号里的名字优先取 UIName 去 ra2md.csf 查出的游戏内文本。\n'
                        '修旧楼 = 存档在 Buildup 播完前保存 ⇒ 重载后模型显示不全；'
                        '用「修成完成态 / 扫描卡住 / 补齐动画」修。\n'
                        '图例：红 = 该格已被占 ｜ 深红细线 = 与邻格有高度差（悬崖/斜坡）'
@@ -269,8 +271,15 @@ class MapViewPage(object):
         ttk.Label(r, text='建筑', style=LB).pack(side='left')
         # ★§290：类型列表改成"切到本页就填好"（见 _mv_ensure_types），
         #   原来那个 ↻ 刷新按钮去掉了；combo 相应加宽补回空间
-        self.mv_type = ttk.Combobox(r, width=19, state='readonly')
+        # ★2026-12-27：允许手动输入（ID / 中文名 / 英文名），KeyRelease 动态过滤候选
+        self.mv_type = ttk.Combobox(r, width=19)
         self.mv_type.pack(side='left', padx=(5, 0))
+        self.mv_type.bind('<KeyRelease>',
+                          lambda e: self._on_place_combo_key(e, 'bld'))
+        self.mv_type.bind('<<ComboboxSelected>>',
+                          lambda e: self._on_place_combo_pick('bld'))
+        self.mv_type.bind('<Return>',
+                          lambda e: self._commit_place_combo('bld'))
         ttk.Label(r, text='所属', style=LB).pack(side='left', padx=(6, 0))
         # ★2026-10-17：写建筑记录载荷 +336/+544 的 House 键
         self.mv_house = ttk.Combobox(r, width=13, state='readonly')
@@ -338,9 +347,13 @@ class MapViewPage(object):
         r = ttk.Frame(b3, style=SUF)
         r.pack(fill='x', pady=(4, 0))
         ttk.Label(r, text='单位', style=LB).pack(side='left')
-        self.mv_unit = ttk.Combobox(r, width=13, state='readonly')
+        self.mv_unit = ttk.Combobox(r, width=14)
         self.mv_unit.pack(side='left', padx=(5, 0))
-        self.mv_unit.bind('<<ComboboxSelected>>', lambda e: self._unit_sel_info())
+        self.mv_unit.bind('<KeyRelease>',
+                          lambda e: self._on_place_combo_key(e, 'unit'))
+        self.mv_unit.bind('<<ComboboxSelected>>', self._on_unit_combo_selected)
+        self.mv_unit.bind('<Return>',
+                          lambda e: self._commit_place_combo('unit'))
         # ★2026-10-17：单位所属方（写记录 +352/+560 的 House 键）—— 默认沿用模板
         ttk.Label(r, text='所属', style=LB).pack(side='left', padx=(5, 0))
         self.mv_u_house = ttk.Combobox(r, width=13, state='readonly',

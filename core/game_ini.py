@@ -600,6 +600,11 @@ class GameTypes(object):
         self.art = parse_ini(self.art_path) if self.art_path else {}
         # 地图 INI 段（最高优先）→ 同一套 {'order','kv'} 结构
         self.map_path = map_path if (map_path and os.path.isfile(map_path)) else None
+        # CSF 中文名（懒加载：只在第一次查 UIName 时读一次 ra2md.csf）
+        self._csf_save_dir = save_dir
+        self._csf_game_dir = game_dir
+        self._csf_map = None
+        self.csf_source = None
         self.map_sec = {}
         if self.map_path:
             try:
@@ -706,7 +711,11 @@ class GameTypes(object):
         return out
 
     def label(self, type_id, fallback=''):
-        """显示名：rules 的 `Name=` 优先，其次 UIName（去掉 `Name:` 前缀），再次 fallback。"""
+        """显示名：rules 的 `Name=` 优先，其次 UIName（去掉 `Name:` 前缀），再次 fallback。
+
+        注意 `Name=` 通常是英文内部名（如 `Grizzly Battle Tank`）；要游戏内中文名
+        请用 `csf_label()` / `label_cn()`。
+        """
         i = self.info(type_id)
         for k in ('NAME', 'UINAME'):
             v = (i.get(k) or '').strip()
@@ -716,6 +725,67 @@ class GameTypes(object):
                         v = v[len(pre):]
                 if v:
                     return v
+        return fallback or str(type_id).upper()
+
+    def _csf_table(self):
+        """懒加载 `ra2md.csf` → `{小写标签: 文本}`（走 mix_vfs：散文件 > 大数字 MIX）。"""
+        if self._csf_map is not None:
+            return self._csf_map
+        self._csf_map = {}
+        cands = [self._csf_game_dir, self._csf_save_dir]
+        if self.map_path:
+            cands.append(os.path.dirname(self.map_path))
+        if self.kind != 'builtin':
+            cands.append(self.dir)
+        seen = set()
+        for d in cands:
+            if not d or d in seen or not os.path.isdir(d):
+                continue
+            seen.add(d)
+            try:
+                import mix_vfs
+                import csf as _csf
+                b, src = mix_vfs.game_vfs(d).read('ra2md.csf')
+                if not b:
+                    continue
+                tab = {str(k).lower().strip(): ' '.join(str(v or '').split())
+                       for k, v in _csf.Csf(raw=b).keys.items()}
+                tab = {k: v for k, v in tab.items() if v}
+                if tab:
+                    self._csf_map = tab
+                    self.csf_source = src
+                    break
+            except Exception:
+                _swallow()
+                continue
+        return self._csf_map
+
+    def csf_label(self, type_id):
+        """类型的**游戏内显示名**（`UIName=Name:XXX` → `ra2md.csf` 文本）；查不到返回 `''`。"""
+        cm = self._csf_table()
+        if not cm:
+            return ''
+        i = self.info(type_id)
+        for key in ('UINAME', 'NAME'):
+            v = (i.get(key) or '').strip()
+            if not v:
+                continue
+            vl = v.lower()
+            txt = cm.get(vl)
+            if not txt and ':' not in vl and key == 'UINAME':
+                txt = cm.get('name:' + vl)
+            if txt:
+                return txt
+        return ''
+
+    def label_cn(self, type_id, fallback=''):
+        """中文优先显示名：CSF（`UIName`）→ `Name=` 明文 → fallback / 类型 ID。"""
+        t = self.csf_label(type_id)
+        if t:
+            return t
+        v = (self.info(type_id).get('NAME') or '').strip()
+        if v and not v.lower().startswith('name:'):
+            return v
         return fallback or str(type_id).upper()
 
     def kind_of(self, type_id):
@@ -761,7 +831,20 @@ def get_types(save_dir=None, game_dir=None, map_path=None):
     except Exception:
         rules_path = art_path = None
     mp = map_path if (map_path and os.path.isfile(map_path)) else None
-    key = (rules_path, art_path, mp)
+    # 散装 CSF 被外部替换时也要让缓存失效（MIX 内 CSF 随 rules_path 一起换缓存）
+    csf_stamp = None
+    for _d in (game_dir, save_dir, os.path.dirname(mp) if mp else None):
+        if not _d:
+            continue
+        _cp = os.path.join(_d, 'ra2md.csf')
+        if os.path.isfile(_cp):
+            try:
+                _st = os.stat(_cp)
+                csf_stamp = (_cp, _st.st_size, _st.st_mtime_ns)
+            except Exception:
+                pass
+            break
+    key = (rules_path, art_path, mp, csf_stamp)
     g = _CACHE.get(key)
     if g is not None:
         return g

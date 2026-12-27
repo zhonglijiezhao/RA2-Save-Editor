@@ -79,12 +79,26 @@ def _score(text):
 
 
 def _decode(raw):
-    """value 原始字节 → 文本（三种解法取最优）。"""
-    cands = []
+    """value 原始字节 → 文本（标准 XOR-UTF16LE 优先，失败再按旧打分回退）。
+
+    ★2026-12-27 实踩修复：旧版「三种解法按字符打分取最高」会把短中文名解成乱码 ——
+      例：`農莊`（`4d 70 75 7c` 逐字节取反后就是这两个字）被当成 GBK 解成 `'Mpu|'`，
+      4 个 ASCII 字符拿 8 分 > 2 个汉字拿 4 分。本机 ra2md.csf 有 252 条因此坏掉
+      （`name:spy` 变成 `'lj#u'`、实际应为 `'間諜'`，`name:cafarm01` 变 `'Mpu|'`）。
+      CSF 规范本身就是逐字节取反的 UTF-16LE：只要 XOR 后能严格解出、且不含控制字符/
+      未配对代理项，就是正解，直接采用（实测两份 CSF 5267 / 5208 条 100% 通过）。
+    """
+    if not raw:
+        return ''
     try:
-        cands.append(bytes(b ^ 0xFF for b in raw).decode('utf-16le', 'replace'))
+        s = bytes(b ^ 0xFF for b in raw).decode('utf-16le', 'strict')
+        bad = any((ord(ch) < 0x20 and ch not in '\n\r\t') or
+                  (0xd800 <= ord(ch) <= 0xdfff) for ch in s)
+        if not bad:
+            return s.strip('\x00').strip()
     except Exception:
         _swallow()
+    cands = []
     try:
         cands.append(raw.decode('utf-16le', 'replace'))
     except Exception:

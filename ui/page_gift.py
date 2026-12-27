@@ -35,9 +35,90 @@ from ui.const import _VET_BY_LABEL
 import game_ini
 import json
 import os
+import re
 import struct
 import tkinter as tk
 import ui_theme
+
+
+# ---------------- 放置下拉：手动输入解析（纯函数，方便自检） ----------------
+
+def format_type_entry(tid, disp=''):
+    """`('MTNK', '灰熊坦克')` → `'MTNK（灰熊坦克）'`；无名或同名则只给 ID。"""
+    tid = str(tid or '').strip()
+    disp = str(disp or '').strip()
+    if disp and disp.upper() != tid.upper():
+        return '%s（%s）' % (tid, disp)
+    return tid
+
+
+def filter_type_entries(query, entries):
+    """按输入片段过滤 `[(id, disp), ...]`，匹配 ID / 显示名（不区分大小写）。"""
+    q = (query or '').strip().lower()
+    out = []
+    for tid, disp in entries:
+        label = format_type_entry(tid, disp)
+        if not q or q in str(tid).lower() or q in str(disp or '').lower():
+            out.append(label)
+    return out
+
+
+def _fmt_type_candidates(pairs, limit=10):
+    seen, out = set(), []
+    for tid, disp in pairs:
+        u = tid.upper()
+        if u in seen:
+            continue
+        seen.add(u)
+        out.append(format_type_entry(tid, disp))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def resolve_type_choice(text, entries):
+    """把用户手输文本解析成类型 ID → `(type_id 或 None, 候选列表)`。
+
+    优先级：完整下拉串 / ID 前缀精确（含 `ID（名字）`）→ 显示名精确 → ID/名字子串。
+    只有唯一命中才返回 type_id；多候选绝不擅自挑第一个（防止放错兵种）。
+    """
+    q = (text or '').strip()
+    if not q:
+        return None, []
+    pairs, seen = [], set()
+    for tid, disp in entries:
+        tid = str(tid or '').strip()
+        if not tid:
+            continue
+        u = tid.upper()
+        if u in seen:
+            continue
+        seen.add(u)
+        pairs.append((tid, str(disp or '').strip()))
+
+    head = re.split(r'[（(]', q, maxsplit=1)[0].strip()
+    for tid, _d in pairs:
+        if head and head.upper() == tid.upper():
+            return tid, []
+
+    ql = q.lower()
+    exact = []
+    for tid, disp in pairs:
+        full = format_type_entry(tid, disp).lower()
+        if ql == full or (disp and ql == disp.lower()):
+            exact.append((tid, disp))
+    ids = list(dict.fromkeys(t for t, _d in exact))
+    if len(ids) == 1:
+        return ids[0], []
+    if len(ids) > 1:
+        return None, _fmt_type_candidates(exact)
+
+    sub = [(tid, disp) for tid, disp in pairs
+           if ql in tid.lower() or (disp and ql in disp.lower())]
+    sub_ids = list(dict.fromkeys(t for t, _d in sub))
+    if len(sub_ids) == 1:
+        return sub_ids[0], []
+    return None, _fmt_type_candidates(sub)
 
 
 class GiftPage(object):
@@ -141,8 +222,7 @@ class GiftPage(object):
         if not self.doc or getattr(self, '_mv_types_loaded', False):
             return
         try:
-            names = self._bld_type_names()
-            vals = ['%s（%s）' % (n, self._type_disp(n)) for n in names]
+            vals = self._bld_type_values()
             self.mv_type['values'] = vals
             # 赠送建筑页用同一个列表（那边也就不用先点「刷新类型列表」）
             if not self.gift_type.cget('values'):
@@ -167,7 +247,7 @@ class GiftPage(object):
         except Exception as e:
             messagebox.showerror('失败', str(e))
             return
-        vals = ['%s（%s）' % (n, self._type_disp(n)) for n in names]
+        vals = self._bld_type_values()
         self.gift_type['values'] = vals
         self.mv_type['values'] = vals
         try:
@@ -248,16 +328,42 @@ class GiftPage(object):
         return getattr(m, 'path', None) if m else None
 
     def _rules_types(self, game_dir=None):
-        """统一的"取规则"入口：存档目录 + 地图 INI（地图优先）。"""
-        return game_ini.get_types(self._save_dir(), game_dir, self._map_path())
+        """统一的"取规则"入口：界面指定的游戏目录优先，其次存档目录 + 地图 INI。"""
+        gd = game_dir or getattr(self.doc, 'GAME_DIR', None) or getattr(SaveDoc, 'GAME_DIR', None)
+        return game_ini.get_types(self._save_dir(), gd, self._map_path())
 
-    def _unit_type_names(self):
-        """**可放置的全部单位型号** → 下拉字符串 `ID（显示名）`。
+    def _bld_type_disp(self, n, g=None):
+        """建筑类型中文/显示名：CSF（UIName）→ 内置 TYPE_CN 中文表 → 存档自带 → ID。"""
+        if g is None:
+            try:
+                g = self._rules_types()
+            except Exception:
+                g = None
+        if g is not None:
+            try:
+                cn = g.csf_label(n)
+                if cn:
+                    return cn
+            except Exception:
+                _swallow()
+        return self._type_disp(n)
 
-        名单以**存档**为准（地图里写死的自制单位，存档类型表里一定有）；
-        显示名优先取**游戏目录 rules(md).ini**，取不到用存档自带的（类型对象 +120）；
-        排序按 rules 的建造栏序号（`[InfantryTypes] 1=E1` 那种），档里没有的排后面。
-        """
+    def _bld_type_entries(self):
+        if not self.doc:
+            return []
+        try:
+            names = self._bld_type_names()
+        except Exception:
+            names = []
+        g = self._rules_types() if names else None
+        return [(n, self._bld_type_disp(n, g)) for n in names]
+
+    def _bld_type_values(self):
+        entries = self._bld_type_entries()
+        self._place_entries_cache('bld', entries)
+        return [format_type_entry(n, d) for n, d in entries]
+
+    def _unit_type_entries(self):
         if not self.doc:
             return []
         try:
@@ -270,20 +376,112 @@ class GiftPage(object):
         if g.ok():
             pairs = sorted(pairs, key=lambda p: (g.index_of(p[0]), p[0]))
         out = []
-        for n, cls in pairs:
+        for n, _cls in pairs:
             nm = ''
-            if g.ok():
+            try:
+                nm = g.csf_label(n) or ''
+            except Exception:
+                _swallow()
+            if not nm and g.ok():
                 nm = g.label(n, '') or ''
             if not nm:
                 try:
                     nm = self.doc.unit_type_display(n) or ''
                 except Exception:
                     nm = ''
-            if nm and nm.strip().upper() != n.upper():
-                out.append('%s（%s）' % (n, nm.strip()))
-            else:
-                out.append(n)
+            out.append((n, nm.strip() if nm else ''))
         return out
+
+    def _unit_type_names(self):
+        """**可放置的全部单位型号** → 下拉字符串 `ID（显示名）`。
+
+        名单以**存档**为准；显示名优先 `UIName` 查 `ra2md.csf` 的中文文本，
+        取不到再退 rules `Name=` 与存档自带（类型对象 +120）。
+        排序按 rules 的建造栏序号（`[InfantryTypes] 1=E1` 那种），档里没有的排后面。
+        """
+        entries = self._unit_type_entries()
+        self._place_entries_cache('unit', entries)
+        return [format_type_entry(n, d) for n, d in entries]
+
+    # ---- 可编辑类型下拉：输入过滤 / 回车选定 / 放置前解析 ----
+
+    def _place_entries_cache(self, kind, entries=None):
+        store = getattr(self, '_place_entries_map', None)
+        if store is None:
+            store = self._place_entries_map = {}
+        if entries is not None:
+            store[kind] = list(entries)
+        return store.get(kind) or []
+
+    def _place_combo(self, kind):
+        return self.mv_type if kind == 'bld' else self.mv_unit
+
+    def _restore_place_values(self, kind):
+        cb = self._place_combo(kind)
+        entries = self._place_entries_cache(kind)
+        cb['values'] = [format_type_entry(n, d) for n, d in entries]
+
+    def _on_place_combo_key(self, ev, kind):
+        if getattr(ev, 'keysym', '') in (
+                'Return', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab',
+                'Home', 'End', 'Prior', 'Next', 'Shift_L', 'Shift_R',
+                'Control_L', 'Control_R', 'Alt_L', 'Alt_R'):
+            return
+        cb = self._place_combo(kind)
+        entries = self._place_entries_cache(kind)
+        if not entries:
+            entries = self._bld_type_entries() if kind == 'bld' else self._unit_type_entries()
+            self._place_entries_cache(kind, entries)
+        cb['values'] = filter_type_entries(cb.get(), entries)
+
+    def _on_unit_combo_selected(self, _ev=None):
+        self._on_place_combo_pick('unit')
+        self._unit_sel_info()
+
+    def _on_place_combo_pick(self, kind):
+        try:
+            self.after_idle(lambda: self._restore_place_values(kind))
+        except Exception:
+            _swallow()
+
+    def _picked_place_type(self, kind, quiet=False):
+        """读建筑/单位输入框并解析成真实类型 ID；识别不出时弹提示并返回 None。"""
+        cb = self._place_combo(kind)
+        raw = cb.get()
+        entries = (self._bld_type_entries() if kind == 'bld'
+                   else self._unit_type_entries())
+        self._place_entries_cache(kind, entries)
+        tid, cands = resolve_type_choice(raw, entries)
+        cn_name = {'bld': '建筑', 'unit': '单位'}[kind]
+        if not tid:
+            if not quiet:
+                if not (raw or '').strip():
+                    msg = '请先在下拉框选择，或直接输入%s类型 ID / 名称。' % cn_name
+                elif cands:
+                    msg = ('「%s」匹配到多个%s类型，没法确定放哪一个：\n\n%s\n\n'
+                           '请补上类型 ID（括号前那串字母），或输入更完整的名字。'
+                           % (raw.strip(), cn_name, '\n'.join(cands)))
+                else:
+                    msg = ('没有找到匹配「%s」的可放置%s类型。\n\n'
+                           '可以输入类型 ID（如 %s），或点右侧下拉箭头查看列表。'
+                           % (raw.strip(), cn_name, 'AMCV' if kind == 'bld' else 'MTNK'))
+                messagebox.showwarning('类型未确定' if cands else '找不到类型', msg)
+            return None
+        disp = next((d for n, d in entries if n.upper() == tid.upper()), '')
+        cb['values'] = [format_type_entry(n, d) for n, d in entries]
+        cb.set(format_type_entry(tid, disp))
+        return tid
+
+    def _commit_place_combo(self, kind):
+        """输入框按回车：能唯一识别就规范成 `ID（中文名）`。"""
+        tid = self._picked_place_type(kind, quiet=True)
+        if tid:
+            if kind == 'unit':
+                self._unit_sel_info()
+            self.status.set('已选类型：%s' % tid)
+        else:
+            self._picked_place_type(kind, quiet=False)
+        return 'break'
 
     def _refresh_unit_rule_label(self):
         """界面底部一行：规则文件来自哪个目录（找不到就明说）。"""
@@ -313,7 +511,7 @@ class GiftPage(object):
         cur = self.mv_unit.get() if hasattr(self, 'mv_unit') else ''
         if not cur:
             return
-        t = cur.split('（')[0].strip()
+        t = re.split(r'[（(]', cur, maxsplit=1)[0].strip()
         g = self._rules_types()
         brief = g.brief(t) if g.ok() else ''
         if brief:
@@ -459,11 +657,10 @@ class GiftPage(object):
         if not sel or sel[0] is None:
             messagebox.showwarning('提示', '请先在右侧地图上**点一个格子**作为刷兵位置')
             return
-        cur = self.mv_unit.get() if hasattr(self, 'mv_unit') else ''
-        if not cur:
-            messagebox.showwarning('提示', '请先在上面选一个单位类型')
+        tname = self._picked_place_type('unit')
+        if not tname:
             return
-        tname = cur.split('（')[0].strip().upper()
+        tname = tname.upper()
         # ★★§283 玩家 2026-10-26 定案：刷兵落点**什么都不必做** ——
         #   「存档中添加刷兵，什么也不必做，刷到占地时游戏引擎会自动改到相邻格」。
         #   ⇒ 墙/石头上照样写下去，**不拦也不挪**（挪了反而丢信息：引擎自己会在读档时挪，
@@ -945,11 +1142,9 @@ class GiftPage(object):
             return
         if not self._mv_check_ovl(sel, '放置'):
             return
-        cur = self.mv_unit.get() if hasattr(self, 'mv_unit') else ''
-        if not cur:
-            messagebox.showwarning('提示', '本档没有可克隆的单位类型（先刷新类型）')
+        tname = self._picked_place_type('unit')
+        if not tname:
             return
-        tname = cur.split('（')[0].strip()
         house = self._picked_house('mv_u_house')
         _vl = self.mv_u_vet.get() if hasattr(self, 'mv_u_vet') else UNIT_VET_INHERIT
         vet = _VET_BY_LABEL.get(_vl)
@@ -1121,11 +1316,9 @@ class GiftPage(object):
         if not sel:
             messagebox.showwarning('提示', '请先在地图/网格上点选一个格子')
             return
-        sel_t = self.mv_type.get()
-        if not sel_t:
-            messagebox.showwarning('提示', '请先选择建筑类型（点「刷新类型」）')
+        tname = self._picked_place_type('bld')
+        if not tname:
             return
-        tname = sel_t.split('（')[0].strip()
         lim = self.doc.coord_limit()
         if not (0 <= sel[0] < lim[0] and 0 <= sel[1] < lim[1]):
             messagebox.showerror('失败', '格子 (%d,%d) 超出坐标范围（0..%d / 0..%d）'
