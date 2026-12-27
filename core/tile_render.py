@@ -853,6 +853,72 @@ def _sprite_of(vfs, tdef, image, art_sec):
     return first_any[0]
 
 
+def _building_body_candidates(img, tdef):
+    """建筑主体 SHP 候选名（gamemd `BuildingTypeClass::LoadVisualAssets`
+    @0x0045F230 → `FUN_005F96B0` / `FUN_005F9710`；vera20k `art_data.rs::
+    building_shp_names` 同口径）：
+
+      ① 名字前两字符 ∈ `[GNCY][AT]` ⇒ 第 2 字母换成当前剧场字母
+         （T 温带 / A 雪地 / U 城市 / D 沙漠 / N 新城市 / L 月球）；否则原名
+      ② 再把第 2 字母无条件换成 `G`（通用版）
+      两个候选扩展名都是 `.SHP`（不带剧场 ext；Theater=yes 的另走 _sprite_of）。
+
+    ★`NewTheater=` **不 gate** 建筑主体：船厂 `GAYARD/NAYARD/YAYARD` 的 art 段
+      没写 NewTheater，但原名第 2 字母 `A` 本就是雪地版 ⇒ 新城市要换 `N` 找不到
+      就退 `G`（`YGYARD.SHP` 通用版）；之前直接取 `YAYARD.SHP` 显示雪地外观。
+    """
+    up = str(img or '').strip().upper()
+    if not up:
+        return []
+    if len(up) < 2:
+        return [up + '.shp']
+    letter = tdef.get('nt_letter')
+    first = up
+    if letter and up[0] in 'GNCY' and up[1] in 'AT':
+        first = up[0] + letter + up[2:]
+    generic = up[0] + 'G' + up[2:]
+    out = []
+    for n in (first, generic):
+        c = n + '.shp'
+        if c.lower() not in [x.lower() for x in out]:
+            out.append(c)
+    return out
+
+
+def _building_body_sprite(vfs, tdef, image, art_sec):
+    """建筑主体 SHP：先按 gamemd `building_shp_names` 规则取，兜底走 `_sprite_of`。
+
+    `Theater=yes`（art 段显式声明）的建筑维持旧路径（`{img}.{ext}`）——Yuri 的
+    BuildingTypes 目前没有这种段（288 个 Theater=yes 都是树/overlay 类 art 段）。
+    """
+    img = (image or '').strip()
+    if not img:
+        return None
+    if str((art_sec or {}).get('theater', '')).strip().lower() in ('yes', 'true', '1'):
+        return _sprite_of(vfs, tdef, img, art_sec)
+    first_any = [None]
+
+    def _try(name):
+        s = _vfs_shp(vfs, name)
+        if not s:
+            return None
+        if first_any[0] is None:
+            first_any[0] = s
+        fr = s.get('frames') or ()
+        return s if any(f is not None for f in fr) else None
+
+    for cand in _building_body_candidates(img, tdef):
+        s = _try(cand)
+        if s:
+            return s
+    # 引擎规则两候选都没命中（缺文件 / 全是空壳，如 NAMISL: NNMISL/NGMISL 占位空壳）
+    # ⇒ 退回旧的宽松查找（剧场 ext / 原名 / 空壳兜底，交给 _sprite_of 原逻辑）。
+    s = _sprite_of(vfs, tdef, img, art_sec)
+    if s:
+        return s
+    return first_any[0]
+
+
 def _blit_runs(buf, stride, W, H, x0, y0, runs):
     for j, i, rgb in runs:
         yy = y0 + j
@@ -1702,7 +1768,12 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                     res = (None, 'vxl', {'img': img, 'turret': _yn(rsec.get('turret')),
                                          'turret_offset': off})
                 else:
-                    shp = _sprite_of(vfs, tdef, img, isec)
+                    # ★建筑主体走 gamemd building_shp_names（NewTheater 不 gate）；
+                    #   单位/步兵维持 _sprite_of（NewTheater 才换字母）。
+                    if cls == 'building':
+                        shp = _building_body_sprite(vfs, tdef, img, isec)
+                    else:
+                        shp = _sprite_of(vfs, tdef, img, isec)
                     if shp and shp.get('frames'):
                         if cls == 'infantry':
                             res = (shp, 'infantry', None)
