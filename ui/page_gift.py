@@ -1189,41 +1189,14 @@ class GiftPage(object):
                 _has = True
             info = None
             if not _has:
-                # ★§216（玩家提议："是不是应该内置一份单位模板，直接可以写入"）：
-                #   优先级改成 **模板库 → 参考存档 → 硬克隆**。
-                #   模板库只要每型号 ~40 字节（移动方式 + 8 个机体参数），
-                #   不用你每次去找一份含该型号的存档。
-                _sig = None
-                try:
-                    _sig = self.doc.unit_signature(tname)
-                except Exception:
-                    _sig = None
-                if _sig:
-                    info = self.doc.add_unit_by_signature(tname, sel[0], sel[1],
-                                                         house=house, veterancy=vet,
-                                                         auto_nudge=_nudge)
-                    self.status.set('已用「模板库」写入 %s @(%d,%d)（样本 %s 票，参数 %d 个）'
-                                    % (tname, sel[0], sel[1], _sig.get('votes'),
-                                       info.get('params_applied') or 0))
-                elif messagebox.askyesno(
-                        '本档没有这个型号，模板库里也没有',
-                        '这份存档里没有 %s 的真机，模板库里也没有它的签名。\n\n'
-                        '要不要从**含该型号的存档**里导入一台真机记录（只换身份/坐标/所属方）？\n'
-                        '导入时会把该型号的签名一起学进模板库，以后就不必再选了。\n\n'
-                        '选「是」→ 挑一份参考存档；选「否」→ 仍然用克隆法硬放（载具可能"卡在地上"）。'
-                        % tname):
-                    _ref = filedialog.askopenfilename(
-                        title='选择含 %s 的参考存档' % tname,
-                        filetypes=[('存档', '*.SAV *.sav'), ('全部', '*.*')],
-                        initialdir=os.path.dirname(self.doc.path))
-                    if _ref:
-                        info = self.doc.import_unit_from(_ref, tname, sel[0], sel[1],
-                                                         house=house, veterancy=vet,
-                                                         auto_nudge=_nudge)
-                        self.status.set('已用「直接写入法」从 %s 导入 %s @(%d,%d)%s'
-                                        % (os.path.basename(_ref), tname, sel[0], sel[1],
-                                           '（签名已学进模板库，下次直接放）'
-                                           if info.get('signature_learned') else ''))
+                # ★2026-12-27 源码级「类型参数直写」（替代原「模板库 → 参考存档 → 硬克隆」与弹窗）：
+                #   源码 ra2-decomp 证明旧固定 8 槽签名在不同 Locomotor 类里对应不同成员（会写坏计时器/坐标），
+                #   真正的机体参数就在本档 UnitTypeClass 类型对象里（引擎已算好 rules 继承与默认值）。
+                #   这里零学习、零参考档直接放置；仅当目标不在类型表等硬条件不满足时才抛错提示。
+                info = self.doc.add_unit_by_rules(tname, sel[0], sel[1], house=house,
+                                                  veterancy=vet, auto_nudge=_nudge)
+                self.status.set('已用「类型参数直写」放置 %s @(%d,%d)（伴随类 %s）'
+                                % (tname, sel[0], sel[1], info.get('comp_locomotor_kind') or '?'))
             if info is None:
                 info = self.doc.add_unit_by_clone(tname, sel[0], sel[1],
                                                   house=house, veterancy=vet,
@@ -1247,10 +1220,11 @@ class GiftPage(object):
             _terr = 'tile %d%s' % (_t[0], '' if _t[0] in (self.doc.walkable_tiles() or set()) else '（没被踩过·可疑）')
         else:
             _terr = '地图未加载'
+        _how_lbl = '已按类型参数直写放置单位' if info.get('method') == 'rules_direct' else '已克隆放置单位'
         self.mv_info.config(
-            text='✅ 已克隆放置单位 %s @(%d,%d) %s（自键 %#x，等级 %s，移动方式 %s，骨架 %s%s，地形 %s，'
+            text='✅ %s %s @(%d,%d) %s（自键 %#x，等级 %s，移动方式 %s，骨架 %s%s，地形 %s，'
                  '指针表 %d 张，明文 +%d B）%s'
-                 % (tname, sel[0], sel[1], _hc, info['key'],
+                 % (_how_lbl, tname, sel[0], sel[1], _hc, info['key'],
                     info.get('veterancy_name') or '未定义', info.get('loco') or '未定',
                     info.get('scaffold_type') or info.get('template_type') or '?',
                     '（空闲）' if info.get('scaffold_idle') else '（⚠状态非空闲）',

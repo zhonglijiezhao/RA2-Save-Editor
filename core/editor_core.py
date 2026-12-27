@@ -6043,6 +6043,157 @@ class SaveDoc(object):
         info['signature_src'] = sig.get('src')
         return info
 
+    # ---- ★★2026-12-27 源码级「类型参数直写」（ra2-decomp YR 1.001 字节匹配反编译）----
+    # 旧签名库把固定 8 个文件偏移当「全型号通用机体参数」抄，源码证明这是错的：
+    #   · 文件 +0x270（对象偏移 0x25C）= TechnoClass::LastSightCoords.Z（视野侦察缓存 Z，非类型高度）；
+    #   · 文件 +0x51C（对象偏移 0x508）= TechnoClass::ThreatPosed（Unlimbo 时 = Risk() = TClass->Risk）；
+    #   · 文件 +0x940~+0x958 = **伴随对象内存偏移 0x20~0x38** —— 不同 Locomotor 类这里是不同成员：
+    #       JumpjetLocomotionClass：Speed / Climb / Crash / Height / Accel / Wobbles / Deviation
+    #         （jumpjet.cpp Link_To_Object 从 TClass->Jumpjet* 逐行拷贝；Height=MAX(h, LEVEL_LEPTON_H*2)）；
+    #       HoverLocomotionClass：DestinationCoord.Z + HeadToCoord.XYZ + Facing（只是目标坐标残留，
+    #         初值应为 COORD_NONE=(0,0,0)；悬浮高度 Height 在伴随内 0x48，由 Gravity_AI 自动维护）；
+    #       DriveLocomotionClass：PreviousRamp + RampTimer（含 vptr 的计时器内部区，绝不能乱写）。
+    # 参数权威来源 = **存档自带 UnitTypeClass 对象**（引擎已把 INI 继承/默认值算好写在里面）：
+    #   类型记录起点 = unit_type_index()[t]['off']，对象内存起点 = +20（16B CLSID + 4B id）。
+    # 偏移均经 MSVC offsetof（_ref/ra2_decomp_layouts/）+ 真实存档读数双重校准。
+    UTP_OFF_MAX_STRENGTH = 0xA0          # TechnoTypeClass::MaxStrength (int)
+    UTP_OFF_LOCOMOTOR = 0x34C            # TechnoTypeClass::Locomotor (_GUID 16B，与伴随 CLSID 同字节序)
+    UTP_OFF_RISK = 0x670                 # TechnoTypeClass::Risk (int)
+    UTP_JJ_SRC = {                       # Jumpjet 参数在 UnitTypeClass 内的偏移与 C 类型
+        'turn_rate': (0xD70, 'i'), 'speed': (0xD74, 'i'), 'climb': (0xD78, 'f'),
+        'crash': (0xD7C, 'f'), 'height': (0xD80, 'i'), 'accel': (0xD84, 'f'),
+        'wobbles': (0xD88, 'f'), 'no_wobbles': (0xD8C, 'B'), 'deviation': (0xD90, 'i'),
+    }
+    JJ_LOCO_DST = (                      # (伴随对象内偏移, 参数名, 格式符) —— Link_To_Object 逐行映射
+        (0x1C, 'turn_rate', 'i'), (0x20, 'speed', 'i'), (0x24, 'climb', 'f'),
+        (0x28, 'crash', 'f'), (0x2C, 'height', 'i'), (0x30, 'accel', 'f'),
+        (0x34, 'wobbles', 'f'), (0x38, 'deviation', 'i'), (0x3C, 'no_wobbles', 'B'),
+    )
+    LOCO_GUID_JUMPJET = bytes.fromhex('462c61921ff7d111ac9f006008055bb5')
+    LOCO_GUID_HOVER = bytes.fromhex('4227584a3998d111b70900a024ddafd1')
+    LEVEL_LEPTON_H_UNIT = 104            # geometry.h: int(tan(30°)*sqrt(256²*2)*0.5) = 104（MTNK Z=level*104 实测全中）
+    TECHNO_FILE_THREAT_POSED = 0x51C     # 主体文件偏移：TechnoClass::ThreatPosed（对象 0x508 + 20）
+    TECHNO_FILE_POS_Z = 0xB8             # 主体文件偏移：ObjectClass::Position.Z（对象 0xA4 + 20）
+    TECHNO_FILE_LAST_SIGHT_Z = 0x270     # 主体文件偏移：LastSightCoords.Z（对象 0x25C + 20）
+
+    def _read_unit_type_params(self, t):
+        """从本档 UnitTypeClass 类型对象读引擎已算好的参数快照（**必须在插入单位前调用**，
+        因为单位组插在类型表前面，插入后类型对象绝对偏移会后移）。"""
+        t = str(t).strip().upper()
+        info = (self.unit_type_index() or {}).get(t)
+        if not info:
+            raise UnitUnavailable('存档类型表里没有 %s（无法作为类型直写目标）' % t)
+        pl = self.plain
+        b = info['off'] + 20
+        if b + 0xD94 > len(pl):
+            raise UnitUnavailable('型号 %s 的类型对象长度异常' % t)
+        risk = struct.unpack_from('<i', pl, b + self.UTP_OFF_RISK)[0]
+        max_str = struct.unpack_from('<i', pl, b + self.UTP_OFF_MAX_STRENGTH)[0]
+        loco_guid = bytes(pl[b + self.UTP_OFF_LOCOMOTOR:b + self.UTP_OFF_LOCOMOTOR + 16])
+        jj = {}
+        for k, (o, fmt) in self.UTP_JJ_SRC.items():
+            jj[k] = struct.unpack_from('<' + fmt, pl, b + o)[0]
+        return {'risk': risk, 'max_strength': max_str, 'loco_guid': loco_guid,
+                'jj': jj, 'ut_key': info.get('key')}
+
+    def add_unit_by_rules(self, type_name, cx, cy, house=None, veterancy=None, auto_nudge=False):
+        """**类型参数直写放置**（零学习模板、零参考存档、按源码字段映射从本档类型对象取参数）。
+
+        流程：① 快照本档 UnitTypeClass 参数；② add_unit_by_clone 搭本档合法脚手架
+        （类型键/自键/实例ID/两张指针表/格占用/所属方/空闲任务态/对应类伴随对象）；
+        ③ 在新记录上**按实际伴随 CLSID 所属类**原地写入对应参数（不动指针/vptr/计时器区）；
+        ④ 主体写 ThreatPosed、MaxStrength、Position.Z（按落点层高精确对齐），LastSightCoords.Z 同步。
+        全程原地覆写，不再引起记录长度二次变化。
+        """
+        t = str(type_name).strip().upper()
+        if not t:
+            raise ValueError('单位类型不能为空')
+        snap = self._read_unit_type_params(t)
+        info = self.add_unit_by_clone(t, cx, cy, house=house, veterancy=veterancy,
+                                      auto_nudge=auto_nudge,
+                                      loco_override=self.COMP_GUID_LOCO.get(snap['loco_guid']))
+        for attr in ('_urecs', '_uoffs', '_occ', '_blds'):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        recs = [r for r in self.unit_records() if r['key'] == info.get('key')]
+        if not recs:
+            raise RuntimeError('类型参数直写：插入后找不到新单位记录（自键 %#x）' % (info.get('key') or 0))
+        rec = recs[0]
+        o = rec['off']
+        comp = rec['comp']
+        comp_guid = bytes(self.plain[comp:comp + 16])
+        L = comp + 20            # 伴随对象内存起点（16B CLSID + 4B loco id 之后）
+        if L + 0x50 > len(self.plain):
+            raise RuntimeError('类型参数直写：伴随段超出明文范围')
+        written = {}
+
+        # ---- ① 伴随对象参数（按实际伴随类分支，绝不错类覆写）----
+        if comp_guid == self.LOCO_GUID_JUMPJET:
+            jj = dict(snap['jj'])
+            height_eff = max(int(jj['height']), self.LEVEL_LEPTON_H_UNIT * 2)
+            jj['height'] = height_eff
+            for off_l, key_n, fmt in self.JJ_LOCO_DST:
+                struct.pack_into('<' + fmt, self.plain, L + off_l, jj[key_n])
+                written[key_n] = jj[key_n]
+            # HeadToCoord（伴随内 +0x40，12B）初值 COORD_NONE = (0,0,0)
+            struct.pack_into('<3i', self.plain, L + 0x40, 0, 0, 0)
+            written['HeadToCoord_reset'] = True
+            # Position.Z = 落点地形高度（层高×104）+ 巡航高度 Height
+            rx, ry = int(rec['x']), int(rec['y'])
+            lv = self.cell_level(rx, ry) or 0
+            pz = int(lv) * self.LEVEL_LEPTON_H_UNIT + height_eff
+            struct.pack_into('<i', self.plain, o + self.TECHNO_FILE_POS_Z, pz)
+            struct.pack_into('<i', self.plain, o + self.TECHNO_FILE_LAST_SIGHT_Z, pz)
+            written['Position.Z'] = pz
+            kind_name = 'Jumpjet'
+        elif comp_guid == self.LOCO_GUID_HOVER:
+            # Hover 构造初值：DestinationCoord/HeadToCoord = COORD_NONE(0,0,0)，Height = 0.0
+            # （悬浮高度由 Gravity_AI 按 HeightAGL 自动调节）
+            struct.pack_into('<3i', self.plain, L + 0x18, 0, 0, 0)
+            struct.pack_into('<3i', self.plain, L + 0x24, 0, 0, 0)
+            struct.pack_into('<d', self.plain, L + 0x48, 0.0)
+            written['DestinationCoord_reset'] = True
+            written['HeadToCoord_reset'] = True
+            rx, ry = int(rec['x']), int(rec['y'])
+            lv = self.cell_level(rx, ry) or 0
+            pz = int(lv) * self.LEVEL_LEPTON_H_UNIT
+            struct.pack_into('<i', self.plain, o + self.TECHNO_FILE_POS_Z, pz)
+            struct.pack_into('<i', self.plain, o + self.TECHNO_FILE_LAST_SIGHT_Z, pz)
+            written['Position.Z'] = pz
+            kind_name = 'Hover'
+        else:
+            # Drive/Walk/Chrono 等：Link_To_Object 无额外 TClass 参数拷贝，保持伴随原样
+            # （特别是 Drive 的 RampTimer 计时器区绝不覆写）；仅地面车高度贴齐地形层高
+            rx, ry = int(rec['x']), int(rec['y'])
+            lv = self.cell_level(rx, ry) or 0
+            pz = int(lv) * self.LEVEL_LEPTON_H_UNIT
+            struct.pack_into('<i', self.plain, o + self.TECHNO_FILE_POS_Z, pz)
+            struct.pack_into('<i', self.plain, o + self.TECHNO_FILE_LAST_SIGHT_Z, pz)
+            written['Position.Z'] = pz
+            kind_name = 'Locomotor@%s' % comp_guid[:4].hex()
+
+        # ---- ② 主体通用参数（来源 = UnitTypeClass）----
+        struct.pack_into('<i', self.plain, o + self.TECHNO_FILE_THREAT_POSED, snap['risk'])
+        written['ThreatPosed'] = snap['risk']
+        ms = snap.get('max_strength') or 0
+        if 0 < ms <= 1000000:
+            for _o in self.UNIT_HP_OFF:
+                struct.pack_into('<I', self.plain, o + _o, ms)
+            written['MaxStrength'] = ms
+
+        for attr in ('_urecs', '_uoffs', '_occ', '_blds'):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        info = dict(info)
+        info['method'] = 'rules_direct'
+        info['mode'] = '类型参数直写'
+        info['comp_locomotor_kind'] = kind_name
+        info['comp_guid_hex'] = comp_guid.hex()
+        info['rules_params_applied'] = written
+        info['params_applied'] = len(written)
+        info['note'] = '源码级类型参数直写（参数取自本档类型对象，按伴随类映射，非固定8槽签名）'
+        return info
+
     # ================= §217 刷兵三件套：特遣部队 + 作战小队 + 触发(80) =================
     # ★★2026-10-23 玩家指路（截图 + `SAVE0029.SAV` 逆向）：
     #   带 `SPAWNS=` 的单位（V3 / 无畏 / 航母）**没法手写单位记录**（§209 那次隐形就是它），
@@ -10163,7 +10314,7 @@ class SaveDoc(object):
         return n_clean
 
     def add_unit_by_clone(self, type_name, cx, cy, house=None, veterancy=None, borrow_type=None,
-                          exact_cell=True, auto_nudge=False):
+                          exact_cell=True, auto_nudge=False, loco_override=None):
         """**克隆放置**一个单位（2026-10-17 玩家 U2 游戏内验收通过）。
 
         做法 = 拿档内**同类型**单位当模板，克隆「主体 + 伴随」，然后办 7 处手续：
@@ -10225,7 +10376,10 @@ class SaveDoc(object):
         # ★2026-10-17 18:4x：**移动方式（Locomotor）= 伴随对象的类**。
         #   地面载具借地面模板没问题；但基洛夫（Fly）借地面模板就会**在地上跑**。
         #   所以先确定目标型号要的移动方式，再优先挑"同移动方式"的模板。
-        tgt_loco = self._type_locomotor(t, recs)
+        # ★loco_override（2026-12-27）：调用方（add_unit_by_rules）可传入从存档 UnitTypeClass.Locomotor
+        #   读出的移动方式标签 —— 比 _type_locomotor 优先，避免外部 rulesmd.ini 查不到 Mod/自制型号时
+        #   返回 None 而乱借别的移动方式骨架（实测 AE1 类型对象是 Walk，却被借成 Jumpjet 伴随）。
+        tgt_loco = loco_override or self._type_locomotor(t, recs)
         src = None
         if same:
             src = self._pick_registered(same)
