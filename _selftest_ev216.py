@@ -212,6 +212,29 @@ except UnitUnavailable as e:
 except Exception as e:
     ck('未知型号会报错', False, repr(e))
 
+# ---------- ⑥ 导入真机即自动学签名进库（2026-12-27：兑现放置弹窗承诺） ----------
+# 模拟玩家全新环境：先把模板库文件里的 ZEP 抹掉，确认当前档内存缓存里也没有。
+_c_empty = load_signature_cache()
+_c_empty.setdefault('types', {}).pop('ZEP', None)
+save_signature_cache(_c_empty)
+d_imp = SaveDoc(SAV)
+d_imp._sigcache = None
+ck('前置：抹库后当前档查不到 ZEP 签名', d_imp.unit_signature('ZEP') is None)
+cell2 = d_imp.free_cell_near(32, 184, radius=10, clearance=1) or (32, 184)
+info_imp = d_imp.import_unit_from(REF, 'ZEP', cell2[0], cell2[1], house=d_imp.player_house())
+ck('★导入成功且报告已学签名', info_imp.get('signature_learned') is True,
+   str(info_imp.get('signature_learned')))
+on_disk = load_signature_cache()['types'].get('ZEP')
+ck('★磁盘模板库已写入 ZEP 签名', bool(on_disk) and len(on_disk.get('params') or {}) == len(_SIG_SLOTS),
+   'votes=%s' % ((on_disk or {}).get('votes')))
+ck('★本档内存缓存已同步刷新（不用重开档就能 unit_signature 查到）',
+   bool(d_imp.unit_signature('ZEP')) and d_imp.unit_signature('ZEP')['params'] == (on_disk or {}).get('params'))
+# 关键回归：第二次再放同型号直接走签名法，无需再碰参考档
+info_sig2 = d_imp.add_unit_by_signature('ZEP', cell2[0], cell2[1] + 2, house=d_imp.player_house())
+ck('★学会后再放同型号直接走签名法成功', bool(info_sig2.get('key'))
+   and info_sig2.get('params_applied') == len(_SIG_SLOTS),
+   'applied=%s' % info_sig2.get('params_applied'))
+
 print('-' * 72)
 print('§216 SELFTEST %s   PASS %d / FAIL %d' % ('PASS' if not n_bad else 'FAIL', n_ok, n_bad))
 print('模板库：%s' % signature_cache_path())

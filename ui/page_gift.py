@@ -1220,8 +1220,10 @@ class GiftPage(object):
                         info = self.doc.import_unit_from(_ref, tname, sel[0], sel[1],
                                                          house=house, veterancy=vet,
                                                          auto_nudge=_nudge)
-                        self.status.set('已用「直接写入法」从 %s 导入 %s @(%d,%d)'
-                                        % (os.path.basename(_ref), tname, sel[0], sel[1]))
+                        self.status.set('已用「直接写入法」从 %s 导入 %s @(%d,%d)%s'
+                                        % (os.path.basename(_ref), tname, sel[0], sel[1],
+                                           '（签名已学进模板库，下次直接放）'
+                                           if info.get('signature_learned') else ''))
             if info is None:
                 info = self.doc.add_unit_by_clone(tname, sel[0], sel[1],
                                                   house=house, veterancy=vet,

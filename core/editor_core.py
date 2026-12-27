@@ -5926,11 +5926,12 @@ class SaveDoc(object):
         return ks
 
     # ---------------- §216 单位模板库 ----------------
-    def learn_unit_signatures(self, min_votes=2, merge=True):
+    def learn_unit_signatures(self, min_votes=2, merge=True, only=None):
         """从**本档**学出每个型号的"签名"（移动方式 + 8 个机体参数）→ {类型: 签名}。
 
         投票规则：同型号取**多数值**（`有空地.SAV` 8 架基洛夫里 7 架一致、1 架是刚出生态，
         取多数就对了）。只有 1 架时直接采信，但标 `votes=1`（可信度低）。
+        `only`：只学指定型号集合（如 `['ROBO']`），None = 全档型号（默认）。
 
         ★这里学的是**数值**（每型号 ~40 字节），不是整条记录，所以：
           · 可以放心存成 JSON，没有版权问题；
@@ -5938,11 +5939,14 @@ class SaveDoc(object):
         """
         pl = self.plain
         recs = self.unit_records()
+        only_set = {str(x).upper() for x in only} if only is not None else None
         by = {}
         for r in recs:
             by.setdefault(r['type'].upper(), []).append(r)
         out = {}
         for t, rs in by.items():
+            if only_set is not None and t not in only_set:
+                continue
             if not rs:
                 continue
             r0 = rs[0]
@@ -7030,6 +7034,20 @@ class SaveDoc(object):
         info['slots'] = slots
         info['ref'] = getattr(ref, 'path', '?')
         info['ref_key'] = rr['key']
+        # ★2026-12-27：导入即学签名 —— 兑现放置弹窗「导入时会把这个型号的签名一起学进
+        #   模板库，以后就不必再选了」的承诺（此前只改了文案、没调学习）。
+        #   只学刚导入的这个型号（避免把参考档几十个无关型号一并写库），沿用多数票与
+        #   「少票不冲多票」保护。同时把合并后的缓存直接挂到**本档** self._sigcache：
+        #   既刷新内存缓存（否则下一次 unit_signature 还读旧缓存、照样弹窗），又保证
+        #   即使目录无写权限导致 save 失败，本次会话内再放同型号也查得到签名。
+        info['signature_learned'] = False
+        try:
+            ref.learn_unit_signatures(only=[t], merge=True)
+            _c = getattr(ref, '_sigcache', None) or load_signature_cache()
+            self._sigcache = _c
+            info['signature_learned'] = t in (_c.get('types') or {})
+        except Exception:
+            _swallow()
         return info
 
     def ensure_attach_node(self, sid, ticks=0):

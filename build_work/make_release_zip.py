@@ -5,10 +5,13 @@
 - **顶层就是 exe + _internal/**，解压后直接双击 exe 就能跑（玩家不用再进一层目录）；
 - `_internal/base_library.zip` **必须留**（一刀切跳 .zip ⇒ exe 起不来）；
 - 只跳**顶层**的压缩包（build_dist 里可能被玩家塞了 .rar/.7z），`_internal` 里的一个不能跳；
-- 玩家自己放的 `unit_signatures.json` / `自检结果.txt` / `读我-先看这个.txt` **不进包**。
+- 玩家自己的 `自检结果.txt` / `读我-先看这个.txt` **不进包**；
+- `unit_signatures.json`（单位放置模板库）**要进包**：统一从项目主库 `ROOT/unit_signatures.json`
+  取（预置全部已学型号，含 ROBO 等悬浮/特殊车），跳过 SRC 里可能残留的本机旧副本，避免 zip 内重名。
 """
 import hashlib
 import io
+import json
 import os
 import sys
 import zipfile
@@ -20,7 +23,7 @@ SRC = os.path.join(ROOT, 'build_dist', 'RA2存档编辑器')
 VER = sys.argv[1] if len(sys.argv) > 1 else '1.4.0'
 OUT = os.path.join(os.path.dirname(ROOT), 'RA2SaveEditor-v%s-win64.zip' % VER)
 
-# 玩家自己的东西：不进包
+# 不进包的文件：unit_signatures.json 在 SRC 里的副本跳过（稍后统一写主库那份）
 SKIP_TOP = {'unit_signatures.json', '自检结果.txt', '读我-先看这个.txt'}
 SKIP_EXT_TOP = ('.rar', '.zip', '.7z', '.lnk')
 README_NAME = '读我-先看这个.txt'
@@ -62,6 +65,9 @@ README_TMPL = """RA2 / 尤里的复仇 —— 存档编辑器  v%(ver)s
 -----------------------------------------------------
   工具里有「备份存档」一键按钮，也可以手动把 .SAV 复制一份。
   本工具只读地图、只写存档：任何情况下都不改 .map / .mmx / .yrm / .mpr。
+
+  同目录的 unit_signatures.json 是「放置单位」的型号模板库（已预置常用型号）。
+  请保持它和 exe 在同一目录，不要删；你在放置时导入的新型号也会自动学进去。
 
 
 【出错了怎么办】
@@ -114,6 +120,12 @@ with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         z.write(p, name)
         n += 1
         total += os.path.getsize(p)
+    # ②b 预置型号签名主库（统一写这一份；SRC 里的同名文件已被 SKIP_TOP 跳过）
+    SIG_MAIN = os.path.join(ROOT, 'unit_signatures.json')
+    assert os.path.isfile(SIG_MAIN), '缺型号签名主库：%s' % SIG_MAIN
+    z.write(SIG_MAIN, 'unit_signatures.json')
+    n += 1
+    total += os.path.getsize(SIG_MAIN)
     # ③ _internal/**（一个不落，含 base_library.zip）
     base = os.path.join(SRC, '_internal')
     for dirpath, _dirs, files in os.walk(base):
@@ -140,12 +152,16 @@ with zipfile.ZipFile(OUT) as z:
     has_base = any(x.endswith('_internal/base_library.zip') for x in names)
     top_exe = 'RA2存档编辑器.exe' in names
     bad = [x for x in names if x.lower().endswith(('.rar', '.7z'))]
+    sig_cnt = names.count('unit_signatures.json')
+    n_sig_types = len(json.loads(z.read('unit_signatures.json').decode('utf-8')).get('types') or {}) \
+        if sig_cnt == 1 else 0
 
 print('产物   ：%s' % OUT)
 print('大小   ：%.1f MB（%d 字节，原始 %.1f MB）' % (size / 1e6, size, total / 1e6))
 print('条目   ：%d' % n)
 print('顶层 exe          ：%s' % ('✓' if top_exe else '✗'))
 print('base_library.zip  ：%s' % ('✓' if has_base else '✗ 致命'))
+print('预置签名库        ：%s（%d 个型号）' % ('✓' if n_sig_types else '✗ 致命', n_sig_types))
 print('混进压缩包        ：%s' % (bad if bad else '无'))
 print('md5    ：%s' % md5(OUT))
-assert top_exe and has_base and not bad
+assert top_exe and has_base and not bad and n_sig_types > 0

@@ -290,6 +290,13 @@ def main():
         return 7
     ok2, msg2 = check(DIST_INNER)
     print(('  [OK]   已部署到 build_dist：' if ok2 else '  [FAIL] 部署后校验失败：') + msg2)
+    # 预置型号签名主库同步到部署目录（直接跑 build_dist 里的 exe 也有模板库）
+    _sig_main = os.path.join(ROOT, 'unit_signatures.json')
+    if os.path.isfile(_sig_main):
+        try:
+            shutil.copy2(_sig_main, os.path.join(DIST_INNER, 'unit_signatures.json'))
+        except Exception as e:
+            print('  ⚠ 同步 unit_signatures.json 失败：%s' % str(e)[:100])
     _save_version(ver)
     print('=== 完成 p%d ===' % ver)
     prune_dists()          # ★P4-17：只留最近 3 个，别让磁盘长到几个 GB
