@@ -7,9 +7,9 @@
 - 平台：Windows（Python + tkinter，纯标准库，**不需要装任何第三方库**）
 - 语言：界面与文档为中文
 - 许可：**MIT**（见 [LICENSE](LICENSE)；游戏素材声明见 [NOTICE.md](NOTICE.md)）
-- 当前版本：**v1.9.8**（内部构建 `p542`）
+- 当前版本：**v1.9.9**（内部构建 `p559`）
 - **下载（最新）**：https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/latest
-- 本版直达：[v1.9.8](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/tag/v1.9.8)
+- 本版直达：[v1.9.9](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/tag/v1.9.9)
 
 ---
 
@@ -44,8 +44,7 @@
 | **触发** | 触发列表（状态 / 触发类型 / 说明）；启用 / 禁用；**改触发类型（持久性 0/1/2）**；**标签字段窗口**；触发编辑器 |
 | 事件 / 行为 | 查看每条触发挂的事件与行为链（类型、参数、参数含义、所属触发） |
 | 挂接 | 查看触发挂在哪些建筑 / 单位上；修「缺组件」的触发（补 TagNode / CellTag / 计时表） |
-| 地图 / 选位 | 在地图上点格子放建筑（触发法 / 直接落成两种模式）；路径点管理 |
-| 赠送建筑 | 给指定所属方加建筑 |
+| 地图 / 选位 | 开档后台自动预加载真图地图；点格子放建筑/放单位、拖动移动（触发法 / 直接落成）；**赠送建筑（就绪未落地 / 直接放好到选中格，原独立页已并入本页「放置」区）**；路径点管理 |
 | 明文搜索 / 浏览 | 全明文搜索、十六进制浏览（定位陌数字段用） |
 | 作战小队 | FA2 的三个对话框：作战小队 / 特遣部队 / 动作脚本（等级、国家、出现于、预装载、成员表） |
 
@@ -59,8 +58,8 @@
 
 ### 3.1 直接用打包好的 exe（不需要 Python）
 
-1. 到 [Releases](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/latest) 下载 `RA2SaveEditor-v1.9.8-win64.zip`
-2. 解压到**任意**目录（会得到 `RA2SaveEditor-v1.9.8-win64\` 文件夹；不要只解压出 exe —— 必须连 `_internal` 文件夹一起解压）
+1. 到 [Releases](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/latest) 下载 `RA2SaveEditor-v1.9.9-win64.zip`
+2. 解压到**任意**目录（会得到 `RA2SaveEditor-v1.9.9-win64\` 文件夹；不要只解压出 exe —— 必须连 `_internal` 文件夹一起解压）
 3. 双击 `RA2存档编辑器.exe`
 4. **先备份存档**：把 `C:\Users\你\AppData\...` 或游戏目录 `save\` 里的 `.SAV` 复制一份
 5. 打开存档 → 改 → 用界面上的保存按钮另存为新文件 → 把新文件放回游戏存档目录
