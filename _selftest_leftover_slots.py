@@ -36,6 +36,8 @@ def pick_sample():
     import glob
     cands = [r'E:\YURI\SAVE0029.SAV', r'E:\YURI\ALL01UMD_放AMRADR.SAV', r'E:\YURI\ALL01UMD.sav']
     cands += sorted(glob.glob(r'E:\YURI\*.SAV'))
+    cands += sorted(glob.glob(r'E:\YURI\*\*.SAV')) + sorted(glob.glob(r'E:\YURI\*\*\*.SAV'))
+    cands += sorted(glob.glob(os.path.join(HERE, '_exp', '*.SAV')))
     for p in cands:
         if os.path.isfile(p):
             d = SaveDoc(p)

@@ -2395,6 +2395,13 @@ class TriggerEditor(tk.Toplevel):
                   '、'.join(info['objects']),
                   '，清掉 %d 处建筑挂接' % len(info['detached'])
                   if info['detached'] else ''))
+        # ★P0-3：同步告知对被删触发目标引用的清扫结果
+        if info.get('refs_swept'):
+            msg += ('；已同步清理其它行为里指向本触发的 %d 处目标引用'
+                    % info['refs_swept'])
+        if info.get('leftover_refs'):
+            _nl = sum(len(v) for v in info['leftover_refs'].values())
+            msg += ('；⚠ 仍有 %d 处目标引用未清掉，保存前请先执行「清理残留引用」' % _nl)
         # ★§SOV06：链上还有人 ⇒ 说清楚"它没有上级了 / 链头没了只剩孤儿"
         if info.get('spliced'):
             msg += '；链已接上（%d 条上级改指本条的下级）' % len(info['spliced'])

@@ -52,7 +52,7 @@ class HousesPage(object):
                    command=lambda: self.bump_house(1)).pack(side='left')
         ttk.Button(box, text=' − ', width=4,
                    command=lambda: self.bump_house(-1)).pack(side='left', padx=4)
-        ttk.Label(box, text='可按住 Ctrl 多选；玩家上限 16,777,215，自定义任务 AI 方上限更大（u32）',
+        ttk.Label(box, text='可按住 Ctrl 多选；各所属方当前金钱均为 4 字节 int32（上限 2,147,483,647）',
                   foreground=ui_theme.T['muted']).pack(side='left', padx=8)
 
         # ── ★2026-11-17：地编「所属方」窗口的那几项（IQ / 科技等级 / 起始资金 / 玩家控制）──
@@ -89,9 +89,9 @@ class HousesPage(object):
                   foreground=ui_theme.T['muted'], wraplength=880,
                   justify='left').pack(anchor='w')
 
-        ttk.Label(f, text='说明：每个所属方的金钱存在「经济结构」里 —— 60 字节固定模板 → 阵营位掩码(=1<<注册序) → 3 字节金额，'
-                          '其后 +304 字节还有一份副本，写入时两份一起改。当前玩家另写它自己的镜像字段与主字段。'
-                          '定位方法已用「独特金额 + 重开新档」实测验证（值与该阵营在地图里的 Credits×100 逐一吻合）。',
+        ttk.Label(f, text='说明：当前金钱唯一生效字段是各 HouseClass 对象内的 Credits（this+780，4 字节 int32）——'
+                          '游戏内花钱、退款、AI 判断资金都只读写它。本工具按 HouseClass 的 CLSID 逐一定位对象、'
+                          '用对象内名串与 IsHuman 字段识别阵营（不再用盟友位掩码或 3 字节截断，也不写无关镜像位）。',
                   foreground=ui_theme.T['muted'], wraplength=880, justify='left').pack(anchor='w', pady=(8, 0))
         return f
 

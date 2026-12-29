@@ -7,8 +7,8 @@
 锁死这五件事：
   1. 排序 = **交换载荷**，明文长度一字节不变；链序真的反过来了（不是只改了显示）
   2. 删事件：长度 −事件尺寸、事件组计数 −1、剩下的链仍然完整
-  3. 删行为：长度 −168、行为组计数 −1、后面行为的 `+0x38` 序号各 −1、链头已更新
-  4. 只剩 1 条时**必须拒绝**（0 事件 / 0 行为 = 触发永远不成立或没有效果）
+  3. 删行为：长度 −168、行为组计数 −1、前驱 `Next`（或链头）重连到 next_key、无悬空指针
+  4. 最后一条事件必须拒绝删除；最后一条行为允许删空（链头写 0，`trigger_actions` 返回 []）
   5. 落盘再读回来，结构与顺序都还在（不信内存自证）
 """
 import os
@@ -104,17 +104,20 @@ _mykey = _s.unpack_from('<I', d.plain, rest[0]['action_off'] + 16)[0]
 ck('链头（实例 +196）已指向剩下的那条行为', _head == _mykey,
    '%08x vs %08x' % (_head, _mykey))
 
-print('=== [5] 只剩 1 条时必须拒绝 ===')
+print('=== [5] 末事件拒绝删除 / 末行为允许删空且可再补行为（§257 + P0-2） ===')
 try:
     d.remove_event(SID, 0)
     ck('删最后一个事件被拒绝', False, '没有抛错')
 except RuntimeError:
     ck('删最后一个事件被拒绝', True)
-try:
-    d.remove_action(SID, 0)
-    ck('删最后一条行为被拒绝', False, '没有抛错')
-except RuntimeError:
-    ck('删最后一条行为被拒绝', True)
+r_last = d.remove_action(SID, 0)
+ck('删最后一条行为成功（left=0）', r_last['left'] == 0)
+ck('删空后 trigger_actions 返回 []（不抛错）', d.trigger_actions(SID) == [])
+ck('删空后 trigger_detail.actions 为空', d.trigger_detail(SID)['actions'] == [])
+# 空链补回一条行为，验证链头接新行为（并给 [6] 落盘重读提供 1 条非空行为）
+d.add_action(SID, 21, 0)
+ck('空行为链再 add_action 后链上有 1 条行为', len(d.trigger_actions(SID)) == 1,
+   str(ac_types(d, SID)))
 
 print('=== [6] 落盘 → 重新解码校验 ===')
 p = out('ev193_列表化.SAV')
@@ -164,7 +167,7 @@ try:
 except (RuntimeError, ValueError):
     ck('事件类型 0 被拒绝', True)
 
-d5.add_action(S5, 80, 3)
+d5.add_action(S5, 21, 3)
 ck('加行为：长度 + 168 B', len(d5.plain) == n_before + size_ev + 168)
 ck('加行为：全档行为数 +1', len(d5.actions()) == base_ac + 1)
 acts5 = d5.trigger_actions(S5)
@@ -185,8 +188,8 @@ d6 = ec.SaveDoc(p5)
 ck('落盘重读：新事件还在（末尾参数 7）',
    [e['arg'] for e in d6.trigger_event_list(S5)][-1] == 7,
    str([e['arg'] for e in d6.trigger_event_list(S5)]))
-ck('落盘重读：新行为还在（类型 80 / 参数 3）',
-   (80, 3) in [(a['type'], a['arg']) for a in d6.trigger_actions(S5)],
+ck('落盘重读：新行为还在（类型 21 / 参数 3）',
+   (21, 3) in [(a['type'], a['arg']) for a in d6.trigger_actions(S5)],
    str([(a['type'], a['arg']) for a in d6.trigger_actions(S5)]))
 
 print('\n§193 自检：PASS %d / FAIL %d' % (n_ok, n_bad))

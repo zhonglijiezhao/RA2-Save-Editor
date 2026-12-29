@@ -117,7 +117,7 @@ class SearchPage(object):
     # 还每份顺手写 26MB 明文缓存 ⇒ 光启动≈300MB 磁盘写，而扫完就 `del doc`，那份缓存根本没人用。
     # 现在：键 =(路径, mtime, size) → 命中直接填表，一次解码都不做；未命中才解码，
     # 且 `write_cache=False`（不产生那 26MB）。
-    _META_CACHE_NAME = 'meta.json'
+    _META_CACHE_NAME = 'meta_v2.json'   # 2026-12-30：金钱改锚 Credits(int32) 后换名，废弃旧 u24/镜像读数缓存
 
     def _meta_cache_path(self):
         base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
@@ -737,7 +737,7 @@ class SearchPage(object):
             return
         s = self.ent_money.get().strip().replace(',', '')
         if not s.isdigit():
-            messagebox.showwarning('提示', '请输入 0 ~ 16777215 的整数')
+            messagebox.showwarning('提示', '请输入 0 ~ 2147483647 的整数')
             return
         try:
             self.doc.set_money(int(s))
@@ -772,8 +772,8 @@ class SearchPage(object):
         if not hs:
             self.th.insert('', 'end', iid='__none__',
                            values=('—', '未定位', '',
-                                   '该存档没有 464 步长的所属方记录数组'))
-            self.status.set('该存档未找到所属方记录数组（只能改当前玩家的金钱）')
+                                   '该存档未找到 HouseClass 所属方对象'))
+            self.status.set('该存档未找到 HouseClass 所属方对象')
 
     def _apply_house(self, short, v):
         try:
@@ -785,8 +785,9 @@ class SearchPage(object):
             vals = list(self.th.item(short, 'values'))
             vals[2] = v
             self.th.item(short, values=vals)
-        if short == self.doc.player_house():
-            self.lbl_money.config(text=str(v))
+        me_short = next((x['short'] for x in self.doc.houses() if x.get('is_player')), None)
+        if short == me_short or short == self.doc.player_house():
+            self.lbl_money.config(text=str(self.doc.get_money()))
             self.lbl_money_field.config(text='字段: %s' % self.doc.info.get('金钱字段', ''))
         return True
 
@@ -806,7 +807,7 @@ class SearchPage(object):
         except Exception:
             cur = 0
         v = simpledialog.askinteger('修改所属方金钱', '%s 的金钱：' % short,
-                                    initialvalue=cur, minvalue=0, maxvalue=4294967295,
+                                    initialvalue=cur, minvalue=0, maxvalue=2147483647,
                                     parent=self)
         if v is None:
             return
@@ -823,7 +824,7 @@ class SearchPage(object):
             return
         v = simpledialog.askinteger('全部设为',
                                     '把全部 %d 个所属方的金钱设为：' % len(hs),
-                                    initialvalue=10000, minvalue=0, maxvalue=4294967295,
+                                    initialvalue=10000, minvalue=0, maxvalue=2147483647,
                                     parent=self)
         if v is None:
             return
@@ -856,7 +857,7 @@ class SearchPage(object):
                 cur = int(self.th.item(short, 'values')[2])
             except Exception:
                 continue
-            nv = max(0, min(4294967295, cur + d))
+            nv = max(0, min(2147483647, cur + d))
             if self._apply_house(short, nv):
                 n += 1
         self.status.set('已调整 %d 个所属方（尚未保存）' % n)

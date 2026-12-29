@@ -225,6 +225,18 @@ def check(dist_inner=DIST_INNER):
     sz = os.path.getsize(exe)
     if sz < 1_500_000:
         return False, 'exe 只有 %d 字节，太小（正常约 3MB）' % sz
+    # ★P0-3（2026-12-30）：swizzle_slots.json 必须随包发布（p532/p534 曾因漏带导致单指针引用检测完全失效）
+    swz = os.path.join(internal, 'swizzle_slots.json')
+    if not os.path.isfile(swz):
+        return False, '缺 _internal/swizzle_slots.json（删对象 Swizzle 引用检测必用）'
+    try:
+        import json as _json
+        _d = _json.load(open(swz, encoding='utf-8'))
+        for _c in ('TActionClass', 'TEventClass', 'TaskForceClass'):
+            if not (_d.get(_c) and _d[_c].get('offs')):
+                return False, '_internal/swizzle_slots.json 缺 %s 的有效槽位' % _c
+    except Exception as e:
+        return False, '_internal/swizzle_slots.json 解析失败：%s' % e
     return True, 'OK：%s（%d 字节），_internal 里 %s' % (os.path.basename(exe), sz, dlls[0])
 
 

@@ -2127,7 +2127,7 @@ class TriggersPage(object):
         if not messagebox.askyesno(
                 '删除行为',
                 '要从触发 %s 里删掉这条行为吗？\n\n    %s（类型 %s，参数 %s）\n\n'
-                '会移除 168 字节并把后面行为的序号各减 1。' % (
+                '会移除 168 字节并自动重连前后行为链、重排序号。' % (
                     sid, ac.get('name'), ac.get('type'), ac.get('arg'))):
             return
         try:

@@ -1419,31 +1419,26 @@ class SaveDoc(object):
         info['玩家阵营ID'] = hid.hex(' ') if hid else '-'
         info['开始时间'] = _filetime(struct.unpack_from('<Q', s('Start Time') + b'\x00' * 8, 0)[0])
         info['存档时间'] = _filetime(struct.unpack_from('<Q', s('Last Save Time') + b'\x00' * 8, 0)[0])
-        # 金钱（权威镜像优先）
+        # 金钱（源码定案：HouseClass 的 Credits / Balance 在 this+780，帧偏移 st+800，int32）
         self._house_off_cache = None
         info['金钱'] = self.get_money()
         info['金钱字段'] = self._money_field_desc()
-        info['所属方数组'] = '已定位 %d 个' % len(self.find_house_array()) \
-            if self.find_house_array() else '未找到（仅能改当前玩家）'
-        ne = sum(1 for v in self.find_house_econ().values() if v)
-        info['经济块'] = '已定位 %d/12 个%s' % (ne, '' if ne == 12 else
-                                        '（其余未定位 —— 大型自制任务的档里'
-                                        '经济块模板会被 mod 改掉，见 README）')
-        if ne < 6:
-            # 自定义所属方任务：提前定位（会回填 玩家阵营/金钱/经济块 描述）
-            self.find_custom_houses()
+        try:
+            _nh = sum(1 for h in self.houses() if h.get('verified'))
+        except Exception:
+            _nh = 0
+        info['所属方数组'] = ('已定位 %d 个 HouseClass（Credits 4B）' % _nh) if _nh else '未找到'
+        info['经济块'] = ('按 HouseClass CLSID 精确定位 %d 个所属方 Credits(this+780)' % _nh) \
+            if _nh else '未定位 HouseClass'
         # ★§SOV05：地图 [Basic] IgnoreGlobalAITriggers（FA2「忽略全局AI」）的存档镜像
         info['忽略全局AI触发'] = self.ignore_ai_text(self.ignore_global_ai())
         return info
 
     def _money_field_desc(self):
-        main, mirror = self.find_money_offsets()
+        _m, mirror = self.find_money_offsets()
         if mirror is None:
-            return '未定位（该档没有所属方记录数组）'
-        d = ['镜像@%d' % mirror]
-        if main is not None:
-            d.append('主字段@%d' % main)
-        return ' / '.join(d)
+            return '未定位玩家 HouseClass'
+        return 'Credits(this+780, int32) @%d' % mirror
 
     SCEN_NAME_OFF = 0x1360      # UTF-16 显示名（上限 44 字，00 00 结尾，后补零到 0x13B8）
     SCEN_KEY_OFF = 0x13BA       # ASCII：地图 `[Basic] Name=` 的原始 CSF 键（如 `Name:ALL01md`，可空）
@@ -2008,20 +2003,54 @@ class SaveDoc(object):
         self._custom_houses = out
         return out
 
+    def _house_class_frames(self):
+        """定位本档全部 **HouseClass 实例帧** → `[(st, key, plain_name), …]`（按帧偏移升序）。
+
+        ★2026-12-30 源码定案（P0-1 修复，替代 464 步长链 / AltAllies 掩码 / HOUSE_ECON_TPL）：
+          ra2-decomp `house.h` / `house.cpp` 真值：
+          · HouseClass 的 CLSID = `10A9D4D9-87C6-11D1-B707-00A024DDAFD1`（`HOUSE_GUID`）；
+          · 对象帧 `[CLSID 16B][自键 u32 @st+16][vtable u32 @st+20]`，`this = st + 20`，
+            过滤 `st+20` 处 vtable 落在 `.rdata` 区间（0x7C0000~0x800000）排除纯 CLSID 引用；
+          · 金钱 `Credits`（YRpp 名 `Balance`）在 **`this+780` = `st+800`**，`int` 4 字节；
+            `house.cpp` `Available_Money()`/`Spend_Money()`/`Refund_Money()` 只读写它。
+            旁边 `this+476`（`st+496`）是 `Control.InitialCredits`（地图初始资金快照），
+            `this+472`（`st+492`）是 `AltAllies` 盟友位掩码 —— **都不是当前钱，绝不读写**。
+          · 阵营名：类内 `PlainName char[21]`（`this+90100` = **`st+90120`**）固定存
+            `'Americans House'` / `'Confederation House'` / 自定义 House 名，直接读固定偏移，
+            不再用盟友位掩码反解（盟友掩码置了盟友的 bit 会认错国家）。
+        """
+        memo = getattr(self, '_hc_frames_memo', None)
+        if memo is not None:
+            return memo
+        pl = self.plain
+        n = len(pl)
+        out = []
+        pos = 0
+        while True:
+            st = pl.find(self.HOUSE_GUID, pos)
+            if st < 0:
+                break
+            pos = st + 16
+            if st + 24 > n:
+                continue
+            vt = struct.unpack_from('<I', pl, st + 20)[0]
+            if not (0x7C0000 <= vt <= 0x800000):
+                continue
+            key = struct.unpack_from('<I', pl, st + 16)[0]
+            pn_raw = bytes(pl[st + 90120:st + 90120 + 21]) if st + 90141 <= n else b''
+            plain = pn_raw.split(b'\x00')[0].decode('ascii', 'ignore').strip()
+            out.append((st, key, plain))
+        self._hc_frames_memo = out
+        return out
+
     def houses(self):
         """全部所属方：list[dict(short, cn, off, money_off, money_offs, money,
-                                is_player, verified)]，按注册序排列、当前玩家置顶。
+                                is_player, verified, key)]，玩家置顶，其余按 [Countries] 常用序。
 
-        money_offs = 写入时要一起改的全部偏移：
-          · AI 阵营 = 经济结构里的两份副本
-          · 当前玩家 = 镜像字段（+ 经济结构副本），写时另加主字段
-
-        ★2026-10-28（审查 P3-14）：加 memo。实测本档 182 ms / 大任务档 604 ms，
-          而 GUI 一次刷新要调 8 次 ⇒ 地图页切页从"卡一下"变成 0。
-          缓存的是**结构**（偏移/阵营/宽度），`money` 每次调用现读
-          （12 个 3~4 字节读，μs 级）—— 这样"改完钱再读"永远是新值，
-          不必在 set_money / set_house_money 里额外维护失效。
-          偏移会变的场景（增删字节）由 `invalidate_caches()` 统一清。
+        ★2026-12-30 源码定案（P0-1）：金钱唯一权威字段 = `HouseClass.Credits`
+        （`this+780` = 帧 `st+800`，**4 字节 int32**）。`money_offs` 只含这一个偏移，
+        写入一律按 4 字节 int32，不再做 u24 截断、不再写 +7708「镜像」或 `MONEY_SIG`。
+        缓存的是结构（偏移/名字/宽度），`money` 每次现读，改完立刻反映。
         """
         memo = getattr(self, '_houses_memo', None)
         if memo is None:
@@ -2031,73 +2060,64 @@ class SaveDoc(object):
         pl = self.plain
         out = []
         for d, w in zip(rows, widths):
-            e = dict(d)                 # 返回副本：调用方改 dict 不会污染缓存
+            e = dict(d)
             o = e.get('off')
             if o is None or o + w > len(pl):
                 e['money'] = None
             else:
-                e['money'] = int.from_bytes(pl[o:o + w], 'little')
+                e['money'] = int.from_bytes(pl[o:o + w], 'little', signed=(w == 4))
             out.append(e)
         return out
 
     def _houses_impl(self):
         """`houses()` 的实算部分 → (rows, 每行金钱字段宽度)。只在 memo 未命中时跑。"""
-        pl = self.plain
+        frames = self._house_class_frames()
         me = self.player_house()
-        hk = self.house_keys()          # ★2026-10-17：阵营短名 → House 对象键（写"所属方"要用）
-        econ = self.find_house_econ()
-        nstd = sum(1 for v in econ.values() if v)
-        if nstd < 6:
-            # 自定义所属方任务（2026-10-14）：标准 12 阵营几乎全未定位时，
-            # 改用自定义阵营列表（按块序，玩家置顶）
-            cust = self.find_custom_houses()
-            if cust:
-                rows = []
-                for x in cust:
-                    offs = [x['block'], x['block'] + 304]
-                    if x['is_player']:
-                        mi = self.plain.find(MONEY_SIG)
-                        if mi >= 0:
-                            offs.append(mi + 4)
-                    rows.append({'short': self.norm_house(x['name']),
-                                 'cn': self.norm_house(x['name']),
-                                 'key': hk.get(self.norm_house(x['name'])),
-                                 'off': x['block'], 'money_off': x['block'],
-                                 'money_offs': offs,
-                                 'u32_offs': (x['block'], x['block'] + 304),
-                                 'money': x['money'],
-                                 'is_player': x['is_player'], 'verified': True})
-                rows.sort(key=lambda d: (0 if d['is_player'] else 1,
-                                         d['money_offs'][0]))
-                # 自定义阵营的钱是大整数（u32，Civilian 类能到 10 万以上）
-                return rows, [4] * len(rows)
-        arr = self.find_house_array()
-        out = []
-        for short in HOUSE_ORDER:
-            offs = list(econ.get(short, []))
-            is_player = (short == me)
-            mirror_off = None
-            if is_player and short in arr:
-                mo = arr[short] + MIRROR_DELTA
-                if mo not in offs:
-                    offs.insert(0, mo)
-                mirror_off = mo
-            v = None
-            if offs and offs[0] + 3 <= len(pl):
-                v = int.from_bytes(pl[offs[0]:offs[0] + 3], 'little')
-            # 经济块副本是 u32（第 4 字节恒 0，写 4 字节不变；Civie1 类大金额需要）；
-            # 玩家镜像字段是 u24
-            u32 = tuple(mo for mo in offs if mo != mirror_off)
-            out.append({'short': short, 'cn': HOUSE_CN.get(short, ''),
-                        'key': hk.get(short),
-                        'off': offs[0] if offs else None,
-                        'money_off': offs[0] if offs else None,
-                        'money_offs': offs, 'u32_offs': u32, 'money': v,
-                        'is_player': is_player, 'verified': bool(offs)})
+        rows = []
+        used_short = set()
+        for i, (st, key, plain) in enumerate(frames):
+            short = self.norm_house(plain) if plain else ''
+            if not short:
+                # 名串缺失兜底：本对象块内找 '<名> House'，再不行按常用序占位
+                end = frames[i + 1][0] if i + 1 < len(frames) else min(len(self.plain), st + 100000)
+                seg = bytes(self.plain[st:min(end, st + 100000)])
+                m = re.search(rb'([A-Za-z][A-Za-z0-9_ ]{0,24}) House\x00', seg)
+                short = m.group(1).decode('ascii').strip() if m else (
+                    HOUSE_ORDER[i] if i < len(HOUSE_ORDER) else ('House%d' % (i + 1)))
+            base_short = short
+            k = 2
+            while short in used_short:
+                short = '%s#%d' % (base_short, k)
+                k += 1
+            used_short.add(short)
+            off = st + self.HOUSE_MONEY_REL      # = st + 20 + 780 = Credits
+            is_player = bool(me) and (self.norm_house(short) == self.norm_house(me))
+            cn = HOUSE_CN.get(self.norm_house(short), '') or self.norm_house(short)
+            is_human = (st + 513 <= len(self.plain) and self.plain[st + 512] == 1)  # this+492 IsHuman
+            rows.append({'short': short, 'cn': cn, 'key': key,
+                         'off': off, 'money_off': off,
+                         'money_offs': [off], 'u32_offs': (off,),
+                         'money': struct.unpack_from('<i', self.plain, off)[0]
+                                  if off + 4 <= len(self.plain) else None,
+                         'is_player': is_player, '_is_human': is_human,
+                         'verified': True, 'house_st': st})
+        # 若名字匹配没锁定唯一玩家（如自定义 House 名），用源码 IsHuman 字段兜底（唯一 IsHuman=1 即玩家）
+        if sum(1 for r in rows if r['is_player']) != 1:
+            hum = [r for r in rows if r['_is_human']]
+            if len(hum) == 1:
+                for r in rows:
+                    r['is_player'] = (r is hum[0])
+        for r in rows:
+            r.pop('_is_human', None)
         idx = {n: i for i, n in enumerate(HOUSE_ORDER)}
-        out.sort(key=lambda d: (0 if d['is_player'] else 1, idx.get(d['short'], 99)))
-        # 标准阵营：玩家镜像字段是 u24，所以按 3 字节读
-        return out, [3] * len(out)
+
+        def _sort_key(d):
+            ns = self.norm_house(d['short'])
+            return (0 if d['is_player'] else 1,
+                    idx.get(ns, 99) if not d['is_player'] else 0,
+                    d['money_off'])
+        rows.sort(key=_sort_key)
+        return rows, [4] * len(rows)
 
     def player_house(self):
         """当前玩家阵营短名（info 尚未建立时返回 None）。
@@ -2119,92 +2139,69 @@ class SaveDoc(object):
         return s[:-6] if s.endswith(' House') else s
 
     def find_money_offsets(self):
-        """返回 (main_off, mirror_off)，均为 u24。
+        """返回 `(None, player_credits_off)`（兼容旧签名）。
 
-        镜像偏移**只**来自所属方记录数组；定位不到就是 None。
-        （早期版本会退回“短名首次出现 + 7708”，实测在某些存档里那个位置是
-          数据区的裸名字串而非记录起点，会读出垃圾值，故已废弃该回退。）
+        ★2026-12-30：废弃 `MONEY_SIG+4`（那是 `.rdata` 指针字节巧合，不是金钱主字段）与
+          `+7708` 镜像；第二个返回值现在是玩家 HouseClass 的 `Credits` 4 字节 int32 偏移
+          （`st+800`），未定位到玩家 HouseClass 时为 None。
         """
-        i = self.plain.find(MONEY_SIG)
-        main = i + 4 if i >= 0 else None
-        me = self.player_house()
-        arr = self.find_house_array()
-        mirror = arr[me] + MIRROR_DELTA if (me and me in arr) else None
-        return main, mirror
+        for h in self.houses():
+            if h.get('is_player') and h.get('verified'):
+                return None, h['off']
+        return None, None
 
     def get_money(self):
-        """当前玩家金钱。未定位到所属方数组（即镜像字段）时返回 None —— 不再猜测，
-        避免把 CSF 标签/主字段里的无关数字当成金钱显示出来。"""
-        main, mirror = self.find_money_offsets()
-        if mirror is None:
-            return None
-        pl = self.plain
-        for off in (mirror, main):
-            if off is not None and off + 3 <= len(pl):
-                v = int.from_bytes(pl[off:off + 3], 'little')
-                if 0 <= v <= 0xFFFFFF:
-                    return v
+        """当前玩家金钱（`HouseClass.Credits` int32）；定位不到玩家 House 时返回 None。"""
+        for h in self.houses():
+            if h.get('is_player') and h.get('money') is not None:
+                return h['money']
+        # 玩家阵营名与 PlainName 对不上时，若有唯一非中立/特殊的玩家候选不猜；交给 houses() 列表手选
         return None
 
     @staticmethod
     def _chk_money(value):
         v = int(value)
-        if not (0 <= v <= 0xFFFFFF):
-            raise ValueError('金额需在 0 ~ 16,777,215 之间')
+        if not (0 <= v <= 0x7FFFFFFF):
+            raise ValueError('金额需在 0 ~ 2,147,483,647 之间（Credits 为 int32）')
         return v
 
     def set_money(self, value):
-        """改当前玩家金钱（等价于 set_house_money(玩家阵营, v)）。
-
-        未定位到所属方数组时**拒绝写入** —— 此时任何写入都是基于未知偏移的猜测，
-        宁可报错也不要改坏存档里的其它数据。
-        """
-        me = self.player_house()
-        if me:
-            for x in self.houses():
-                if x['short'] == me:
-                    if x['money_offs']:
-                        return self.set_house_money(me, value)
-                    break
-        if me and me in self.find_house_array():
-            return self.set_house_money(me, value)
-        raise RuntimeError('该存档未定位到所属方记录数组；为避免改错位置，已拒绝写入。\n'
-                           '可改用“所属方金钱”页，或选另一个存档。')
+        """改当前玩家金钱（等价于对 is_player 行调 `set_house_money`），只写 4B `Credits`。"""
+        for x in self.houses():
+            if x['is_player'] and x['money_offs']:
+                return self.set_house_money(x['short'], value)
+        raise RuntimeError('该存档未定位到玩家 HouseClass；为避免改错位置，已拒绝写入。\n'
+                           '可改用「所属方金钱」页手动选择所属方。')
 
     def set_house_money(self, short, value):
-        """改指定所属方的金钱。
+        """改指定所属方的金钱：只写 `HouseClass.Credits`（`st+800`）4 字节 int32。
 
-        定位依据见 find_house_econ() / find_custom_houses()：
-        AI 阵营写「经济结构」的两份副本（★u32，2026-10-14： Civie1 实测 65982400
-        超出 u24，字段是 4 字节；标准块第 4 字节恒 0，写 4 字节不变）；
-        当前玩家写其镜像字段（u24，上限 16777215）+ 经济块副本 + 主字段。
+        源码依据（ra2-decomp `house.cpp`）：`Available_Money()`/`Spend_Money()`/`Refund_Money()`
+        全部只读写 `Credits`（`this+780`）；`InitialCredits`（`this+476`）只是地图初始快照。
         """
         h = None
+        ns = self.norm_house(short)
         for x in self.houses():
-            if x['short'] == short:
+            if x['short'] == short or self.norm_house(x['short']) == ns:
                 h = x
                 break
+        if h is None:
+            for x in self.houses():
+                if HOUSE_CN.get(x['short']) == str(short).strip():
+                    h = x
+                    break
         if not h or not h['money_offs']:
             raise RuntimeError('该存档里未定位到所属方 %s 的金钱字段' % short)
-        value = int(value)
-        u32 = set(h.get('u32_offs') or ())
-        if not u32 or short == self.player_house():
-            if not (0 <= value <= 0xFFFFFF):
-                raise ValueError('金额需在 0 ~ 16,777,215 之间'
-                                 '（玩家金钱的镜像/主字段是 3 字节 u24）')
-        elif not (0 <= value <= 0xFFFFFFFF):
-            raise ValueError('金额需在 0 ~ 4,294,967,295 之间')
+        value = self._chk_money(value)
         old = h['money']
         for mo in h['money_offs']:
-            n = 4 if mo in u32 else 3
-            if mo + n <= len(self.plain):
-                self.plain[mo:mo + n] = (value & 0xFFFFFFFF).to_bytes(n, 'little')
-        self.pending_houses[short] = value
-        if short == self.player_house():
-            i = self.plain.find(MONEY_SIG)
-            if i >= 0 and i + 7 <= len(self.plain):
-                self.plain[i + 4:i + 7] = value.to_bytes(3, 'little')
+            if mo + 4 <= len(self.plain):
+                struct.pack_into('<i', self.plain, mo, value)
+        self.pending_houses[h['short']] = value
+        if h.get('is_player'):
             self.pending_money = value
+            if hasattr(self, 'info') and isinstance(self.info, dict):
+                self.info['金钱'] = value
         return old
 
     # ---------- 事件表 / 行为表（对象签名定位）----------
@@ -2239,6 +2236,7 @@ class SaveDoc(object):
         self._house_econ = None
         self._custom_houses = None
         self._houses_memo = None
+        self._hc_frames_memo = None
         self._hslot_memo = None
         self._bld_tmp = None
         # ★★§217（自检抓到的真 bug）：这里原来**漏了实例映射表** ——
@@ -12975,16 +12973,19 @@ class SaveDoc(object):
             return got, n_named
 
         out, n_named = _assign(list(HOUSE_ORDER))
-        try:
-            cust = self.find_custom_houses()
-            # ★自定义所属方任务（2026-10-14）：只有标准 12 名的「名串命中」认不全
-            #   （文件序补全不算）时才改用地图 [Houses] 的自定义名。
-            if cust and n_named < 6:
-                cust_out, _n2 = _assign([self.norm_house(x['name']) for x in cust])
-                if len(cust_out) >= len(out):
-                    out = cust_out
-        except Exception:
-            _swallow()
+        # ★自定义所属方任务（2026-10-14）：只有标准 12 名的「名串命中」认不全
+        #   （文件序补全不算）时才改用地图 [Houses] 的自定义名。
+        #   2026-12-30 性能/纯净性：把 find_custom_houses() 挪进 n_named<6 分支内部 ——
+        #   以前每次都调它，而它内部还会顺手覆写 info['玩家阵营']/info['金钱']。
+        if n_named < 6:
+            try:
+                cust = self.find_custom_houses()
+                if cust:
+                    cust_out, _n2 = _assign([self.norm_house(x['name']) for x in cust])
+                    if len(cust_out) >= len(out):
+                        out = cust_out
+            except Exception:
+                _swallow()
         self._house_keys_memo = (len(self.plain), out)
         return out
 
@@ -17169,47 +17170,55 @@ class SaveDoc(object):
             out[sid] = {'start': s, 'count': max(int(nxt) - int(s), 0)}
         return out
 
-    def trigger_actions(self, trigger_id, limit=32):
-        """列出某触发的**全部行为**（多动作触发也能列）。
+    def trigger_actions(self, trigger_id, limit=512):
+        """列出某触发的**全部行为**（按 **Next 键链**顺序，与引擎 `TriggerClass::Spring` 一致）。
 
-        返回 [{ordinal, index, action_off, type, arg, name, waypoint, cell}, ...]
+        ★2026-12-30（P0-2 修复，源码依据 ra2-decomp `trigger.cpp:224` `taction = Class->FirstAction`
+          后沿 `taction->Next` 链执行）：
+          · 旧实现用 `_action_runs()` 按 `+0x38`（`ArrayIndex`）全局序号区间推算连续段，
+            一旦删行为留下序号空洞、或 `renumber_triggers()` 把 `+0x38` 写成触发序号，
+            就会把别的触发的行为算进来或断链；
+          · 现在直接从触发实例 `+196`（行为链头键）沿对象 `+0x3C`（`Next`）遍历，
+            天然不依赖 `+0x38` 数值，也支持行为物理不相邻的档。
+          · 触发存在但行为链为空（`链头 == 0`，即删空了行为）时返回 **`[]`**，不再抛
+            `RuntimeError: 没有行为对象`。
+
+        返回 [{ordinal, index, action_off, type, arg, name, waypoint, cell, key, ...}, ...]
+          `index` = 链序下标（0 基），`ordinal` = 链序（1 基）。
         """
         pl = self.plain
         sid = str(trigger_id).upper()
-        runs = self._action_runs()
-        r = runs.get(sid)
-        if r is None:
-            raise RuntimeError('触发 %s 没有行为对象（或该档结构不支持）' % trigger_id)
-        acts, _evs = self._split_tables()
-        byidx = {}
-        for a in acts:
-            byidx.setdefault(struct.unpack_from('<I', pl, a['obj'] + 0x38)[0], a['obj'])
+        inst = self.trigger_inst_off(sid)
+        if inst is None:
+            if self.trigger_rec(sid) is None:
+                raise RuntimeError('找不到触发 %s' % trigger_id)
+            return []
+        head_key = struct.unpack_from('<I', pl, inst + 196)[0]
+        if not head_key:
+            return []
+        lim = int(limit) if limit is not None else 512
+        if lim <= 0:
+            return []
+        byk = self._actions_by_key()
+        chain_keys = self.action_chain(head_key, limit=max(lim, 512))[:lim]
         out = []
-        for i in range(min(r['count'], limit)):
-            a = byidx.get(r['start'] + i)
-            if a is None:
+        for i, ck in enumerate(chain_keys):
+            row = byk.get(ck)
+            if row is None:
                 break
+            a = row['obj']
             wp = struct.unpack_from('<I', pl, a + 88)[0]
             atp = struct.unpack_from('<I', pl, a + OBJ_TYPE_OFF)[0]
             _v72 = struct.unpack_from('<I', pl, a + OBJ_ARG_OFF)[0]
             _v164 = struct.unpack_from('<I', pl, a + ACT_VAR_OFF)[0]
-            # ★§SOV19：按**现场**哪个非 0 取（2064 条实测：590 在 +164、4 在 +72、0 条两者同时非 0）
             argv = (_v164 if action_arg_off(atp, _v72, _v164) == ACT_VAR_OFF else _v72)
-            # ★2026-11-17：106 的等级允许 **-1**（= 不可建造，存档里是 0xFFFFFFFF）。
-            #   这里按有符号回读，否则界面会显示 4294967295。
             if atp == 106 and argv >= 0x80000000:
                 argv -= 0x100000000
-            # ★§255：行为 80/107（援军 / 超时空援军）的**小队键在 `+0x44`**
-            #   （`+0x48` 不是！§218 实证）。这里统一回填，触发编辑器才能反查出小队名。
-            # ★§283.9：4/5/7 也是小队型（小队键同样在 +0x44），别只认 80/107
             team = struct.unpack_from('<I', pl, a + 0x44)[0] if self.is_team_action(atp) else 0
-            # ★§SOV07：触发型行为（53/54/12/22/499）的目标在 +100（实例键）
             trg_key, trg_sid = 0, None
             if atp in ACTION_TRIG_TYPES:
                 trg_key = struct.unpack_from('<I', pl, a + OBJ_TYPE_OFF + ACT_TRIG_OFF)[0]
                 trg_sid = self._instance_maps()['sid'].get(trg_key) if trg_key else None
-            # ★★§SOV31：标签型（70 摧毁标签）的目标在 **+96**，值 = 标签对象的实例键
-            #   （实测：行为和标签对象 `+16` 的自键逐位相同，2026-11-05 玩家样本）。
             tag_key, tag_sid = 0, None
             if atp in ACTION_TAG_TYPES:
                 tag_key = struct.unpack_from('<I', pl, a + OBJ_TYPE_OFF + ACT_TAG_OFF)[0]
@@ -17217,7 +17226,7 @@ class SaveDoc(object):
                     tag_sid = next((t['sid'] for t in self.tag_objects()
                                     if t['key'] == tag_key), None)
             out.append({'ordinal': i + 1,
-                        'index': r['start'] + i,
+                        'index': i,
                         'action_off': a,
                         'type': atp,
                         'arg': argv,
@@ -17228,7 +17237,6 @@ class SaveDoc(object):
                         'tag': tag_sid,
                         'name': bytes(pl[a + 104:a + 112]).split(b'\x00')[0]
                                   .decode('ascii', 'ignore').strip(),
-                        # ★2026-11-17：行为 106 的「科技类型」就是 +104 那个字符串（见 set_action）
                         'tech_name': (bytes(pl[a + 104:a + 112]).split(b'\x00')[0]
                                       .decode('ascii', 'ignore').strip()
                                       if atp == 106 else ''),
@@ -18608,6 +18616,7 @@ class SaveDoc(object):
                   '_linkmaps',              # ★§SOV03：关联触发链（跟着记录帧 +132 走）
                   '_sid2inst',              # ★§SOV03：sid → 实例自键（同上，偏移相关）
                   '_houses_memo',          # ★P3-14：houses() 的结构 memo
+                  '_hc_frames_memo',       # ★P0-1：HouseClass 实例帧偏移 memo（偏移相关）
                   '_hslot_memo',           # ★2026-11-09：阵营数组槽号（偏移相关，增删字节后要重扫）
                   '_tagrecs', '_mapm', '_aiids',
                   '_tagpairs_memo', '_tagpersist_memo',   # ★2026-10-28 标签配对/持久性 memo
@@ -19812,28 +19821,28 @@ class SaveDoc(object):
         acts = self.actions()
         if not acts:
             raise RuntimeError('档内没有可克隆的行为对象')
-        # ---- 定位插入点与序号 ----
-        runs = self._action_runs() or {}
-        r = runs.get(str(sid).upper())
-        if r:
-            start, count = int(r['start']), int(r['count'])
-            pos = acts[start + count - 1]['obj'] + ACTION_SIZE
-            neword = start + count
-            tpl = acts[start + count - 1]['obj']
+        # ---- 定位插入点与序号（2026-12-30 P0-2：按 Next 链找本触发末行为，物理位置紧随其后）----
+        _head0 = int.from_bytes(pl[inst + 196:inst + 200], 'little')
+        _chain0 = self.action_chain(_head0, limit=4096) if _head0 else []
+        _byk0 = self._actions_by_key()
+        if _chain0 and all(k in _byk0 for k in _chain0):
+            tpl = _byk0[_chain0[-1]]['obj']
+            pos = tpl + ACTION_SIZE
         else:                                  # 该触发还没有行为 ⇒ 追加到表尾
-            pos = acts[-1]['obj'] + ACTION_SIZE
-            neword = len(acts)
             tpl = acts[-1]['obj']
+            pos = tpl + ACTION_SIZE
+        # neword = 插入位置在动作表中的物理下标（插入点前有多少条动作对象）
+        neword = sum(1 for a in acts if a['obj'] < pos)
         # 新键：取全档最大键 +0x1000，且避开明文里已出现的值
         keys = [x.get('key') for x in acts if x.get('key')] + \
                [e.get('key') for e in self.events() if e.get('key')]
         k = ((max(keys) + 0x1000) if keys else 0x02A75020) & 0xFFFFFFFF
         while pl.find(struct.pack('<I', k)) >= 0:
             k = (k + 0x1000) & 0xFFFFFFFF
-        # 序号后移（先做：此时偏移还没变）
+        # 物理插入点之后（含原位置恰在 pos 的对象）的行为序号 +1（先做：此时偏移还没变）
         for a in acts:
-            v = struct.unpack_from('<I', pl, a['obj'] + 0x38)[0]
-            if v >= neword:
+            if a['obj'] >= pos:
+                v = struct.unpack_from('<I', pl, a['obj'] + 0x38)[0]
                 pl[a['obj'] + 0x38:a['obj'] + 0x3C] = struct.pack('<I', v + 1)
         # ---- 造对象（克隆模板，清运行期指针，保留 0..36 类签名）----
         buf = bytearray(pl[tpl:tpl + ACTION_SIZE])
@@ -19946,7 +19955,10 @@ class SaveDoc(object):
         pl[pos:pos] = bytes(buf)
         self.invalidate_caches(rescan=True)
         pl = self.plain
-        # ---- 接到链尾（键不变，偏移会漂，按新扫描的 acts 找）----
+        # ---- 接到链尾（键不变，偏移会漂；inst 也按插入后的明文重新定位，防插入点在 inst 之前）----
+        inst = self.trigger_inst_off(sid)
+        if inst is None:
+            raise RuntimeError('插入行为后重定位触发实例失败 —— 请勿保存')
         head = int.from_bytes(pl[inst + 196:inst + 200], 'little')
         chain = self.action_chain(head)
         if not chain:
@@ -20124,10 +20136,10 @@ class SaveDoc(object):
         return {'order': [k for k, _o in seq], 'moved': int(index), 'to': j, 'warn': warn}
 
     def move_action(self, sid, index, delta):
-        """把某触发第 index 个行为上移/下移一格（★行为按顺序执行，顺序=执行顺序）。
+        """把某触发链序第 index 个行为上移/下移一格（★行为按顺序执行，顺序=执行顺序）。
 
-        ★行为**不是**用键链排序的：`trigger_actions()` 是按 `+0x38` 序号排的连续数组，
-          所以这里直接交换两个对象的载荷（序号与 next 键留在原位）。
+        `trigger_actions()` 沿 `Next` 链取链序；这里交换链上相邻两个对象载荷，
+        自键、`+0x38` 与 `Next` 链指针保留在原位，故链上执行顺序随之交换且不断链。
         """
         acts = self.trigger_actions(sid)
         delta = int(delta)
@@ -20187,66 +20199,69 @@ class SaveDoc(object):
         return {'removed': index, 'size': size, 'left': len(seq) - 1,
                 'order': [k for k, _o in seq if k != seq[index][0]]}
 
-    def remove_action(self, sid, index):
-        """删除某触发第 index 个行为（**最后一条也能删**：删完 = 无行为对象的空触发，
-        实例行为链头写 0 —— §219 证明引擎能读这种形态）。
+    def _renumber_action_ordinals(self):
+        """把所有存活行为对象的 `+0x38` 按物理顺序重编为 `0..N-1`（原地写，不变长度）。
 
-        行为的序号 `+0x38` 必须与位置一致 ⇒ 删完要把后面同触发行为的序号各 −1；
-        删的是第一条时，实例 `+196` 链头要指向新的第一条（键 = 新第一条对象的 +16）。
+        消除删除行为后留下的全局 `ArrayIndex` 序号空洞，保持与 `add_action` 的
+        「`+0x38` == 物理下标」不变式。注意：执行顺序由 `Next` 链决定，不依赖此字段。
         """
-        d = self.runtime_links().get(str(sid).upper())
-        if not d:
-            raise RuntimeError('没找到触发 %s 的实例对象' % sid)
-        inst = self._instance_maps()['inst'].get(d['inst_key'])
-        if inst is None:
-            raise RuntimeError('触发 %s 的实例对象定位失败' % sid)
-        acts = self.trigger_actions(sid)
-        # ★兼容两种调用：小整数 = 序号（0 基，新 GUI 用）；大整数 = 行为自键（旧 API /
-        #   「触发编辑器」在用）。自键形如 0x02A7xxxx，绝不会落进 0..len 区间。
-        if not (0 <= int(index) < len(acts)):
-            idx2 = next((i for i, a in enumerate(acts) if a.get('key') == index), None)
-            if idx2 is None:
-                raise RuntimeError('行为序号/键 %s 不在这条触发里' % index)
-            index = idx2
-        if len(acts) <= 1:
-            # ★§257：**最后一条也能删**（§231 玩家要求"删完就是空触发"；
-            #   §219 已证明「无行为对象的空触发」引擎能读 —— 实例行为链头写 0 即可，
-            #   `create_trigger(ac_type=None)` 建的就是这种形态）。
-            #   旧实现直接拒绝 ⇒ GUI 里"删最后一条"一直弹「删除失败」。
-            pl = self.plain
-            obj = acts[index]['action_off']
-            first = self.actions()[0]['obj']
-            cpos = first - 4
-            n = struct.unpack_from('<I', pl, cpos)[0]
-            pl[inst + 196:inst + 200] = b'\x00' * 4        # 行为链头 = 0（空触发）
-            del pl[obj:obj + ACTION_SIZE]
-            self.invalidate_caches(rescan=True)
-            pl = self.plain
-            pl[cpos:cpos + 4] = struct.pack('<I', max(0, n - 1))
-            self.invalidate_caches(rescan=True)
-            return {'removed': index, 'size': ACTION_SIZE, 'left': 0, 'order': []}
-        if not (0 <= index < len(acts)):
-            raise RuntimeError('行为序号越界（共 %d 条）' % len(acts))
         pl = self.plain
-        obj = acts[index]['action_off']
-        # ① 后面同触发行为的序号 −1（先写，此时偏移还没变）
-        for r in acts[index + 1:]:
-            o2 = r['action_off']
-            v = struct.unpack_from('<I', pl, o2 + 0x38)[0]
-            if v > 0:
-                pl[o2 + 0x38:o2 + 0x3C] = struct.pack('<I', v - 1)
-        # ② 删的是第一条 ⇒ 链头改成新的第一条（用它自己的键）
+        acts = self.actions()
+        for i, a in enumerate(acts):
+            o = a['obj'] + 0x38
+            if o + 4 <= len(pl):
+                struct.pack_into('<I', pl, o, i)
+        if acts:
+            self._actions = None
+
+    def remove_action(self, sid, index):
+        """删除某触发链序第 index 个行为（**最后一条也能删**：删完链头写 0 = 空行为触发）。
+
+        ★2026-12-30（P0-2 修复，源码依据 `taction.cpp:2182` `TActionClass::Load` Swizzle `Next`、
+          `trigger.cpp:224` `Spring` 沿 `Next` 链执行）：
+          旧实现对 `index > 0`（删中间/末条）只删字节和改序号，**没有重连前驱的 `Next`**，
+          前驱 `+0x3C` 仍指向被删行为的自键 ⇒ 读档 Swizzle 找不到键除零崩溃，且链被截断。
+          现在：
+            ① 读出被删行为的 `next_key = u32(obj+0x3C)`；
+            ② `index == 0` 把实例链头（`inst+196`）改成 `next_key`（0 即空链）；
+               `index > 0` 把前一条行为的 `+0x3C` 改成 `next_key`；
+            ③ 组计数 −1（`首行为 obj-4`）后删 168B；
+            ④ 全局重编 `+0x38` 为连续物理序号 `0..N-1`。
+          `index` 兼容链序下标（0 基）与行为自键两种传参。
+        """
+        inst, head_off, seq, next_off = self._chain_objs(sid, 'ac')
+        if not seq:
+            raise RuntimeError('触发 %s 当前没有任何行为对象，无可删除项' % sid)
+        orig = int(index)
+        if not (0 <= orig < len(seq)):
+            idx2 = next((i for i, (k, _o) in enumerate(seq) if k == orig), None)
+            if idx2 is None:
+                raise RuntimeError('行为序号/键 %s 不在这条触发里（共 %d 条）'
+                                   % (index, len(seq)))
+            index = idx2
+        else:
+            index = orig
+        pl = self.plain
+        obj = seq[index][1]
+        nxt = struct.unpack_from('<I', pl, obj + next_off)[0]
+        # ① 链重连（必须在删字节前做；删最后一条时 nxt 本来就是 0，前驱 Next / 链头随之写 0）
         if index == 0:
-            newkey = struct.unpack_from('<I', pl, acts[1]['action_off'] + 16)[0]
-            pl[inst + 196:inst + 200] = struct.pack('<I', newkey)
-        # ③ 组计数
-        first = self.actions()[0]['obj']
-        cpos = first - 4
-        n = struct.unpack_from('<I', pl, cpos)[0]
+            pl[head_off:head_off + 4] = struct.pack('<I', nxt)
+        else:
+            prev = seq[index - 1][1]
+            pl[prev + next_off:prev + next_off + 4] = struct.pack('<I', nxt)
+        # ② 组计数位置在组首 obj−4（小于被删区间起点，删字节不影响它）
+        all_acts = self.actions()
+        cpos = (all_acts[0]['obj'] - 4) if all_acts else None
+        n = struct.unpack_from('<I', pl, cpos)[0] if (cpos is not None and cpos >= 0) else None
+        # ③ 删字节
         del pl[obj:obj + ACTION_SIZE]
         self.invalidate_caches(rescan=True)
         pl = self.plain
-        pl[cpos:cpos + 4] = struct.pack('<I', max(0, n - 1))
+        if cpos is not None and n is not None and cpos + 4 <= len(pl):
+            pl[cpos:cpos + 4] = struct.pack('<I', max(0, n - 1))
+        # ④ 全局连续重编 +0x38，消除空洞
+        self._renumber_action_ordinals()
         self.invalidate_caches(rescan=True)
         rest = self.trigger_actions(sid)
         return {'removed': index, 'size': ACTION_SIZE, 'left': len(rest),
@@ -20278,6 +20293,20 @@ class SaveDoc(object):
             spans.append((o['node'], TRIG_NODE_SIZE, 'TagNode'))
         if o['cell'] is not None:
             spans.append((o['cell'], TRIG_CELL_SIZE, 'CellTag'))
+        # ★P0-3（2026-12-30）：删字节前先记下全部被删对象帧的自键（仅认标准 CLSID 帧头，跳过计时表等裸字节），
+        #   供删完后清扫「其它存活对象指向这些自键的 Swizzle 引用」（如其它行为 +100 的 Trigger 槽）。
+        dropped_keys = set()
+        try:
+            _clsid_set = set(self._all_clsid_raws())
+            for _st0, _sz0, _lab0 in spans:
+                if _sz0 < 24 or _st0 + 24 > len(pl):
+                    continue
+                if bytes(pl[_st0:_st0 + 16]) in _clsid_set:
+                    _dk = struct.unpack_from('<I', pl, _st0 + 16)[0]
+                    if _dk:
+                        dropped_keys.add(_dk)
+        except Exception:
+            dropped_keys = set()
         # ① 建筑挂接
         detached = []
         # ★§SOV06（2026-11-04）：被删的这条如果是链中间/链尾，**上级的 +132 就成了野键**
@@ -20362,9 +20391,21 @@ class SaveDoc(object):
             # ★§SOV07（玩家第二次修正）：删/禁上级**只**拖死"没有自己标签"的下级
             #   （它们的命全靠链头那个标签）；有自己标签的照常按自己的标签执行。
             orphans.extend([x for x in _ch if not self.trigger_has_own_tag(x)])
+        # ⑦ ★P0-3：清扫其它存活对象对被删自键的残留引用（单指针槽原地清 0、向量表删项减计数）。
+        #   源码依据：TActionClass::Load Swizzle Next/Team/Tag/Trigger（槽 40/48/76/80）；
+        #   TActionClass::Detach（taction.cpp:172）原生对失效目标就是把 Team/Trigger/Tag 清 NULL，
+        #   且 Execute 分支均判 NULL ⇒ 清 0 后读档 Swizzle 跳过、执行也安全，不再除零崩溃。
+        refs_swept, leftover = 0, {}
+        if dropped_keys:
+            refs_swept = self.sweep_key_refs(dropped_keys)
+            leftover = self.leftover_refs(dropped_keys)
+            if leftover:
+                # 清不掉就拦在保存前（save() 会拒绝写出带 _unsafe_leftover 的档）
+                self._unsafe_leftover = dict(leftover)
         return {'sid': sid, 'name': o['name'], 'bytes_removed': sum(s[1] for s in spans),
                 'objects': [s[2] for s in spans], 'detached': detached,
-                'timer_entry': timer, 'spliced': spliced, 'orphans': orphans}
+                'timer_entry': timer, 'spliced': spliced, 'orphans': orphans,
+                'refs_swept': refs_swept, 'leftover_refs': leftover}
 
     def renumber_triggers(self):
         """把「集群内序号」重写成**数组位置**（实例/标签 +172、事件/行为 +56）。

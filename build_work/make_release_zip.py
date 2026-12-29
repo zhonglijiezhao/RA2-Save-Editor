@@ -152,6 +152,14 @@ with zipfile.ZipFile(OUT) as z:
     has_base = any(x.endswith('_internal/base_library.zip') for x in names)
     top_exe = 'RA2存档编辑器.exe' in names
     bad = [x for x in names if x.lower().endswith(('.rar', '.7z'))]
+    # ★P0-3（2026-12-30）：强制断言 swizzle_slots.json 进包且槽表完整，杜绝 p532/p534 残血包重演
+    swz_names = [x for x in names if x.endswith('swizzle_slots.json')]
+    assert swz_names == ['_internal/swizzle_slots.json'], \
+        '发布包缺 _internal/swizzle_slots.json（或多出重复文件）：%s' % swz_names
+    _swz_d = json.loads(z.read('_internal/swizzle_slots.json').decode('utf-8'))
+    for _c in ('TActionClass', 'TEventClass', 'TaskForceClass'):
+        assert _swz_d.get(_c) and len(_swz_d[_c].get('offs') or ()) >= 3, \
+            'swizzle_slots.json 内 %s 槽位缺失' % _c
     sig_cnt = names.count('unit_signatures.json')
     n_sig_types = len(json.loads(z.read('unit_signatures.json').decode('utf-8')).get('types') or {}) \
         if sig_cnt == 1 else 0
