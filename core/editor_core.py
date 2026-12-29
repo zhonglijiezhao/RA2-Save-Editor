@@ -99,31 +99,26 @@ ACT_ARG164_TYPES = ACTION_VAR_TYPES + (108,)
 ACT_ARG164_PTYPES = frozenset((3, 6, 31))
 
 
-# 实测（6 个档 2064 个行为对象）：只有这 2 个类型把参数放 `+72`，其余 41 种全在 `+164`；
-# 而且**没有任何一条**是 +72/+164 同时非 0 ⇒ 可以用"现场哪个非 0 就认哪个"来定位。
-#   · 40  调整玩家视野大小（+72=4，+164=0）
-#   · 609 设置雷达模式（Phobos）
+# ★2026-12-30（P1-8 修复）：参数槽位改按行为类型**静态查表**，不再按「现场 +72/+164 哪个非 0」猜。
+#   源码依据（ra2-decomp `taction.h`）：参数联合体 `Data` 在 `this+144` ⇒ 帧偏移 `obj+164`；
+#   例外行为 `40`（`RESIZE_PLAYER_VIEW`，源码 `NEED_RECT` 读写 `TriggerRect` 位于 `this+52` ⇒ 帧 `obj+72`）
+#   与 Phobos 扩展 `609` 的参数槽在 `+72`。参数合法值为 0 时也必须写对固定槽，不能因 `+164` 为 0 改写到 `+72`。
 ACTION_ARG72_TYPES = frozenset((40, 609))
+
+# P1-8 源码核实的特殊参数槽位与类型（相对行为对象帧起点 obj，this = obj + 20）：
+TECH_ID_OFF = 104             # `TechnoID`（TStringID<24> = 25B 含 '\0'）在 this+84 ⇒ 帧 obj+104
+TECH_ID_SIZE = 25             # 定长 25 字节槽（写前整槽清零再写 ≤24 字符，杜绝旧长串残留）
+ACTION_TECH_NAME_TYPES = frozenset((106, 115, 125, 131))  # 源码函数体均使用 TechnoID
+ACTION_FLOAT_ARG_TYPES = frozenset((71, 72))              # Data.Float（`+164` 按 4B float 存）
+ACTION_VALUE2_TYPES = frozenset((129, 132))               # 附加数值 Value2 在 this+72 ⇒ 帧 obj+92
+VALUE2_FRAME_OFF = 92
 
 
 def action_arg_off(atype, v72=None, v164=None):
-    """行为参数相对**对象起点**的偏移 —— `+72` 还是 `+164`。
+    """行为主参数相对**对象起点**的静态偏移 —— `+164`（`Data`）还是 `+72`（`TriggerRect`）。
 
-    ★★§SOV19（2026-11-04，跨 6 档 2064 条行为实测）：
-      · 地编/引擎把参数写在 **+164** 的占绝大多数（590 条、41 种类型）；
-      · 只有 4 条（`40 调整玩家视野大小`、`609 设置雷达模式`）在 +72；
-      · **0 条**是两个字段同时非 0。
-    ⇒ 规则：现场 `+164` 非 0 就用它；只有 `+72` 非 0 就沿用 +72；
-      两者都是 0（新建）时，除 `ACTION_ARG72_TYPES` 外一律写 +164。
-
-    以前"参数 = +72"是错的：`27 计时设置` 的 600、`99 播放音效在…` 的音效号、
-    `108 创建工具箱` 的奖励箱类型、`56/57` 的变量号全在 +164，
-    工具却读/写 +72 ⇒ 界面上参数显示 0、改了不起作用（玩家就是这样发现"不触发"的）。
+    参数 `v72`/`v164` 仅为兼容旧签名保留，**不参与判断**（避免参数为 0 时被猜错相邻槽）。
     """
-    if v164:
-        return ACT_VAR_OFF
-    if v72:
-        return OBJ_ARG_OFF
     try:
         if int(atype) in ACTION_ARG72_TYPES:
             return OBJ_ARG_OFF
@@ -2237,6 +2232,7 @@ class SaveDoc(object):
         self._custom_houses = None
         self._houses_memo = None
         self._hc_frames_memo = None
+        self._hstream_memo = None
         self._hslot_memo = None
         self._bld_tmp = None
         # ★★§217（自检抓到的真 bug）：这里原来**漏了实例映射表** ——
@@ -2464,9 +2460,12 @@ class SaveDoc(object):
             if o is None or o + ACT_VAR_OFF + 4 > len(pl):
                 continue
             v164 = int.from_bytes(pl[o + ACT_VAR_OFF:o + ACT_VAR_OFF + 4], 'little')
-            if action_arg_off(d.get('type'), d.get('arg_raw'), v164) == ACT_VAR_OFF:
+            if action_arg_off(d.get('type')) == ACT_VAR_OFF:
                 d['var'] = v164
-                d['arg'] = v164
+                if d.get('type') in ACTION_FLOAT_ARG_TYPES:
+                    d['arg'] = struct.unpack_from('<f', pl, o + ACT_VAR_OFF)[0]
+                else:
+                    d['arg'] = v164
         self._actions = out
         return out
 
@@ -2876,8 +2875,10 @@ class SaveDoc(object):
             try:
                 _v72 = struct.unpack_from('<I', self.plain, o['obj'] + OBJ_ARG_OFF)[0]
                 _v164 = struct.unpack_from('<I', self.plain, o['obj'] + ACT_VAR_OFF)[0]
-                if action_arg_off(t, _v72, _v164) == ACT_VAR_OFF:
+                if action_arg_off(t) == ACT_VAR_OFF:
                     v = _v164
+                if t in ACTION_FLOAT_ARG_TYPES:
+                    v = struct.unpack_from('<f', self.plain, o['obj'] + ACT_VAR_OFF)[0]
                 # ★★§SOV31：标签型（`70 摧毁标签`）的目标在 **+96**（标签对象实例键），
                 #   +72/+164 对这一型没意义（实测恒 0）⇒ 单独读，供「参数含义」列翻译。
                 if t in ACTION_TAG_TYPES:
@@ -2896,9 +2897,17 @@ class SaveDoc(object):
             v = -1
         nm, pt = (event_name(t), event_ptype(t)) if kind == 'event' else \
                  (action_name(t), action_ptype(t))
+        tn = ''
+        if kind == 'action' and t in ACTION_TECH_NAME_TYPES:
+            tn = bytes(self.plain[o['obj'] + TECH_ID_OFF:o['obj'] + TECH_ID_OFF + TECH_ID_SIZE]) \
+                .split(b'\x00')[0].decode('ascii', 'ignore').strip()
+        _v2 = (struct.unpack_from('<i', self.plain, o['obj'] + VALUE2_FRAME_OFF)[0]
+               if (kind == 'action' and t in ACTION_VALUE2_TYPES and
+                   o['obj'] + VALUE2_FRAME_OFF + 4 <= len(self.plain)) else 0)
         return {'off': o['off'], 'obj': o['obj'], 'type': t, 'arg': v, 'arg_raw': raw,
-                'name': nm, 'ptype': pt,
-                'arg_text': self._arg_text(pt, _tag_key if _tag_key else v),
+                'name': nm, 'ptype': pt, 'tech_name': tn, 'value2': _v2,
+                'arg_text': (str(v) if isinstance(v, float)
+                             else self._arg_text(pt, _tag_key if _tag_key else v)),
                 'tag_key': _tag_key, 'tag': _tag_sid,
                 'key': o.get('key'),
                 'owner': None, 'map_type': None, 'map_arg': None}
@@ -4626,7 +4635,7 @@ class SaveDoc(object):
         return ev
 
     def set_action(self, ac, atype=None, arg=None, team=None, waypoint=None, trigger=None,
-                   tag=None, tech_name=None):
+                   tag=None, tech_name=None, value2=None):
         """改一条行为的类型 / 参数（**行为 80/107 还能改小队与路径点**）
 
         `ac` 需要带偏移，两种写法都认（§255 修正）：
@@ -4666,28 +4675,28 @@ class SaveDoc(object):
             ac['name'] = action_name(atype)
             ac['ptype'] = action_ptype(atype)
         if arg is not None:
-            arg = int(arg)
-            # ★§SOV01：-1（存档里 0xFFFFFFFF）允许原样写回。
-            #   所属方型（ptype 2）的 -1 = **任意所属方**，别按"未设置"理解。
-            if not (-1 <= arg <= 0xFFFFFF):
-                raise ValueError('参数需在 0 ~ 16777215 之间'
-                                 '（所属方型另有 -1 = 任意所属方）')
-            # ★★§SOV19：参数位置按**地编参数类型**决定（`action_arg_off`）——
-            #   ptype 3/6/31（局部变量 / 数值 / 奖励箱）在对象 **+164**，其余在 +72。
-            #   `off` 是"类型字段"= 对象+64 ⇒ +164 就是 off + 100。
-            #   写一边的同时**把另一边清 0**：以前 27「计时设置」的 600 落在 +72，
-            #   引擎读 +164 得 0，右下角就没有倒计时（玩家的实测现象）。
+            _atype_now = ac.get('type', 0)
             _rel = ACT_VAR_OFF - OBJ_TYPE_OFF
-            _cur72 = struct.unpack_from('<I', self.plain, off + 8)[0]
-            _cur164 = struct.unpack_from('<I', self.plain, off + _rel)[0]
-            if action_arg_off(ac.get('type'), _cur72, _cur164) == ACT_VAR_OFF:
-                self.plain[off + _rel:off + _rel + 4] = \
-                    (arg & 0xFFFFFFFF).to_bytes(4, 'little')
+            if _atype_now in ACTION_FLOAT_ARG_TYPES:
+                # 71/72 源码参数为 Data.Float（`+164` 按 float 写），不能把 0.05 截成 int 0
+                fv = float(arg)
+                self.plain[off + _rel:off + _rel + 4] = struct.pack('<f', fv)
                 self.plain[off + 8:off + 12] = b'\x00\x00\x00\x00'
+                ac['arg'] = fv
             else:
-                self.plain[off + 8:off + 12] = (arg & 0xFFFFFFFF).to_bytes(4, 'little')
-                self.plain[off + _rel:off + _rel + 4] = b'\x00\x00\x00\x00'
-            ac['arg'] = arg
+                arg = int(arg)
+                if not (-1 <= arg <= 0xFFFFFF):
+                    raise ValueError('参数需在 0 ~ 16777215 之间'
+                                     '（所属方型另有 -1 = 任意所属方）')
+                # 静态槽位：+164 与 +72 写一清另一，参数为 0 时槽位也不漂移
+                if action_arg_off(_atype_now) == ACT_VAR_OFF:
+                    self.plain[off + _rel:off + _rel + 4] = \
+                        (arg & 0xFFFFFFFF).to_bytes(4, 'little')
+                    self.plain[off + 8:off + 12] = b'\x00\x00\x00\x00'
+                else:
+                    self.plain[off + 8:off + 12] = (arg & 0xFFFFFFFF).to_bytes(4, 'little')
+                    self.plain[off + _rel:off + _rel + 4] = b'\x00\x00\x00\x00'
+                ac['arg'] = arg
         # ★§255：行为 80/107 的「小队键」（对象 +0x44 = off+4）与「路径点」（对象 +0x58 = off+0x18）
         if team is not None:
             self.plain[off + 4:off + 8] = (int(team) & 0xFFFFFFFF).to_bytes(4, 'little')
@@ -4703,9 +4712,16 @@ class SaveDoc(object):
         #     +72 恒 0 ⇒ 地编那个「数值」走 +164、「科技类型」走 +104。
         #   ⚠ `ac['name']` 已经被 `action_name()` 占用（行为类型的中文名），这里另存 `tech_name`。
         if tech_name is not None:
-            nb = str(tech_name).strip().upper().encode('ascii', 'ignore')[:8].ljust(8, b'\x00')
-            self.plain[off + 40:off + 48] = nb      # +104 − OBJ_TYPE_OFF(64) = 40
+            # `TechnoID` 是 25 字节定长槽（obj+104）：先整槽清 0 再写 ≤24 字符，长 ID 不再截 8B
+            nb = str(tech_name).strip().upper().encode('ascii', 'ignore')[:TECH_ID_SIZE - 1]
+            nb = nb.ljust(TECH_ID_SIZE, b'\x00')
+            self.plain[off + 40:off + 40 + TECH_ID_SIZE] = nb
             ac['tech_name'] = nb.split(b'\x00')[0].decode('ascii', 'ignore')
+        if value2 is not None:
+            # `Value2`（this+72 ⇒ 帧 obj+92，相对类型字段 off 是 +28）
+            v2 = int(value2)
+            struct.pack_into('<i', self.plain, off + (VALUE2_FRAME_OFF - OBJ_TYPE_OFF), v2)
+            ac['value2'] = v2
         # ★§SOV07：触发型行为（53/54/12/22/499）的目标在 **+100**（实例键），不是 +72。
         #   `trigger` 收 sid（字符串）或实例键（整数）；给 None 表示"不动"。
         if trigger is not None:
@@ -4732,10 +4748,14 @@ class SaveDoc(object):
         _pt = ac.get('ptype')
         if _pt is None:
             _pt = action_ptype(ac.get('type', 0))
-        ac['arg_text'] = self._arg_text(
-            _pt, ac['tag_key'] if (_pt == 38 and ac.get('tag_key')) else ac['arg'])
+        ac['arg_text'] = (str(ac['arg']) if isinstance(ac.get('arg'), float)
+                          else self._arg_text(
+                              _pt, ac['tag_key'] if (_pt == 38 and ac.get('tag_key')) else ac['arg']))
         # ★2026-11-17：清掉 `actions()` 缓存 —— `trigger_detail()` 走 `_actions_by_key()`
         #   读的是缓存里那份 dict，不清的话玩家改完界面还显示旧参数（"改了没反应"）。
+        #   2026-12-30 补：上游 `_objects()` 的 `_objs` 也缓存了 `type/arg`，改类型后必须一起清，
+        #   否则 `trigger_detail` 会读到旧类型（本次 `copy_trigger` 首行为变回旧 type 就是它）。
+        self._objs = None
         self._actions = None
         self.pending_actions[off] = (ac['type'], ac['arg'])
         return ac
@@ -6916,7 +6936,8 @@ class SaveDoc(object):
     #   80 有 6/6、108 有 316/316 命中 ⇒ 不是巧合。
     # ⚠ `+0x58` 对这个表以外的行为**不是**路径点：`131 闪烁特定类型的建筑` 那一位是
     #   **闪烁帧数**（十进制，1 秒 = 15 帧；实测写着 500/1000）⇒ 千万别把它加进来。
-    WAYPOINT_ACTIONS = (41, 48, 55, 80, 95, 107, 108, 109, 112, 125, 128)
+    WAYPOINT_ACTIONS = (8, 41, 42, 43, 48, 55, 58, 80, 88, 89, 90, 94, 95, 96,
+                        99, 102, 107, 108, 109, 112, 116, 125, 128)
     # ★★§283.9：**小队型行为**（地编口径参数类型 7）= 4 建立 / 5 解散 / 7 援军 / 80 / 107。
     #   实测（Z17 档，386 支小队）：4/7 的小队键和 80/107 一样写在行为对象 **`+0x44`**，
     #   `+0x48` 恒 0 ⇒ 以前只认 SPAWN_ACTIONS，导致 4/7 读出来 team=0、界面上选不了小队。
@@ -13231,20 +13252,64 @@ class SaveDoc(object):
                                                         o + self.BLD_OWNER_IDX_OFF)[0]})
         return out
 
-    def set_building_owner(self, house, idx=None, cx=None, cy=None, key=None, captured=None):
-        """★2026-10-17 新增：改一栋**已有建筑**的所属方（写记录载荷 `+336` 与 `+544`）。
+    def _migrate_building_in_house_vectors(self, bkey, old_key, new_key):
+        """把建筑自键 `bkey` 在旧主/新主 House 尾部流里的建筑类向量间迁移。
 
-        定位优先级：`key` > `(cx,cy)` > `idx`（0 基，顺序同 `_bld_group()`）。
-        只动这两处（**伴随对象不含 House 键**，不用动）；
-        **不动该阵营自己的建筑清单/占地统计**（这类结构尚未定位，若游戏内出现
-        "改完颜色对但不认领"，就得补写 —— 见 `docs/加建筑_所属方_20261017.md`）。
+        规则：找到旧主 House 里实际包含 `bkey` 的专属建筑向量（`ConYards`..`FactoryPlants`）
+          及 `Buildings`，从旧主这些向量中删去该键、在新主**同名向量**末尾追加该键
+          （若新主同名向量里还没有它）—— 与源码 `Captured` 的「按类别迁移向量成员」一致。
+        执行顺序：先按 `ent` 降序做切片替换（互不重叠区间，降序不受长度变化影响），
+          最后统一写各向量新 `count`（所有 `count_off` 都在各自条目区之前，位置不漂）。
+        返回实际同步的向量名列表。
+        """
+        if not bkey or old_key == new_key:
+            return []
+        lay_old = self._house_stream_by_key(old_key)
+        lay_new = self._house_stream_by_key(new_key)
+        if not lay_old or not lay_new:
+            return []
+        edits = []      # (co, ent, old_n, new_vals)
+        for vn in self.HOUSE_BLD_VEC_NAMES:
+            co_o, n_o, ent_o = lay_old['vecs'][vn]
+            vals_o = lay_old['_vals'][vn]
+            if bkey not in vals_o:
+                continue
+            new_o = [v for v in vals_o if v != bkey]
+            edits.append((co_o, ent_o, n_o, new_o))
+            co_n, n_n, ent_n = lay_new['vecs'][vn]
+            vals_n = list(lay_new['_vals'][vn])
+            new_n = vals_n if bkey in vals_n else (vals_n + [bkey])
+            edits.append((co_n, ent_n, n_n, new_n))
+        if not edits:
+            return []
+        pl = self.plain
+        # 把 [count_off, ent + 4n) 视作一个整体（含 count + 全部条目）按 co 降序切片替换：
+        # 每段互不重叠且包含自己的 count，先改靠后的段绝不会漂掉尚未处理的靠前段的 co。
+        for co, ent, old_n, new_vals in sorted(edits, key=lambda t: -t[0]):
+            seg = struct.pack('<I', len(new_vals)) + b''.join(
+                struct.pack('<I', v) for v in new_vals)
+            pl[co:ent + 4 * old_n] = seg
+        self.invalidate_caches(rescan=True)
+        # 汇总涉及的向量名（去重保序）
+        out = []
+        for vn in self.HOUSE_BLD_VEC_NAMES:
+            if any(lay_old['vecs'][vn][0] == e[0] for e in edits):
+                out.append(vn)
+        return out
 
-        ★2026-10-31 更正：`+336` 与 `+544` **不是同一键的两份副本** ——
-          `+336` = 原属方（建造者），`+544` = 当前归属（引擎占领时只改 +544）。
-          本函数为了兼容既有自检**仍然两处一起写**（等于"改成自己盖的"）。
-        ★`captured`：`None`=不碰；`True`=标成"占领来的"（拆了**不出**工程师）；
-          `False`=清成"自建"（`Factory=BuildingType` 的楼拆了**会出**工程师）。
-          这一格（b 帧 `+0x6AF`）才是引擎禁工程师残兵的唯一开关，归属两格不影响它。
+    def set_building_owner(self, house, idx=None, cx=None, cy=None, key=None, captured=None,
+                          sync_initial=False):
+        """改一栋**已有建筑**的所属方（默认只写当前归属 `Owner` +544，并同步建筑向量与电力）。
+
+        ★2026-12-30（P1-5 修复，源码依据 ra2-decomp `building.h` / `building.cpp:3864-4090`）：
+          · 真正的当前归属是 `Owner`（`this+540` = 相对 `o=g+16` 的 `o+544`），写 `want`；
+          · `o+1344`（`this+1340`）是 `WhoLastHurtMe`（`HousesType` 击杀归属枚举，被打/自毁结算用），
+            **源码 `Captured` 不改它 ⇒ 本函数不再写 `o+1344`，也不再调 `house_run_index`**；
+          · `o+336`（`this+332`）是 `InitialOwner`（初始建造者，工程师占领不改它）——
+            默认 `sync_initial=False` 保持原值，需要同步初始建造者时显式传 `True`；
+          · 同步旧主/新主 `House` 流里的 `Buildings` 及专属建筑向量（按原所在向量迁移）；
+          · 电力计数器按当前 `Owner` 在旧主扣、新主加，写入位置固定 `st+0x53B8` 不动态改锚。
+        ★`captured`：`None`=不碰；`True`=标成"占领来的"（拆了不出工程师）；`False`=清成自建。
         """
         want = self.resolve_house(house)
         if want is None:
@@ -13265,28 +13330,33 @@ class SaveDoc(object):
         if g is None and cx is not None and cy is not None:
             hit = [b for b in self.buildings_of_house(None)
                    if (b['x'], b['y']) == (int(cx), int(cy))]
-            if len(hit) == 1:
-                g = hit[0]['base']
-            elif len(hit) > 1:
+            if hit:
                 g = hit[0]['base']
         if g is None and idx is not None and 0 <= int(idx) < len(hs):
             g = hs[int(idx)]
         if g is None:
             raise RuntimeError('定位不到目标建筑（key/cx,cy/idx 都没命中）')
         o = g + 16
-        # ★2026-10-31：取「当前归属」（+544）算电力搬家 —— 原来取 +336（原属方），
-        #   对「工程师占领来的建筑」会从**原主**身上扣电，扣错人。
+        bkey = struct.unpack_from('<I', pl, o)[0]
         old = struct.unpack_from('<I', pl, o + self.BLD_OWNER2_OFF)[0]
         old_idx = struct.unpack_from('<I', pl, o + self.BLD_OWNER_IDX_OFF)[0]
-        rix = self.house_run_index(want)
-        if rix is None:
-            raise RuntimeError('认不出阵营 %s 的运行期序号（载荷 +1344）'
-                               % self.house_label(want))
-        for off in (self.BLD_OWNER_OFF, self.BLD_OWNER2_OFF):
-            struct.pack_into('<I', pl, o + off, want)
-        struct.pack_into('<I', pl, o + self.BLD_OWNER_IDX_OFF, rix)
+        # ① 写当前归属 Owner（o+544）；不动 WhoLastHurtMe（o+1344）
+        struct.pack_into('<I', pl, o + self.BLD_OWNER2_OFF, want)
+        if sync_initial:
+            struct.pack_into('<I', pl, o + self.BLD_OWNER_OFF, want)
         if captured is not None:
             pl[o + self.BLD_CAPTURED_OFF] = 1 if captured else 0
+        # ② 同步 House 建筑向量（迁移后长度可能变化 ⇒ 用建筑自键重新定位本建筑载荷偏移 o）
+        vec_names = []
+        vec_warn = ''
+        if old != want:
+            vec_names = self._migrate_building_in_house_vectors(bkey, old, want)
+            hs2, _ = self._bld_group()
+            o2 = next((gg + 16 for gg in hs2
+                       if struct.unpack_from('<I', self.plain, gg + 16)[0] == bkey), None)
+            if o2 is None:
+                raise RuntimeError('同步建筑清单后未能重新定位该建筑（异常）')
+            o = o2
         px, py = struct.unpack_from('<II', pl, o + 600)
         tkey = struct.unpack_from('<I', pl, o + 1316)[0]
         nm = '?%08x' % tkey
@@ -13294,7 +13364,7 @@ class SaveDoc(object):
             if kk == tkey:
                 nm = n
                 break
-        # ★电力计数器随所属方搬家（2026-10-17）
+        # ③ 电力计数器随当前归属搬家
         pwr_note = ''
         pw = self.power_of(nm)
         if pw and old != want:
@@ -13309,15 +13379,20 @@ class SaveDoc(object):
                     r_new[0] if r_new else '?', r_new[1] if r_new else '?')
         self.pending_bld = True
         self._blds = None
-        return {'mode': '改所属方', 'type': nm, 'key': struct.unpack_from('<I', pl, o)[0],
+        vec_txt = ('；已同步 House 建筑清单/向量（%s）' % '、'.join(vec_names)) if vec_names else ''
+        if old != want and not vec_names:
+            vec_txt = '；⚠ House 建筑清单未自动同步（流解析未命中或该建筑不在列表中）'
+        extra_tip = '；提示：机场泊位/矿净化器等特殊加成计数器如需精确，进游戏前请自行评估或重开校准' if old != want else ''
+        return {'mode': '改所属方', 'type': nm, 'key': bkey,
                 'cell': ((px - 128) // 256, (py - 128) // 256),
                 'old_house': old, 'house': want,
-                'old_house_idx': old_idx, 'house_idx': rix,
+                'old_house_idx': old_idx, 'house_idx': old_idx,
                 'old_house_name': self.house_label(old), 'house_name': self.house_label(want),
-                'note': '%s @(%d,%d)：所属方 %s → %s（+336/+544 键、+1344 序号 %d→%d）%s'
+                'vecs_synced': vec_names,
+                'note': '%s @(%d,%d)：当前所属方 %s → %s（写 Owner +544，不动 WhoLastHurtMe）%s%s%s'
                         % (nm, (px - 128) // 256, (py - 128) // 256,
-                           self.house_label(old), self.house_label(want), old_idx, rix,
-                           pwr_note)}
+                           self.house_label(old), self.house_label(want),
+                           vec_txt, pwr_note, extra_tip)}
 
     # ★★★★★ 2026-10-31：**「占领过的建筑永不出工程师」的唯一开关**
     #   四轮游戏内实测（`E:\YURI` 两份原档 + 六份单变量档，玩家亲手拆楼验证）：
@@ -13440,17 +13515,138 @@ class SaveDoc(object):
         self._hblocks = out
         return out
 
+    # ---- HouseClass 尾部变长流精确解析器（2026-12-30 P1-5/P1-6）----
+    # 源码依据：ra2-decomp `house.cpp` `HouseClass::Load`（:4874-5218）与 `Save` 写入顺序严格对应。
+    # 固定块大小 this+0 = 90296（最后一个固定字段 PowerSurplus 在 this+90292，4B 后结束），
+    # 因此流式数据从 **st + 20 + 90296 = st + 90316** 开始：
+    #   BaseClass（120B 定长 + Nodes[16B] + InnerCells[4B] + OuterCells[4B]）
+    #   → 12 个 CounterClass（TotalCount u32 + count u32 + count×4B = 各 8+4n）
+    #   → 下表 15 个向量（每个 count u32 + count×项长）→ StartingUnits（count + count×8B）
+    #   → hasaigen（int32；为 0 时即块尾）。已在 SAVE770G 11 个非末块验证结束位置 == 下一 House GUID。
+    HOUSE_FIXED_BLOCK = 90296
+    HOUSE_TAIL_VECS = (
+        ('SuperWeapon', 4), ('HouseTags', 4), ('AngerNodes', 8), ('ScoutNodes', 8),
+        ('ConYards', 4), ('Buildings', 4), ('UnitRepairStations', 4), ('Grinders', 4),
+        ('Absorbers', 4), ('Bunkers', 4), ('Occupiables', 4), ('CloningVats', 4),
+        ('SecretLabs', 4), ('PsychicDetectionBuildings', 4), ('FactoryPlants', 4),
+    )
+    HOUSE_BLD_VEC_NAMES = (
+        'ConYards', 'Buildings', 'UnitRepairStations', 'Grinders', 'Absorbers', 'Bunkers',
+        'Occupiables', 'CloningVats', 'SecretLabs', 'PsychicDetectionBuildings', 'FactoryPlants',
+    )
+
+    def _house_stream_by_st(self, st):
+        """按 HouseClass CLSID 帧起点 `st` 解析尾部流 → dict（含 15 个向量精确偏移）。
+
+        返回 {'st','end','vecs': {name: (count_off, n, ent_off)}, ...}；结构不合法返回 None。
+        `Buildings` 额外用「元素非 0 值中 ≥80% 是本档建筑自键」做真实性校验，杜绝错位假命中。
+        缓存仅依赖明文偏移，明文长度变化时由缓存失效链清空 `_hstream_memo`。
+        """
+        memo = getattr(self, '_hstream_memo', None)
+        if memo is not None and st in memo:
+            return memo[st]
+        pl = self.plain
+        n_all = len(pl)
+        res = None
+        try:
+            if st < 0 or st + 24 > n_all or bytes(pl[st:st + 16]) != self.HOUSE_GUID:
+                raise ValueError('bad house frame')
+            p = st + 20 + self.HOUSE_FIXED_BLOCK
+
+            def next_count():
+                nonlocal p
+                if p + 4 > n_all:
+                    raise ValueError('eof')
+                c = struct.unpack_from('<i', pl, p)[0]
+                if c < 0 or c > 200000:
+                    raise ValueError('bad count %d at %d' % (c, p))
+                return c
+
+            # BaseClass 固定块 120B
+            p += 120
+            for _nm, _sz in (('Nodes', 16), ('InnerCells', 4), ('OuterCells', 4)):
+                co = p
+                c = next_count()
+                p = co + 4 + c * _sz
+                if p > n_all:
+                    raise ValueError('vec overflow')
+            # 12 个 CounterClass
+            for _ci in range(12):
+                p += 4                       # TotalCount
+                co = p
+                c = next_count()
+                p = co + 4 + c * 4
+                if p > n_all:
+                    raise ValueError('counter overflow')
+            vecs = {}
+            vals = {}
+            for nm, sz in self.HOUSE_TAIL_VECS:
+                co = p
+                c = next_count()
+                ent = co + 4
+                if ent + c * sz > n_all:
+                    raise ValueError('tail vec overflow')
+                vecs[nm] = (co, c, ent)
+                if sz == 4:
+                    vals[nm] = list(struct.unpack_from('<%dI' % c, pl, ent)) if c else []
+                p = ent + c * sz
+            # StartingUnits + hasaigen（next_count 只读值不推进游标，这里显式跳过 count 4B）
+            su_co = p
+            su_c = next_count()
+            p = su_co + 4 + su_c * 8
+            if p + 4 > n_all:
+                raise ValueError('eof hasaigen')
+            has_off = p
+            has_val = struct.unpack_from('<i', pl, p)[0]
+            p += 4
+            # 真实性校验：Buildings 非空时，非 0 元素里 ≥80% 必须是本档建筑自键
+            b_co, b_c, b_ent = vecs['Buildings']
+            if b_c > 0:
+                try:
+                    bkeys = {struct.unpack_from('<I', pl, g + 16)[0]
+                             for g in self._bld_group()[0]}
+                except Exception:
+                    bkeys = set()
+                nonz = [v for v in vals['Buildings'] if v]
+                if nonz and bkeys:
+                    hit = sum(1 for v in nonz if v in bkeys)
+                    if hit < int(0.8 * len(nonz)):
+                        raise ValueError('Buildings 内容校验未过（%d/%d）' % (hit, len(nonz)))
+            res = {'st': st, 'end': p, 'vecs': vecs, '_vals': vals,
+                   'su': (su_co, su_c), 'has': (has_off, has_val)}
+        except Exception:
+            res = None
+        if memo is None:
+            self._hstream_memo = {}
+            memo = self._hstream_memo
+        memo[st] = res
+        return res
+
+    def _house_stream_by_key(self, house):
+        """按阵营短名 / House 自键定位 House 帧并返回流解析结果。"""
+        key = self.resolve_house(house)
+        if key is None:
+            return None
+        st = self._house_obj_off(key)
+        if st is None:
+            return None
+        return self._house_stream_by_st(st)
+
     def _house_bld_keys(self, key):
-        """该阵营在本档的建筑键列表（按建筑组顺序）。"""
+        """该阵营当前拥有（**当前归属 `Owner`**）的建筑自键列表（按建筑组顺序）。
+
+        ★2026-12-30（P1-6）：改用 `BLD_OWNER2_OFF`（+544，当前 `Owner`）筛，
+          不再用 `InitialOwner`（+336）——占领/改归属后的建筑属于新主。
+        """
         out = []
         try:
             hs, _c = self._bld_group()
         except Exception:
             return out
-        pl = bytes(self.plain)
+        pl = self.plain
         for g in hs:
             o = g + 16
-            if struct.unpack_from('<I', pl, o + self.BLD_OWNER_OFF)[0] == key:
+            if struct.unpack_from('<I', pl, o + self.BLD_OWNER2_OFF)[0] == key:
                 out.append(struct.unpack_from('<I', pl, o)[0])
         return out
 
@@ -13529,85 +13725,23 @@ class SaveDoc(object):
         return old, new
 
     def house_build_list(self, house):
-        """定位该阵营 House 块里的**本阵营建筑清单** `[count][建筑键 × count]`
-        → `(count偏移, count, 条目偏移)`；定位不到 → None。
+        """精确返回该阵营 `House->Buildings` 向量槽 `(count_off, n, ent_off, True)`，失败 None。
 
-        ★布局规律（2026-10-17 定案）：清单 count 的位置 = **块尾 − (48 + 12×建筑数)**。
-          证据：母本 玩家 n=11 → −180 ✓；SAVE0029 里 n=2..16 的 11 个阵营**全部命中** ✓。
-        定位法：
-          · n ≥ 1：在块内**按内容精确匹配**（`[n]` + 恰好是该阵营的 n 个键）；
-          · n == 0：用上式（块尾 − 48），但**先用本档有建筑的其他阵营验证公式**（全部吻合才采用）。
-        这张清单是**电力归属**与"谁是我的建筑"的依据 —— 新建筑要登记进**主人**这张表
-        （见 `add_placed_building` 的 `reg`），否则引擎会把它的耗电算到别人头上。
+        ★2026-12-30（P1-6 重写）：直接走 `_house_stream_by_key()` 流解析器（源码 `HouseClass::Load`
+          顺序逐字段步进），**彻底废弃**块内内容匹配、≥90% 相似表兜底、`块尾−48` 公式外推。
+          因为流解析器只按固定结构顺序前进，返回的永远是**本 House 块自己**的 `Buildings` 槽，
+          不会再拿到别的 House 块外的表还标 `exact=True`。
         """
         key = self.resolve_house(house)
         if key is None:
             return None
-        pl = bytes(self.plain)
-        mine = set(self._house_bld_keys(key))
-        blocks = self._house_blocks()
-        me = [b for b in blocks if b[1] == key]
-        if not me:
+        lay = self._house_stream_by_key(key)
+        if not lay:
             return None
-        st, _k, en = me[0]
-
-        def content_hit(start, end, keys):
-            n = len(keys)
-            q = start
-            while True:
-                i = pl.find(struct.pack('<I', n), q)
-                if i < 0 or i + 4 > end - 4 * n + 4:
-                    return None
-                q = i + 4
-                got = [struct.unpack_from('<I', pl, i + 4 + 4 * j)[0] for j in range(n)]
-                if set(got) == keys:
-                    return i
-        if mine:
-            p = content_hit(st, en, mine)
-            if p is not None:
-                return (p, len(mine), p + 4, True)
-            # ★2026-10-17 22:5x 兜底（大任务档实测：块内精确匹配找不到，但清单其实存在）：
-            #   拿本阵营的建筑键去"按连续键区"找表，再看成员是不是**基本都属于本阵营**
-            #   （≥90% 命中 mine）。SAVE0029 的 812 栋建筑分属 12 个阵营，
-            #   每家的清单就是那 548/450/416/331/252… 条的表。
-            try:
-                cand = self._locate_key_lists(list(mine))
-            except Exception:
-                cand = []
-            for cs, c, ent in cand:
-                step = max(1, c // 200)
-                vals = [struct.unpack_from('<I', pl, ent + 4 * t)[0]
-                        for t in range(0, c, step)][:200]
-                inside = sum(1 for v in vals if v in mine)
-                if inside >= max(1, int(0.9 * len(vals))):
-                    return (cs, c, ent, True)
+        v = lay['vecs'].get('Buildings')
+        if not v:
             return None
-        # n == 0：先验证公式
-        votes = ok = 0
-        for (s2, k2, e2) in blocks:
-            if k2 == key:
-                continue
-            ks2 = set(self._house_bld_keys(k2))
-            if not ks2:
-                continue
-            p2 = content_hit(s2, e2, ks2)
-            if p2 is None:
-                continue
-            votes += 1
-            if e2 - p2 == self.HOUSE_LIST_BASE + 12 * len(ks2):
-                ok += 1
-        if votes and ok == votes:
-            p = en - self.HOUSE_LIST_BASE
-            if st < p < en and p + 4 <= en:
-                # ⚠ 只有 exact=True 才允许改它：n=0 的槽位是**公式外推**出来的，
-                #   2026-10-17 实测"按公式插进去 ⇒ 载入弹框"（House 块中段结构的长度并非恒定）
-                # ★2026-12-29 更正：那次的弹框**不是"插入"本身不安全**，而是**槽位算错了**
-                #   （公式外推的位置不一定是真正的 Buildings 列表边界）。
-                #   本函数只**读**不**写**，故仍标 exact=False；
-                #   真正要写请走 `register_house_buildings()`（它按 House::Save 的
-                #   写入顺序精确定位列表边界，实测逐块字节比对完全一致）。
-                return (p, 0, p + 4, False)
-        return None
+        return (v[0], v[1], v[2], True)
 
     # ------------------------------------------------------------------ #
     # ★★★★★ 2026-12-29：把建筑登记进「阵营建筑清单」（= House::Buildings）
@@ -13649,106 +13783,48 @@ class SaveDoc(object):
         if key is None:
             raise RuntimeError('认不出这个所属方：%r' % (house,))
         bl = self.house_build_list(key)
-        # 本阵营在本档的建筑键（按建筑组顺序）
         mine = self._house_bld_keys(key)
         if not mine:
             return None
-        if bl and bl[3] and bl[1] == len(mine):
+        if bl and bl[3]:
             listed = [struct.unpack_from('<I', self.plain, bl[2] + 4 * j)[0]
                       for j in range(bl[1])]
-            if set(listed) == set(mine):
+            if set(listed) == set(mine) and len(listed) == len(mine):
                 return {'house': key, 'slot': bl[0], 'n': bl[1], 'keys': listed,
                         'written': False,
                         'note': '清单已经正确（含全部 %d 栋），无需改动' % len(mine)}
-        # --- 需要写：先精确定位槽位 ---
+        # 用流解析器的精确槽位（不依赖 bl[3] 旧语义）
         slot = self._locate_buildings_slot(key)
         if slot is None:
             return {'house': key, 'slot': None, 'n': 0, 'keys': mine,
                     'written': False,
-                    'note': ('⚠ 定位不到该阵营「建筑清单」的确切边界 ⇒ 未写入'
-                             '（该阵营的楼在引擎眼里仍不存在 ⇒ 耗电不计 ⇒ 塔会显示有电）')}
+                    'note': '⚠ 未通过流解析定位到精确的 Buildings 槽位 ⇒ 未写入'}
         cs, n, ent = slot
-        if n:
-            # 已有条目：覆写（长度不变，只要 n 相同）
-            if n != len(mine):
-                return {'house': key, 'slot': cs, 'n': n, 'keys': mine,
-                        'written': False,
-                        'note': ('清单现有 %d 条、本阵营有 %d 栋，长度不一致 ⇒ 未写入'
-                                 '（改长度要插字节，风险高）' % (n, len(mine)))}
-            for j, kk in enumerate(mine):
-                struct.pack_into('<I', self.plain, ent + 4 * j, kk)
-            self._blds = None
-            return {'house': key, 'slot': cs, 'n': n, 'keys': list(mine),
-                    'written': True,
-                    'note': '已覆写清单 %d 条（长度不变）' % n}
-        # n == 0：写 count + 插入键（变长）
+        # 用切片整体替换 `[ent, ent + 4n)` 为新键序列：原子完成、长度自伸缩，位置 cs 在条目之前不受影响
+        new_blob = b''.join(struct.pack('<I', kk) for kk in mine)
+        self.plain[ent:ent + 4 * n] = new_blob
         struct.pack_into('<I', self.plain, cs, len(mine))
-        self.plain[ent:ent] = b''.join(struct.pack('<I', kk) for kk in mine)
-        self._blds = None
-        self._houses_memo = None
-        self._house_off_memo = None
+        self.invalidate_caches(rescan=True)
         return {'house': key, 'slot': cs, 'n': len(mine), 'keys': list(mine),
                 'written': True,
-                'note': ('已写入清单 count=%d + %d 个键（插入 %d 字节）'
-                         % (len(mine), len(mine), 4 * len(mine)))}
+                'note': ('已按精确流槽位重写建筑清单（%d → %d 条，插入 %d 字节）'
+                         % (n, len(mine), 4 * (len(mine) - n)))}
 
     def _locate_buildings_slot(self, key):
-        """精确定位某阵营 House 块内「Buildings 清单 count 槽」→ (count_off, n, entries_off)。
-
-        ★ 不用「块尾 − 48」外推（2026-10-17 弹框的真正原因）。
-          做法：在**本档**找一个「有建筑且清单 exact=True」的阵营作样本，
-          它块尾的字节结构给出了 Buildings 列表的真实边界；
-          再在目标阵营块里按**同样的结构特征**定位。
-        ★ 定位不到 ⇒ 返回 None（拒绝写入）。
-        """
-        pl = bytes(self.plain)
-        blocks = self._house_blocks()
-        me = [b for b in blocks if b[1] == key]
-        if not me:
-            return None
-        st, _k, en = me[0]
-        # ① 目标阵营自己就有精确清单 ⇒ 直接用
+        """精确定位某阵营 `Buildings` 向量 count 槽 → (count_off, n, entries_off)（流解析器直取）。"""
         bl = self.house_build_list(key)
         if bl and bl[3]:
             return (bl[0], bl[1], bl[2])
-        # ② 找样本：有建筑 + exact=True 的阵营
-        sample = None
-        for (s2, k2, e2) in blocks:
-            if k2 == key:
-                continue
-            b2 = self.house_build_list(k2)
-            if b2 and b2[3] and b2[1] > 0:
-                sample = (s2, k2, e2, b2)
-                break
-        if sample is None:
-            return None
-        s2, k2, e2, b2 = sample
-        cnt_off, n, ent = b2[0], b2[1], b2[2]
-        # 样本：清单 count 槽距其块尾多远？块尾 = 下一个 House GUID 的起点
-        tail_delta = e2 - cnt_off          # = 4(count) + 4n(键) + 尾部固定长度
-        # 目标阵营块尾（下一个 House GUID 起点）
-        nxt = None
-        for (s3, k3, e3) in blocks:
-            if s3 > st and (nxt is None or s3 < nxt):
-                nxt = s3
-        if nxt is None:
-            return None
-        # 目标阵营 n=0 ⇒ 其 count 槽距块尾 = tail_delta − 4n（样本的键字节去掉）
-        cand = nxt - (tail_delta - 4 * n)
-        if not (st < cand < nxt - 4):
-            return None
-        # ③ 结构自检：cand 处必须是 count=0，且其后 8 字节也是 0（空档）
-        if struct.unpack_from('<I', pl, cand)[0] != 0:
-            return None
-        if pl[cand + 4:cand + 12] != b'\x00' * 8:
-            return None
-        return (cand, 0, cand + 4)
+        return None
 
     def house_power(self, house):
         """该阵营的（发电, 耗电, 偏移）；定位不到返回 (0, 0, None)。
 
-        定位法：House 对象 + `HOUSE_POWER_REL`；若与"按本档建筑 + rules 算出来的值"不符，
-        就在该 House 块内按算出来的那一对回找（更稳），再不行用锚点。
+        ★2026-12-30（P1-5 修复）：写入/读取偏移**固定**为 `st + HOUSE_POWER_REL`
+          （`st` = HouseClass CLSID 起点，`HOUSE_POWER_REL = 0x53B8 = 20 + 0x53A4`，
+          即 `this+21412` 的 PowerOutput，偏移本身已源码核实）。
+          去掉旧版「若数值与 rules 估算不符就按数值在块内搜唯一命中然后改锚 p」的兜底 ——
+          那会在估算值因在建/未激活楼偏差时把电力写进别的 HouseClass 字段。
         """
         key = self.resolve_house(house)
         if key is None:
@@ -13761,22 +13837,10 @@ class SaveDoc(object):
         if p + 8 > len(pl):
             return (0, 0, None)
         out, drain = struct.unpack_from('<II', pl, p)
-        exp = self._house_power_calc(key)
-        if exp is not None and (out, drain) != exp and exp != (0, 0):
-            nxt = pl.find(self.HOUSE_GUID, off + 1)
-            if nxt < 0:
-                nxt = min(len(pl), off + 0x40000)
-            pat = struct.pack('<II', exp[0], exp[1])
-            hits, q = [], pl.find(pat, off)
-            while q >= 0 and q + 8 <= nxt and len(hits) < 2:
-                hits.append(q)
-                q = pl.find(pat, q + 1)
-            if len(hits) == 1:               # ★只在唯一命中时才改锚点（避免误伤）
-                p, out, drain = hits[0], exp[0], exp[1]
         return (out, drain, p)
 
     def _house_power_calc(self, key):
-        """按本档建筑（+336 = key）+ rules `Power=` 算出该阵营应有的 (发电, 耗电)。"""
+        """按当前归属建筑（当前 `Owner` +544 = key）+ rules `Power=` 估算 (发电, 耗电)。"""
         try:
             hs, _c = self._bld_group()
         except Exception:
@@ -13788,7 +13852,7 @@ class SaveDoc(object):
         out = drain = 0
         for g in hs:
             o = g + 16
-            if struct.unpack_from('<I', pl, o + self.BLD_OWNER_OFF)[0] != key:
+            if struct.unpack_from('<I', pl, o + self.BLD_OWNER2_OFF)[0] != key:
                 continue
             pw = self.power_of(rev.get(struct.unpack_from('<I', pl, o + 1316)[0]))
             if pw > 0:
@@ -15169,22 +15233,12 @@ class SaveDoc(object):
                 struct.pack_into('<I', pl, coff, cnt - len(hits))
                 trimmed += 1
         out['lists_trimmed'] = trimmed
-        # ★2026-10-18：还有一类「单条键表」`[u32 count=1][key]`（计数就在键前 4 字节）。
-        #   `_locate_key_lists` 的"≥8 个不同建筑键"门槛会把它整张滤掉 ⇒
-        #   大图上就残留一处引用 ⇒ 载入弹框（小图的同类表有 12 条，能过门槛，所以小图不出事）。
-        singles = 0
-        for k in sorted(drop, reverse=True):
-            pat = struct.pack('<I', k)
-            i = pl.find(pat)
-            while i >= 0:
-                if i >= 4 and struct.unpack_from('<I', pl, i - 4)[0] == 1:
-                    struct.pack_into('<I', pl, i - 4, 0)   # 计数 1 → 0
-                    del pl[i:i + 4]                        # 再删掉那 4 字节条目
-                    singles += 1
-                    found_any.add(k)
-                    break
-                i = pl.find(pat, i + 1)
-        out['single_tables_trimmed'] = singles
+        # ★2026-12-30（P1-7 修复）：删除旧版「前 4B 为 1 就改 0 并删 4B（实际共偏移 8B）」的全文盲搜兜底。
+        #   旧循环不做任何对象边界或容器归属检查，一旦把普通 int/bool 字段 `1` 后面的数值巧合当条目，
+        #   就会破坏固定字段布局并推歪后续所有对象流。
+        #   真单槽指针残留由下方 `leftover_refs`（已识别 Swizzle 槽位）+ `sweep_key_refs`（原地清 0）
+        #   与带上下文验证的向量项清理精准处理；此处保留返回键以兼容外部读取。
+        out['single_tables_trimmed'] = 0
         # ---------------- ⑥ ★2026-10-27 §287 兜底扫尾：混合登记表 ----------------
         # 主逻辑按「表里含 ≥8 个不同建筑键」筛表，而**混合表**（本档 228 条）里
         # 可能只有一两个建筑键 ⇒ 整张被滤掉 ⇒ 该键残留 ⇒ 载入时加载器的键归并断言失败
@@ -17211,8 +17265,10 @@ class SaveDoc(object):
             atp = struct.unpack_from('<I', pl, a + OBJ_TYPE_OFF)[0]
             _v72 = struct.unpack_from('<I', pl, a + OBJ_ARG_OFF)[0]
             _v164 = struct.unpack_from('<I', pl, a + ACT_VAR_OFF)[0]
-            argv = (_v164 if action_arg_off(atp, _v72, _v164) == ACT_VAR_OFF else _v72)
-            if atp == 106 and argv >= 0x80000000:
+            argv = (_v164 if action_arg_off(atp) == ACT_VAR_OFF else _v72)
+            if atp in ACTION_FLOAT_ARG_TYPES:
+                argv = struct.unpack_from('<f', pl, a + ACT_VAR_OFF)[0]
+            elif atp == 106 and argv >= 0x80000000:
                 argv -= 0x100000000
             team = struct.unpack_from('<I', pl, a + 0x44)[0] if self.is_team_action(atp) else 0
             trg_key, trg_sid = 0, None
@@ -17235,11 +17291,13 @@ class SaveDoc(object):
                         'trigger': trg_sid,
                         'tag_key': tag_key,
                         'tag': tag_sid,
-                        'name': bytes(pl[a + 104:a + 112]).split(b'\x00')[0]
-                                  .decode('ascii', 'ignore').strip(),
-                        'tech_name': (bytes(pl[a + 104:a + 112]).split(b'\x00')[0]
-                                      .decode('ascii', 'ignore').strip()
-                                      if atp == 106 else ''),
+                        'name': bytes(pl[a + TECH_ID_OFF:a + TECH_ID_OFF + TECH_ID_SIZE])
+                                  .split(b'\x00')[0].decode('ascii', 'ignore').strip(),
+                        'tech_name': (bytes(pl[a + TECH_ID_OFF:a + TECH_ID_OFF + TECH_ID_SIZE])
+                                      .split(b'\x00')[0].decode('ascii', 'ignore').strip()
+                                      if atp in ACTION_TECH_NAME_TYPES else ''),
+                        'value2': (struct.unpack_from('<i', pl, a + VALUE2_FRAME_OFF)[0]
+                                   if atp in ACTION_VALUE2_TYPES else 0),
                         'waypoint': wp, 'cell': self.waypoint_cell(wp),
                         'key': struct.unpack_from('<I', pl, a + 16)[0]})
         return out
@@ -17380,11 +17438,12 @@ class SaveDoc(object):
                     warnings.append('目标格 (%d,%d) 原来没有路径点 ⇒ 已写路径点 %d'
                                     % (cx, cy, ac_waypoint))
             pl = self.plain                    # ensure_waypoint_at 可能动过明文
-            nm = str(ac_name).strip().upper().encode('ascii', 'ignore')[:8].ljust(8, b'\x00')
+            nm = (str(ac_name).strip().upper().encode('ascii', 'ignore')[:TECH_ID_SIZE - 1]
+                  .ljust(TECH_ID_SIZE, b'\x00'))
             struct.pack_into('<I', pl, a + OBJ_TYPE_OFF, 125)
             struct.pack_into('<I', pl, a + OBJ_ARG_OFF,
                              0 if ac_arg is None else int(ac_arg))
-            pl[a + 104:a + 112] = nm
+            pl[a + TECH_ID_OFF:a + TECH_ID_OFF + TECH_ID_SIZE] = nm
             struct.pack_into('<I', pl, a + 88, int(ac_waypoint))
             info.update({'type': 125, 'arg': 0 if ac_arg is None else int(ac_arg),
                          'name': str(ac_name).strip().upper(),
@@ -18617,6 +18676,7 @@ class SaveDoc(object):
                   '_sid2inst',              # ★§SOV03：sid → 实例自键（同上，偏移相关）
                   '_houses_memo',          # ★P3-14：houses() 的结构 memo
                   '_hc_frames_memo',       # ★P0-1：HouseClass 实例帧偏移 memo（偏移相关）
+                  '_hstream_memo', '_hblocks',  # ★P1-5/6：House 尾部流解析与块边界（偏移相关）
                   '_hslot_memo',           # ★2026-11-09：阵营数组槽号（偏移相关，增删字节后要重扫）
                   '_tagrecs', '_mapm', '_aiids',
                   '_tagpairs_memo', '_tagpersist_memo',   # ★2026-10-28 标签配对/持久性 memo
@@ -19556,8 +19616,8 @@ class SaveDoc(object):
                     #   科技类型在对象 `+104`（8B ASCII，与 125 的建筑类型名同一个槽），
                     #   等级就是通用参数（`+164`）。以前没有这一支 ⇒
                     #   编辑器里参数框空、科技类型根本看不到（玩家 2026-11-17 反馈）。
-                    tn = (bytes(pl[obj + 104:obj + 112]).split(b'\x00')[0]
-                          .decode('ascii', 'ignore').strip())
+                    tn = (bytes(pl[obj + TECH_ID_OFF:obj + TECH_ID_OFF + TECH_ID_SIZE])
+                          .split(b'\x00')[0].decode('ascii', 'ignore').strip())
                     _lv = a.get('arg') or 0
                     if isinstance(_lv, int) and _lv >= 0x80000000:
                         _lv -= 0x100000000          # -1 = 不可建造（存档里是 0xFFFFFFFF）
@@ -19568,6 +19628,12 @@ class SaveDoc(object):
                         tn or '（未设置科技类型）', _lv,
                         # ★玩家口径：0–10 可建造；-1 或大于 10 = 不可建造
                         '' if 0 <= _lv <= 10 else '（不可建造）')
+                elif a.get('type') in (115, 131):
+                    _tn = bytes(pl[obj + TECH_ID_OFF:obj + TECH_ID_OFF + TECH_ID_SIZE]) \
+                        .split(b'\x00')[0].decode('ascii', 'ignore').strip()
+                    a = dict(a)
+                    a['tech_name'] = _tn
+                    a['arg_text'] = '%s（参数 %s）' % (_tn or '（未指定型号）', a.get('arg', 0))
                 elif a.get('type') == self.CRATE_ACTION:
                     # ★★2026-11-05（玩家：108 要填路径点）：`108 创建工具箱` 是**两参数**行为 ——
                     #   奖励箱类型在 `+164`（ptype 31），路径点在 **`+0x58`**（与 80/107/125 同字段）。
@@ -19796,7 +19862,7 @@ class SaveDoc(object):
                     pl[inst + 192:inst + 196], 'little'), 'ev_size': ev_size}
 
     def add_action(self, sid, atype, arg=0, name=None, waypoint=None, cell=None, team=None,
-                   trigger=None, tag=None, tech_name=None):
+                   trigger=None, tag=None, tech_name=None, value2=None):
         """给触发**追加一条行为**（§193 修正版）。
 
         ★2026-10-23 修正（原实现在 7MB 小档上"静默无效"的根因）：
@@ -19811,7 +19877,8 @@ class SaveDoc(object):
           `waypoint`（路径点号，写 `+88`）或 `cell=(x,y)`（该格没路径点就自动建一个）。
         """
         pl = self.plain
-        atype, arg = int(atype), int(arg)
+        atype = int(atype)
+        arg = float(arg) if atype in ACTION_FLOAT_ARG_TYPES else int(arg)
         if atype not in ACTION_TYPES:
             raise ValueError('行为类型 %s 无效' % atype)
         o = self.trigger_objects(sid)
@@ -19852,10 +19919,14 @@ class SaveDoc(object):
         buf[0x38:0x3C] = struct.pack('<I', neword)          # ★序号 = 物理下标
         buf[self.ACTION_NEXT_OFF:self.ACTION_NEXT_OFF + 4] = b'\x00' * 4
         buf[OBJ_TYPE_OFF:OBJ_TYPE_OFF + 4] = struct.pack('<I', atype)
-        buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', arg)
-        if action_arg_is_164(atype):
+        if atype in ACTION_FLOAT_ARG_TYPES:
             buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', 0)
-            buf[ACT_VAR_OFF:ACT_VAR_OFF + 4] = struct.pack('<I', arg & 0xFFFFFFFF)
+            buf[ACT_VAR_OFF:ACT_VAR_OFF + 4] = struct.pack('<f', float(arg))
+        else:
+            buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', int(arg))
+            if action_arg_is_164(atype):
+                buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', 0)
+                buf[ACT_VAR_OFF:ACT_VAR_OFF + 4] = struct.pack('<I', int(arg) & 0xFFFFFFFF)
         if atype in ACTION_TRIG_TYPES:
             # ★§SOV07：触发型行为的目标在 **+100**（实例键）。先清 +72（那格没意义），
             #   再把 trigger 写成目标键；不给就留 0（= 引擎眼里"没指定触发"，不会乱指别人）。
@@ -19883,19 +19954,23 @@ class SaveDoc(object):
                     raise RuntimeError('认不出标签 %r 的实例键' % (tag,))
             buf[OBJ_TYPE_OFF + ACT_TAG_OFF:OBJ_TYPE_OFF + ACT_TAG_OFF + 4] = \
                 struct.pack('<I', tkk)
-        if atype == 106:
-            # ★2026-11-17：106「设置科技等级」= 科技类型（`+104` 8B ASCII）+ 等级（`+164`）。
-            #   实测 01000000：+104 = "AEGIS"、+164 = 5、+72 = 0。
-            tn = str(tech_name or name or '').strip().upper()
-            if not tn:
+        if atype in ACTION_TECH_NAME_TYPES:
+            # `TechnoID`（帧 +104，25B 定长槽）= 科技/建筑型号串；整槽先清零再写 ≤24 字符。
+            _tname = str(tech_name if tech_name is not None
+                         else (name if atype in (106, 125) else '')).strip().upper()
+            if atype in (106, 125) and not _tname:
                 raise RuntimeError(
-                    '行为 106「设置科技等级」要给 name（科技类型名，如 AEGIS / GAPILE）')
-            buf[104:112] = tn.encode('ascii', 'ignore')[:8].ljust(8, b'\x00')
-            buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', 0)
-            buf[ACT_VAR_OFF:ACT_VAR_OFF + 4] = struct.pack('<I', int(arg) & 0xFFFFFFFF)
+                    '行为 %d 必须给 tech_name（型号名，如 AEGIS / GAPILE / 建筑ID）' % atype)
+            if _tname:
+                buf[TECH_ID_OFF:TECH_ID_OFF + TECH_ID_SIZE] = \
+                    _tname.encode('ascii', 'ignore')[:TECH_ID_SIZE - 1].ljust(TECH_ID_SIZE, b'\x00')
+            if atype == 106:
+                buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', 0)
+                buf[ACT_VAR_OFF:ACT_VAR_OFF + 4] = struct.pack('<I', int(arg) & 0xFFFFFFFF)
         if atype == 125:
-            if not name or (waypoint is None and cell is None):
-                raise RuntimeError('行为 125「将建筑建于…」必须同时给 name（建筑类型名）'
+            _n125 = str(tech_name if tech_name is not None else (name or '')).strip().upper()
+            if waypoint is None and cell is None:
+                raise RuntimeError('行为 125「将建筑建于…」必须同时给型号名'
                                    '与 waypoint（路径点号）或 cell（目标格子 x,y）')
             if waypoint is None:
                 wp = self.ensure_waypoint_at(int(cell[0]), int(cell[1]))
@@ -19905,8 +19980,12 @@ class SaveDoc(object):
                         raise RuntimeError('路径点号已用满且没有可复用的已有路径点')
                     wp = near[0]
                 waypoint = wp
-            buf[104:112] = str(name).upper().encode('ascii', 'ignore')[:8].ljust(8, b'\x00')
+            buf[TECH_ID_OFF:TECH_ID_OFF + TECH_ID_SIZE] = \
+                _n125.encode('ascii', 'ignore')[:TECH_ID_SIZE - 1].ljust(TECH_ID_SIZE, b'\x00')
             buf[88:92] = struct.pack('<I', int(waypoint))
+        if atype in ACTION_VALUE2_TYPES and value2 is not None:
+            # 129/132 第二参数 Value2 在帧 +92（this+72）
+            struct.pack_into('<i', buf, VALUE2_FRAME_OFF, int(value2))
         if self.is_team_action(atype):
             # ★§253：行为 80「援军」/107「超时空传送援军」——「触发挂载作战小队」。
             #   布局（§218 实测，两者相同）：`+0x40` 类型 / **`+0x44` 小队键** /
@@ -20021,16 +20100,26 @@ class SaveDoc(object):
                     _kw['team'] = _a0['team']
                     if _a0['type'] in self.SPAWN_ACTIONS:
                         _kw['waypoint'] = _a0.get('waypoint') or 0
+                if _a0.get('type') in ACTION_TECH_NAME_TYPES and _a0.get('tech_name'):
+                    _kw['tech_name'] = _a0['tech_name']
+                    if _a0['type'] == 125 and _a0.get('waypoint') is not None:
+                        _kw['waypoint'] = _a0.get('waypoint')
+                if _a0.get('type') in ACTION_VALUE2_TYPES:
+                    _kw['value2'] = _a0.get('value2')
                 if _kw and _rows:
                     self.set_action(_rows[0], **_kw)
             except Exception as e:
                 warns.append('首条行为的目标没复制全：%s' % e)
         for a in acs[1:]:
             try:
+                _tn_a = a.get('tech_name') or (a.get('name') if a['type'] in ACTION_TECH_NAME_TYPES else None)
                 self.add_action(newsid, a['type'], a['arg'],
-                                name=a.get('name'), waypoint=a.get('waypoint'),
+                                name=_tn_a if a['type'] == 125 else a.get('name'),
+                                tech_name=_tn_a,
+                                waypoint=a.get('waypoint'),
                                 cell=a.get('cell'), team=a.get('team'),
-                                trigger=a.get('trigger'), tag=a.get('tag'))
+                                trigger=a.get('trigger'), tag=a.get('tag'),
+                                value2=(a.get('value2') if a['type'] in ACTION_VALUE2_TYPES else None))
             except Exception as e:
                 warns.append('复制行为失败（类型 %s）：%s' % (a['type'], e))
         if d['disabled'] is not None:

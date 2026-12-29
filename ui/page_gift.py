@@ -1467,7 +1467,7 @@ class GiftPage(object):
         if not messagebox.askyesno(
                 '确认改所属方',
                 '把这一栋的所属方改掉：\n\n    类型：%s\n    位置：(%d,%d)\n'
-                '    改为：%s\n\n只改建筑记录的所属方字段（+336/+544）；'
+                '    改为：%s\n\n写入当前归属 Owner（+544）并同步所属方建筑清单与电力；'
                 '原档不会被覆盖，改完请「另存为新文件」。'
                 % (b['type'], b['x'], b['y'], house)):
             return

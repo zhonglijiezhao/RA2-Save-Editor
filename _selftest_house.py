@@ -139,11 +139,19 @@ def main():
     hs4, _c4 = e._bld_group()
     o = hs4[tgt[0]['idx']] + 16
     want = e.house_keys()['Russians']
-    chk(struct.unpack_from('<I', e.plain, o + 336)[0] == want
-        and struct.unpack_from('<I', e.plain, o + 544)[0] == want,
-        '改所属方：+336/+544 都变成苏俄键（%s → %s）' % (r['old_house_name'], r['house_name']))
-    chk(struct.unpack_from('<I', e.plain, o + 1344)[0] == r['house_idx'] == 8,
-        '改所属方：+1344 = %d（期望 8 = 苏俄）' % struct.unpack_from('<I', e.plain, o + 1344)[0])
+    chk(struct.unpack_from('<I', e.plain, o + 544)[0] == want,
+        '改所属方：当前归属 Owner（+544）变成苏俄键（%s → %s）' % (r['old_house_name'], r['house_name']))
+    # 2026-12-30 P1-5：+1344 源码为 WhoLastHurtMe（攻击/击杀归属），改归属不应写它；InitialOwner（+336）默认保持
+    _src_orig = SaveDoc(SRC, write_cache=False).plain
+    _src_o = next(x for x in SaveDoc(SRC, write_cache=False)._bld_group()[0]
+                  if struct.unpack_from('<I', _src_orig, x + 16)[0] == r['key']) + 16
+    chk(struct.unpack_from('<I', e.plain, o + 1344)[0] == struct.unpack_from('<I', _src_orig, _src_o + 1344)[0],
+        '改所属方：不动 WhoLastHurtMe（+1344 保持原值 %d）' % struct.unpack_from('<I', e.plain, o + 1344)[0])
+    chk(struct.unpack_from('<I', e.plain, o + 336)[0] == struct.unpack_from('<I', _src_orig, _src_o + 336)[0],
+        '改所属方：默认不动 InitialOwner（+336 保持原值）')
+    _bl_r = e.house_build_list('Russians')
+    chk(_bl_r is not None and r['key'] in e._house_stream_by_key('Russians')['_vals']['Buildings'],
+        '改所属方：新主 House->Buildings 向量已含该建筑自键')
     left = [b for b in e.buildings_of_house(None)
             if b['type'] == 'GAPOWR' and b['owner'] != want]
     chk(len(left) == 5, '只改了 1 座（其余 5 座仍是玩家）')

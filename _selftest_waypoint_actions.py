@@ -41,8 +41,12 @@ def chk(cond, msg, extra=None):
 
 
 print('== A. 清单本身 ==')
-WANT = (41, 48, 55, 80, 95, 107, 108, 109, 112, 125, 128)
-chk(tuple(SaveDoc.WAYPOINT_ACTIONS) == WANT, '11 个路径点行为，顺序固定',
+# 2026-12-30（P1-8）：在原 11 个基础上，按 ra2-decomp `taction.cpp` 各函数体实际读
+#   `EffectLocation`（this+68 ⇒ 帧 +0x58）补入 8/42/43/58/88/89/90/94/96/99/102/116；
+#   编辑器侧对它们同样是「显示可填路径点框、允许留空写 0」的宽松处理。
+WANT = (8, 41, 42, 43, 48, 55, 58, 80, 88, 89, 90, 94, 95, 96,
+        99, 102, 107, 108, 109, 112, 116, 125, 128)
+chk(tuple(SaveDoc.WAYPOINT_ACTIONS) == WANT, '路径点行为清单（源码 EffectLocation 核实，共 %d 个）' % len(WANT),
     SaveDoc.WAYPOINT_ACTIONS)
 chk(131 not in SaveDoc.WAYPOINT_ACTIONS, '131（闪烁帧数）不在清单里')
 chk(80 in SaveDoc.SPAWN_ACTIONS and 107 in SaveDoc.SPAWN_ACTIONS,
