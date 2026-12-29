@@ -53,7 +53,7 @@ for _ in range(30):
 app._set_doc(m.SaveDoc(SAV))
 for _ in range(20):
     app.update()
-app.nb.select(9)                          # 作战小队
+app.nb.select(8)                          # 作战小队（赠送建筑并入地图页后索引 9→8）
 for _ in range(10):
     app.update()
 

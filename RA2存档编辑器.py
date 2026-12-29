@@ -361,17 +361,21 @@ class App(tk.Tk, OverviewPage, HousesPage, TriggersPage, EventsPage, ActionsPage
         nb.add(self._tab_overview(nb), text='概览')
         nb.add(self._tab_houses(nb), text='所属方金钱')
         nb.add(self._tab_triggers(nb), text='触发')
-        nb.add(self._tab_events(nb), text='事件')
-        nb.add(self._tab_actions(nb), text='行为')
+        self._pg_events = self._tab_events(nb)
+        nb.add(self._pg_events, text='事件')
+        self._pg_actions = self._tab_actions(nb)
+        nb.add(self._pg_actions, text='行为')
         nb.add(self._tab_attach(nb), text='挂接')
-        nb.add(self._tab_mapview(nb), text='地图 · 选位')
-        nb.add(self._tab_gift(nb), text='赠送建筑')
+        # ★2026-12-30（玩家要求）：「赠送建筑」页合并进「地图 · 选位」页，独立页签移除。
+        #   同时把关键页签的 Frame 引用存下来：切页判断一律按引用比对，不再写死数字索引
+        #   （注意 NavRail 的「工具」分组标题在 idx==6，地图页仍留在索引 6，分组位置不变）。
+        self._pg_map = self._tab_mapview(nb)
+        nb.add(self._pg_map, text='地图 · 选位')
         nb.add(self._tab_search(nb), text='明文搜索')
         # ★2026-10-18 新增：AI 三大件（作战小队 / 特遣部队 / 动作脚本）—— 只读
         nb.add(self._tab_ai(nb), text='作战小队')
-        # ★2026-10-28 新增：武器 / 弹头（★新页一律**追加在末尾** ——
-        #   现有自检按固定索引取页（6=地图 7=赠送…），插在中间会把它们全打歪）
-        nb.add(self._tab_weapons(nb), text='武器 · 弹头')
+        self._pg_weapons = self._tab_weapons(nb)
+        nb.add(self._pg_weapons, text='武器 · 弹头')
         self.nb = nb
         nb.bind('<<NotebookTabChanged>>', self._on_tab_changed)
         nb.select(0)

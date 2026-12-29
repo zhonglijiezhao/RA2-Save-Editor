@@ -259,6 +259,11 @@ class SearchPage(object):
                             self._show_vera_readonly(msg[1])
                         else:
                             self._set_doc_async(msg[1])
+                elif kind == 'mv_bg':
+                    # ★2026-12-30：后台地图预加载完成（回主线程生成 PhotoImage 等 Tk 对象）
+                    self._mv_on_bg_ready(msg[1], msg[2], msg[3])
+                elif kind == 'mv_bg_err':
+                    self._mv_on_bg_err(msg[1], msg[2], msg[3])
                 elif kind == 'done':
                     self.pbar.stop()
                     self._saving = False
@@ -605,11 +610,11 @@ class SearchPage(object):
         self.refresh_attach()
 
     def _st_map(self):
-        """⑤ 地图页：只做"准备好"，**渲染推迟到切到那一页时**（§272 提速）。"""
+        """⑤ 地图页：先复位状态；真正的地图解析与 TMP 底图渲染放到开档完成后的后台线程。"""
         self._mv_reset(lazy=True)
 
     def _st_finish(self):
-        """⑥ 收尾：状态栏总结 + 延迟体检建造动画。"""
+        """⑥ 收尾：状态栏总结 + 延迟体检建造动画 + 后台预加载地图页。"""
         ms = getattr(self.doc, 'map_status', None)
         self.status.set('已载入 %s：%d 条记录 · %s' % (
             os.path.basename(self.doc.path), len(self.doc.records),
@@ -618,6 +623,12 @@ class SearchPage(object):
         self._refresh_title()                 # ★P1-5：标题栏显示文件名（刚载入时无 *）
         try:
             self.after(400, self._auto_scan_anim)
+        except Exception:
+            _swallow()
+        # ★2026-12-30（玩家：「在打开存档后 就后台加载地图选位的地图，而不是点了地图选位再加载」）：
+        #   开档 6 步全部走完后再起后台线程，避免跟开档分步抢 CPU / 缓存锁。
+        try:
+            self._mv_start_bg_load()
         except Exception:
             _swallow()
 

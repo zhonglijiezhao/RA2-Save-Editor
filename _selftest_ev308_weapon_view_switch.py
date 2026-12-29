@@ -47,7 +47,7 @@ for _ in range(20):
 app._set_doc(m.SaveDoc(SAV))
 for _ in range(20):
     app.update()
-app.nb.select(10)                      # 武器 · 弹头
+app.nb.select(9)                      # 武器 · 弹头
 for _ in range(10):
     app.update()
 

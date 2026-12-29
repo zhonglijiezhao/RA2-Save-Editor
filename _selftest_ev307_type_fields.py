@@ -158,7 +158,7 @@ for _ in range(20):
 app._set_doc(SaveDoc(SAV))
 for _ in range(20):
     app.update()
-app.nb.select(10)
+app.nb.select(9)
 app.update()
 app._wpn_mode.set('unit')
 app._wpn_switch()

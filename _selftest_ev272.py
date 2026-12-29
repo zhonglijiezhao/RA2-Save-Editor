@@ -15,7 +15,7 @@
 1. `_doc_steps()` 是 6 步；
 2. 同步 `_set_doc` 在懒渲染下 < 12 秒（原来 17.4）；
 3. 异步版真的分 6 步走完，状态栏依次出现 "1/6" … "6/6"，进度条最终复位；
-4. 开档后 `mv_deferred=True`、地图页**还没解析**；切到第 7 页后 `mv_deferred=False` 且画布有图元；
+4. 开档后 `mv_deferred=True`（后台预加载已启动、尚未上屏）；后台就绪后切到地图页直接上屏；
 5. `parse_map` 缓存命中（第二次 < 0.6s）且**返回浅拷贝**（改 size 不污染缓存）。
 """
 import io
@@ -104,20 +104,26 @@ chk(any('6/6' in s for s in hits), '出现「6/6」', hits[-1:])
 chk(any('已用' in s for s in hits), '★进度里带「已用 n 秒」（让人知道在动）', hits[:1])
 chk(any('总耗时' in s for s in seen), '结束时给出总耗时', seen[-1:])
 
-# ---------- 4) 切页补解析 ----------
-print('\n[4] 切到地图页才解析')
-chk(getattr(app, 'mv_deferred', False) is True, '切页前仍是「待解析」')
+# ---------- 4) 后台预加载后切页直接上屏（2026-12-30 新行为） ----------
+print('\n[4] 后台预加载完成后切页直接上屏')
+chk(getattr(app, 'mv_deferred', False) is True, '切页前仍是「未上屏」')
+_tbg = time.time()
+while time.time() - _tbg < 120:
+    app.update()
+    _bg = getattr(app, '_mv_bg', None)
+    if _bg and _bg.get('state') != 'loading':
+        break
+    time.sleep(0.05)
+chk(getattr(app, '_mv_bg', {}).get('state') == 'ready',
+    '★后台预加载已完成（state=ready）', getattr(app, '_mv_bg', None))
+chk(app.mv_state.get('img') is not None, '★切页前主线程已生成好底图 PhotoImage')
 t = time.time()
 app.nb.select(6)
 app.update()
 dt3 = time.time() - t
 n_items = len(app.mv_canvas.find_all())
-print('    切页耗时 %.2fs，画布图元 %d' % (dt3, n_items))
-# ★2026-12-26：地图页默认改成**真实地形（TMP）+ 单位/建筑/树石/覆盖物全显示** ⇒
-#   首次切页要整张 TMP 拼图 + 全部 SHP 烘焙（SAVE4823 全图 12002×6084：render ~8.7s +
-#   PhotoImage(PPM) ~0.6s + 读取 ~2s ≈ 12s；旧示意色块时代 <3 秒）。懒解析机制没变
-#   （开档不解析），阈值按真图现实放宽到 30 秒。
-chk(dt3 < 30.0, '★切页（含地图解析+真图全层渲染）< 30 秒（%.2fs）' % dt3, dt3)
+print('    切页耗时 %.3fs，画布图元 %d' % (dt3, n_items))
+chk(dt3 < 5.0, '★切页上屏 < 5 秒（不重新解析/渲染，%.3fs）' % dt3, dt3)
 chk(getattr(app, 'mv_deferred', False) is False, '★切页后标记清掉')
 chk(n_items > 0, '★画布真的画出来了（%d 个图元）' % n_items, n_items)
 chk(app.mv_state.get('mp') is not None, '地图对象已就绪')

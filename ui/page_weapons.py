@@ -914,7 +914,7 @@ class WeaponsPage(object):
         try:
             if not hasattr(self, 'tw'):
                 return
-            if self.nb.index(self.nb.select()) != 10:
+            if self.nb.select() != str(getattr(self, '_pg_weapons', '')):
                 return
             # ★§SOV15：停在「单位」视图时刷单位表，别只刷武器
             if getattr(self, '_wpn_mode', None) is not None \

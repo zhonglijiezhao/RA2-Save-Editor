@@ -964,30 +964,20 @@ class TriggersPage(object):
         try:
             # ★2026-10-27：用户切走 ⇒ 立刻作废后台元信息扫描（它每次要解压 12 个整档）
             self._scan_gen = getattr(self, '_scan_gen', 0) + 1
-            idx = self.nb.index(self.nb.select())
-            if idx == 3:                                # 事件页（第4个标签）
+            # ★2026-12-30：页签判断一律按 Frame 引用比对（赠送建筑页并入地图选位后，
+            #   后面的明文搜索/作战小队/武器页索引都前移了 1 位，写死数字必错）。
+            cur = self.nb.select()
+            if cur == str(getattr(self, '_pg_events', None)):       # 事件页
                 self._highlight_events_for_trigger()
-            elif idx == 4:                              # ★行为页（第5个标签）
+            elif cur == str(getattr(self, '_pg_actions', None)):    # 行为页
                 self._highlight_actions_for_trigger()
-            elif idx == 6:                              # 地图 / 选位页（第7个）
+            elif cur == str(getattr(self, '_pg_map', None)):        # 地图 / 选位页
                 # ★§290：切进来就把建筑/单位下拉填好（原来要点「↻」）
                 self._mv_ensure_types()
-                # ★§272：开档时为了快，地图是"延迟渲染"的 ⇒ 第一次切到本页才画
-                if getattr(self, 'mv_deferred', False):
-                    self.mv_deferred = False
-                    _p = getattr(self, '_mv_defer_path', None) \
-                        or (getattr(self, 'mv_state', None) or {}).get('path')
-                    try:
-                        # ★§285：_p 为空 = 没有 .MAP ⇒ 也要画（地形来自存档格对象）
-                        if _p:
-                            self.status.set('正在解析地图 %s …' % os.path.basename(_p))
-                        else:
-                            self.status.set('没有 .MAP：正在用存档格对象重建地形…')
-                        self.update_idletasks()
-                        self.mv_load(_p)
-                    except Exception:
-                        _swallow()
-            elif idx == 10:                             # ★2026-10-28 武器·弹头页（第 11 个）
+                # ★2026-12-30：开档后地图已在后台预加载 ⇒ 这里只做"上屏"（毫秒级），
+                #   若后台还没跑完则等它就绪自动上屏；后台没跑/失败才回退同步 mv_load。
+                self._mv_present_map()
+            elif cur == str(getattr(self, '_pg_weapons', None)):    # 武器·弹头页
                 # 懒加载：扫类型表要 ~230ms，开档时不做，第一次切进来才填
                 if not getattr(self, '_wpn_loaded', False):
                     self.refresh_weapons()

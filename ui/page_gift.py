@@ -122,70 +122,69 @@ def resolve_type_choice(text, entries):
 
 
 class GiftPage(object):
-    def _tab_gift(self, nb):
-        f = ttk.Frame(nb, padding=8)
-        _ph = ui_theme.page_header(f, '赠送建筑', '按模板批量添加建筑')
-        _ph.pack(fill='x', padx=2, pady=(2, 8))
-        _note, self._note_btn_gift = ui_theme.note_box(f, _ph)
-        self._note_box_gift = _note          # 折叠说明的容器（默认不 pack）
-        ttk.Label(_note, text='给玩家赠送一座建筑（2026-10-16 游戏内验收通过：**新开载入 ✅ / 游戏内重载 ✅**）。\n'
-                          '· 直接放好：立即出现在指定格子（记录 + 三张登记表全登 + 格子占用 + 实例 ID 唯一化）。\n'
-                          '· 就绪未落地：侧栏直接出现"就绪"图标，进游戏自己找位置放。\n'
-                          '　仅支持**可生产建筑（TechLevel≥1）**——建造场等不可生产类型会拒送，请用直接放好。\n'
-                          '· 档里没有的类型也能放（跨类型克隆：自动改类型键/美术尺寸/耐久，数据来自存档语料库）。\n'
-                          '★ 直接放好 = **进游戏播一遍建造动画，播完模型完整**（§188 定案，T16 实测）。\n'
-                          '· 高级「槽2 偏移」= 工厂反引槽 2 的 hex 值：**只有同一会话内的档**需要填；'
-                          '跨档一般留空（只写槽 1），具体待游戏验证。\n'
-                          '★ 改完会提示另存为新文件，进游戏前请先备份。',
-                  foreground=ui_theme.T['ink_2'], wraplength=700, justify='left').pack(anchor='w')
-        # ★§289：原来把「类型 / 刷新 / 两种模式 / 坐标 / 所属方」全塞一行（需 ~1010px
-        #   ⇒ 右半截被窗口裁掉）⇒ 拆成「类型＋所属方」「模式＋坐标」「动画＋高级」三行。
-        row = ttk.Frame(f)
-        row.pack(fill='x', pady=(8, 2))
-        ttk.Label(row, text='建筑类型：').pack(side='left')
-        self.gift_type = ttk.Combobox(row, width=24, state='readonly')
-        self.gift_type.pack(side='left', padx=(4, 0))
-        ttk.Button(row, text='刷新类型列表',
-                   command=self._gift_fill_types).pack(side='left', padx=(6, 0))
-        # ★2026-10-17：所属方（仅「直接放好」分支生效；就绪未落地固定为玩家阵营）
-        ttk.Label(row, text='所属方：').pack(side='left', padx=(16, 0))
-        self.gift_house = ttk.Combobox(row, width=14, state='readonly')
-        self.gift_house.pack(side='left', padx=(4, 0))
+    def _gift_build_into_map(self, b3, SUF='Surface.TFrame', LB='Surface.TLabel', MU='Muted.TLabel'):
+        """赠送建筑嵌入「地图 · 选位」页「放置」区（2026-12-30 玩家要求合并，去掉独立页签）。
 
-        row_mode = ttk.Frame(f)
-        row_mode.pack(fill='x', pady=(6, 2))
+        · 类型与所属方直接共用上面建筑行的 `mv_type` / `mv_house`（类型框支持手输 ID/中文名）；
+        · 「就绪未落地(侧栏)」：只写侧栏槽，不需要地图和落点，固定赠给当前玩家阵营；
+        · 「直接放好(到选中格)」：落在地图上当前点选的格子（`mv_state['sel']`）。
+        """
         self.gift_mode = tk.StringVar(value='ready')
-        ttk.Radiobutton(row_mode, text='就绪未落地（推荐）', variable=self.gift_mode,
-                        value='ready').pack(side='left')
-        ttk.Radiobutton(row_mode, text='直接放好 → 格', variable=self.gift_mode,
-                        value='placed').pack(side='left', padx=(16, 4))
-        ttk.Label(row_mode, text='X:').pack(side='left')
-        self.gift_x = ttk.Spinbox(row_mode, from_=0, to=999, width=5)
-        self.gift_x.pack(side='left', padx=(2, 0))
-        ttk.Label(row_mode, text='Y:').pack(side='left', padx=(8, 0))
-        self.gift_y = ttk.Spinbox(row_mode, from_=0, to=999, width=5)
-        self.gift_y.pack(side='left', padx=(2, 0))
-
-        row2 = ttk.Frame(f)
-        row2.pack(fill='x', pady=(2, 2))
-        # ★2026-10-22 §188 定案：带建造动画（配方含 6E4=0）⇒ 进游戏播一遍、播完模型完整。
         self.gift_buildup = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row2, text='带建造动画（进游戏播一遍，播完模型/炮塔完整）',
-                        variable=self.gift_buildup).pack(side='left')
-        ttk.Label(row2, text='高级：槽2 偏移(hex)').pack(side='left', padx=(16, 0))
-        self.gift_slot2 = ttk.Entry(row2, width=12)
-        self.gift_slot2.pack(side='left', padx=(4, 0))
-        row3 = ttk.Frame(f)
-        row3.pack(fill='x', pady=(6, 2))
-        ttk.Button(row3, text='🎁 赠送并另存为…', command=self._gift_do).pack(side='left')
-        self.gift_out = tk.Text(f, height=9, bg=ui_theme.MAP['terminal'], fg=ui_theme.MAP['terminal_text'],
-                                insertbackground=ui_theme.MAP['terminal_text'])
-        self.gift_out.pack(fill='both', expand=True, pady=(6, 0))
-        return f
+        self.gift_type = None           # 兼容旧代码 `if self.gift_type` 判断；类型统一走 mv_type
+        self.gift_house = None
+
+        row = ttk.Frame(b3, style=SUF)
+        row.pack(fill='x', pady=(4, 0))
+        ttk.Label(row, text='赠送', style=LB).pack(side='left')
+        ttk.Radiobutton(row, text='就绪未落地(侧栏)', variable=self.gift_mode,
+                        value='ready').pack(side='left', padx=(5, 0))
+        ttk.Radiobutton(row, text='直接放好(到选中格)', variable=self.gift_mode,
+                        value='placed').pack(side='left', padx=(4, 0))
+        ttk.Button(row, text='🎁 赠送并另存为…', command=self._gift_do).pack(side='left', padx=(6, 0))
+
+        _mbg = ttk.Menubutton(row, text='赠送设置 ▾', style='Ghost.TButton')
+        _mg = tk.Menu(_mbg, tearoff=0)
+        _mbg['menu'] = _mg
+        _mg.add_checkbutton(label='带建造动画（进游戏播一遍，播完模型/炮塔完整）',
+                            variable=self.gift_buildup)
+        _mg.add_command(label='高级：槽2 偏移(hex)…', command=self._gift_ask_slot2)
+        _mbg.pack(side='right', padx=(5, 0))
+
+        inline_g = ttk.Frame(row, style=SUF)
+        self._mv_gift_inline = inline_g
+        ttk.Checkbutton(inline_g, text='带建造动画', variable=self.gift_buildup,
+                        style='Surface.TCheckbutton').pack(side='left', padx=(0, 4))
+        ttk.Label(inline_g, text='槽2(hex)', style=MU).pack(side='left', padx=(4, 2))
+        self.gift_slot2 = ttk.Entry(inline_g, width=8)
+        self.gift_slot2.pack(side='left', padx=(0, 2))
+        self._mv_attach_tip(self.gift_slot2,
+                            '高级：槽2 偏移（hex）。只有同一会话内的档需要填；跨档一般留空。')
+        self._mv_inline_gift_on = None
+        self._mv_attach_tip(row.winfo_children()[2],
+                            '类型 / 所属方共用上方建筑行。\n'
+                            '· 就绪未落地：在侧栏生成「就绪」图标（仅支持 TechLevel≥1 可生产建筑）。\n'
+                            '· 直接放好：放到地图上点选的格子，进游戏播一遍建造动画后模型完整。')
+
+    def _gift_ask_slot2(self):
+        import tkinter.simpledialog as _sd
+        s = _sd.askstring('槽2 偏移(hex)',
+                          '输入槽2 偏移（十六进制，不带 0x 也行），留空表示不写：',
+                          initialvalue=self.gift_slot2.get(), parent=self)
+        if s is not None:
+            self.gift_slot2.delete(0, 'end')
+            self.gift_slot2.insert(0, s.strip())
 
     def _gift_log(self, s):
-        self.gift_out.insert('end', s + '\n')
-        self.gift_out.see('end')
+        w = getattr(self, 'gift_out', None)
+        if w is None:
+            return
+        try:
+            if w.winfo_exists():
+                w.insert('end', s + '\n')
+                w.see('end')
+        except Exception:
+            _swallow()
 
     def _adj_buildings(self, cell, radius=2):
         """cell 周围 radius 格内的已建建筑数；0 ⇒ 很可能是水/坡（行为125 会被引擎静默拒绝）。"""
@@ -224,9 +223,6 @@ class GiftPage(object):
         try:
             vals = self._bld_type_values()
             self.mv_type['values'] = vals
-            # 赠送建筑页用同一个列表（那边也就不用先点「刷新类型列表」）
-            if not self.gift_type.cget('values'):
-                self.gift_type['values'] = vals
             try:
                 self.mv_unit['values'] = self._unit_type_names()
             except Exception:
@@ -248,7 +244,6 @@ class GiftPage(object):
             messagebox.showerror('失败', str(e))
             return
         vals = self._bld_type_values()
-        self.gift_type['values'] = vals
         self.mv_type['values'] = vals
         try:
             self.mv_unit['values'] = self._unit_type_names()
@@ -1947,15 +1942,31 @@ class GiftPage(object):
                  % (r['note'], r['count']))
 
     def _gift_do(self):
+        """赠送建筑（已并入地图选位页）：类型/所属方取上方建筑行，直接放好取地图选中格。"""
         if not self.doc:
             messagebox.showwarning('提示', '请先打开一个存档')
             return
-        sel = self.gift_type.get()
-        if not sel:
-            messagebox.showwarning('提示', '请先刷新并选择建筑类型')
-            return
-        tname = sel.split('（')[0].strip()
         mode = self.gift_mode.get()
+        st = getattr(self, 'mv_state', None) or {}
+        cx = cy = None
+        if mode == 'placed':
+            sel = st.get('sel')
+            if not sel:
+                messagebox.showwarning(
+                    '提示',
+                    '还没在地图上点选落点格子。\n\n'
+                    '请在右侧地图上点一下要放建筑的那一格，再点「赠送」。\n'
+                    '（如果只想在侧栏生成「就绪」图标、进游戏自己选位置放，请选「就绪未落地」。）')
+                return
+            cx, cy = int(sel[0]), int(sel[1])
+            lim = self.doc.coord_limit()
+            if not (0 <= cx < lim[0] and 0 <= cy < lim[1]):
+                messagebox.showerror('失败', '格子超出地图范围（0..%d / 0..%d）'
+                                     % (lim[0] - 1, lim[1] - 1))
+                return
+        tname = self._picked_place_type('bld')
+        if not tname:
+            return
         slot2 = None
         s2 = self.gift_slot2.get().strip()
         if s2:
@@ -1969,26 +1980,37 @@ class GiftPage(object):
         try:
             if mode == 'ready':
                 self._gift_log('ℹ 「就绪未落地」的侧栏槽属于**当前玩家** ⇒ 固定赠给玩家阵营'
-                               '（想给别的阵营就用「直接放好」分支）。')
+                               '（想给别的阵营就用「直接放好」模式）。')
                 info = self.doc.gift_ready_building(tname, slot2_off=slot2)
             else:
-                try:
-                    cx, cy = int(self.gift_x.get()), int(self.gift_y.get())
-                except ValueError:
-                    raise RuntimeError('格子坐标不是数字')
-                lim = self.doc.coord_limit()
-                if not (0 <= cx < lim[0] and 0 <= cy < lim[1]):
-                    raise RuntimeError('格子超出地图范围（0..%d / 0..%d）' % (lim[0] - 1, lim[1] - 1))
-                info = self.doc.add_placed_building(tname, cx, cy,
-                                                    house=self._picked_house('gift_house'),
-                                                    require_free=True,
-                                                    comp_mode='zero', new_state=True,
-                                                    buildup=bool(self.gift_buildup.get()))
+                info = self.doc.add_placed_building(
+                    tname, cx, cy,
+                    house=self._picked_house('mv_house'),
+                    require_free=True,
+                    comp_mode='zero', new_state=True,
+                    buildup=bool(self.gift_buildup.get()))
         except Exception as e:
             self.status.set('赠送失败')
             messagebox.showerror('赠送失败', str(e))
             return
         self._gift_log('[%s] %s：%s' % (info['mode'], tname, info))
+        if mode == 'placed' and st.get('ok'):
+            # 直接放好 ⇒ 新建筑立即写进记录，重绘地图层让玩家马上看见
+            try:
+                st['blds'] = self.doc.buildings()
+                st['gdata'] = None
+                self.mv_render()
+            except Exception:
+                _swallow()
+        if mode == 'placed':
+            msg = ('✅ 已赠送（直接放好）%s @(%d,%d)，所属方 %s —— 读档后会播一遍建造动画再显示完成图。'
+                   % (tname, cx, cy, info.get('house_name') or self._picked_house('mv_house') or '?'))
+        else:
+            msg = ('✅ 已赠送「%s」到侧栏（就绪未落地）—— 进游戏点右侧就绪图标选位置放置即可。' % tname)
+        try:
+            self.mv_info.config(text=msg + '（请确认无误后另存为新文件）')
+        except Exception:
+            _swallow()
         base = os.path.splitext(os.path.basename(self.doc.path))[0]
         sug = (base[:8] + '_送' + tname)[:16]
         p = filedialog.asksaveasfilename(

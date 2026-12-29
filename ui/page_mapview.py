@@ -36,6 +36,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 import ui_theme
@@ -106,6 +107,15 @@ class MapViewPage(object):
                        '用「修成完成态 / 扫描卡住 / 补齐动画」修。\n'
                        '图例：红 = 该格已被占 ｜ 深红细线 = 与邻格有高度差（悬崖/斜坡）'
                        '｜ 暗色 = 地图外（边界填充格）。',
+                  foreground=ui_theme.T['ink_2'], wraplength=700, justify='left').pack(anchor='w', pady=(4, 0))
+        ttk.Label(_note,
+                  text='赠送建筑（原「赠送建筑」页已并入本页「放置」区「赠送」行）：类型/所属方共用建筑行。\n'
+                       '· 就绪未落地(侧栏)：侧栏出现「就绪」图标，进游戏自己选位置放；仅支持 TechLevel≥1 可生产建筑'
+                       '（建造场等不可生产类型请用「直接放好」），固定赠给当前玩家阵营。\n'
+                       '· 直接放好(到选中格)：立即写进当前地图上点选的格子（含三张登记表与格子占用），所属方取建筑行下拉；'
+                       '勾「带建造动画」时进游戏播一遍（1~2 秒）后模型/炮塔完整。\n'
+                       '· 高级「槽2(hex)」：工厂反引槽 2 偏移，只有同一会话内的档需要填，跨档一般留空。\n'
+                       '★ 开档后地图会在后台自动预加载；改完会提示另存为新文件，进游戏前请先备份。',
                   foreground=ui_theme.T['ink_2'], wraplength=700, justify='left').pack(anchor='w', pady=(4, 0))
         # ★§289：原来 7 行散控件（30+ 个控件挤一页，多个按钮被窗口右缘切掉）
         #   ⇒ 四张「横条式分区」：地图 / 视图 / 放置 / 选中格。
@@ -399,10 +409,15 @@ class MapViewPage(object):
             _b.pack(side='left', padx=(0, 4))
             self._mv_attach_tip(_b, _tip_txt)
 
+        # ★2026-12-30（玩家要求）：原「赠送建筑」页并入本页「放置」区，共用上方建筑类型/所属方。
+        self._gift_build_into_map(b3, SUF, LB, MU)
+
         # 自适应展开/收起（右侧空白够宽就平铺，不够宽才收进二级菜单）
         self._mv_inline_mode_on = None
         self._mv_inline_more_on = None
-        for _row in (self._mv_mode_inline.master, self._mv_more_inline.master):
+        self._mv_inline_gift_on = None
+        for _row in (self._mv_mode_inline.master, self._mv_more_inline.master,
+                     self._mv_gift_inline.master):
             _row.bind('<Configure>', self._mv_reflow_actions, add='+')
         self.after_idle(self._mv_reflow_actions)
 
@@ -465,11 +480,27 @@ class MapViewPage(object):
         self.mv_power_lbl = ttk.Label(f, text='', style=MU, anchor='w',
                                       justify='left', wraplength=700)
         self.mv_power_lbl.pack(anchor='w', pady=(2, 0))
+
+        # ★2026-12-30：原赠送页的黑色日志框搬到这里（放/刷/赠送/改所属方等都会写它），
+        #   收进默认折叠的「操作日志」面板，不占画布高度；_gift_log 等老方法照旧用 self.gift_out。
+        _pl, _pb, _pt = ui_theme.collapse_panel(
+            f, '操作日志', '放置 / 赠送 / 改所属方 / 动画修复记录')
+        _pl.pack(fill='x', pady=(2, 0))
+        self.gift_out = tk.Text(_pb, height=7, bg=ui_theme.MAP['terminal'],
+                                fg=ui_theme.MAP['terminal_text'],
+                                insertbackground=ui_theme.MAP['terminal_text'])
+        self.gift_out.pack(fill='both', expand=True, pady=(2, 0))
+
         self.mv_state = {'mp': None, 'ok': False, 'scale': 1, 'img': None,
                          'blds': [], 'occ': {}, 'sel': None, 'path': None,
                          'gdata': None, 'wpdata': None, 'udata': None, 'bdata': None,
                          'marks': None, 'canv': None, 'last_disp': None,
                          'ortho': None, 'size0': None}
+        # 后台地图预加载状态（线程只把结果塞进 self.q，一切 mv_state/Tk 写入都在主线程）
+        self._mv_bg = None
+        self._mv_bg_gen = 0
+        self._mv_vfs_lock = threading.Lock()
+        self._mv_present_ticket = 0
         return f
 
     def _mv_reset(self, lazy=False):
@@ -482,8 +513,12 @@ class MapViewPage(object):
         self._mv_types_loaded = False
         self._mv_l_press = None
         self._mv_fp_memo = None          # 换档/换 mod ⇒ 地基尺寸缓存作废
+        # ★换档/复位 ⇒ 作废还在跑的后台预加载与等待轮询
+        self._mv_bg_gen = getattr(self, '_mv_bg_gen', 0) + 1
+        self._mv_bg = None
+        self._mv_present_ticket = getattr(self, '_mv_present_ticket', 0) + 1
         try:
-            if self.nb.index(self.nb.select()) == 6:
+            if self._on_map_tab():
                 self.after_idle(self._mv_ensure_types)
         except Exception:
             _swallow()
@@ -529,6 +564,378 @@ class MapViewPage(object):
                                foreground=ui_theme.T['muted'])
             if self.doc:
                 self.mv_fit()          # 无地图 ⇒ 画坐标网格
+
+    # ====================================================================== #
+    #  ★2026-12-30 开档后后台预加载地图
+    #    （玩家：「在打开存档后 就后台加载地图选位的地图，而不是点了地图选位再加载」）
+    #    原则：
+    #      ① 后台 daemon 线程只做纯 Python 计算（读 doc / MIX / TMP / SHP、render_true_map），
+    #         **绝不触碰任何 Tk 控件或 Variable**，也**不写 self.mv_state**；
+    #      ② 算完把数据包塞进常驻队列 `self.q`，由 `_poll()` 在主线程消费：
+    #         生成 PhotoImage（PPM 法 ~0.5s）并填好 mv_state；
+    #      ③ 玩家若已在地图页 ⇒ 立刻贴上画布；还没切过去 ⇒ 切页时直接贴图（0 解析 0 重算）；
+    #      ④ 若玩家比后台快先切到了地图页 ⇒ 提示并轮询等后台好了自动上屏；
+    #         后台若失败 ⇒ 回退原来的切页同步 mv_load（与旧版行为一致）。
+    # ====================================================================== #
+    def _on_map_tab(self):
+        try:
+            return self.nb.select() == str(getattr(self, '_pg_map', ''))
+        except Exception:
+            return False
+
+    def _mv_start_bg_load(self):
+        """开档步骤全部走完后调用（主线程）：收集 UI 参数快照并启动后台地图预加载线程。"""
+        if not self.doc or getattr(self.doc, 'is_vera', False):
+            return
+        st = getattr(self, 'mv_state', None)
+        if st is None or not hasattr(self, 'q'):
+            return
+        doc = self.doc
+        self._mv_bg_gen = getattr(self, '_mv_bg_gen', 0) + 1
+        gen = self._mv_bg_gen
+        self._mv_present_ticket = getattr(self, '_mv_present_ticket', 0) + 1
+        self.mv_deferred = True
+        p = getattr(getattr(doc, '_map', None), 'path', None) or st.get('path')
+        if p and not os.path.exists(str(p)):
+            p = None
+        st['path'] = p
+        try:
+            params = {
+                'gdir': (self.game_dir.get() or '').strip() if hasattr(self, 'game_dir') else '',
+                'mode': self._mv_terr_mode(),
+                'theater_var': self.mv_theater_var.get() if hasattr(self, 'mv_theater_var') else 'TEMPERATE',
+                'mv_theater': getattr(self, 'mv_theater', None),
+                'theater_manual': bool(getattr(self, 'mv_theater_manual', False)),
+                'draw_ovl': bool(self.mv_ovl.get()) if hasattr(self, 'mv_ovl') else True,
+                'draw_tree': self._mv_tree_on(),
+                'want_u': bool(self.mv_units.get()) if hasattr(self, 'mv_units') else True,
+                'want_true': bool(self.mv_true.get()) if hasattr(self, 'mv_true') else True,
+            }
+        except Exception:
+            params = {'gdir': '', 'mode': 'save', 'theater_var': 'TEMPERATE',
+                      'mv_theater': None, 'theater_manual': False,
+                      'draw_ovl': True, 'draw_tree': True, 'want_u': True, 'want_true': True}
+        self._mv_bg = {'gen': gen, 'doc': doc, 'state': 'loading', 'err': None}
+        self.mv_lbl.config(
+            text=('后台正在准备地图…' if not p else '%s（后台预加载中…）' % os.path.basename(p)),
+            foreground=ui_theme.T['muted'])
+
+        def _run():
+            self._mv_bg_worker(gen, doc, p, len(doc.plain), params)
+
+        threading.Thread(target=_run, name='mv-bg-preload', daemon=True).start()
+
+    def _mv_bg_worker(self, gen, doc, path, plain_len, params):
+        """后台线程主体：**纯 Python 计算，不碰 Tk / 不改 self.mv_state**。"""
+        try:
+            # Windows 下把本线程 OS 优先级调低一档，尽量少抢 Tk 主线程响应（失败忽略）
+            if sys.platform.startswith('win'):
+                try:
+                    import ctypes
+                    _h = ctypes.windll.kernel32.GetCurrentThread()
+                    ctypes.windll.kernel32.SetThreadPriority(_h, -1)  # THREAD_PRIORITY_BELOW_NORMAL
+                except Exception:
+                    pass
+
+            import map_render as mr
+            import tile_render as tr
+            gdir = params['gdir']
+            vfs = None
+            with self._mv_vfs_lock:
+                vfs = self._mv_tm_vfs(gdir) if gdir else None
+
+            theater = None
+            if path:
+                try:
+                    theater = mr.parse_map_theater(path)
+                    if theater is None:
+                        theater = mr.parse_map(path).get('theater')
+                except Exception:
+                    theater = None
+            theater_infer = None
+            if not theater and not params['theater_manual']:
+                try:
+                    _sv0 = doc.terrain_from_save(None)
+                    _tiles = {v[0] for v in (_sv0.get('terrain') or {}).values()}
+                    _name, _sc = tr.infer_theater(gdir, _tiles, vfs=vfs)
+                    if _name:
+                        theater = _name
+                        theater_infer = _name
+                except Exception:
+                    theater_infer = None
+            if not theater:
+                theater = params['mv_theater'] or params['theater_var'] or 'TEMPERATE'
+
+            mode = params['mode']
+            if path:
+                try:
+                    mt = doc.map_match(path)
+                except Exception as e:
+                    mt = {'ok': False, 'msg': '匹配校验没跑通（不影响使用）：%s' % e}
+            else:
+                mt = {'ok': False, 'msg': '无 .MAP（地形取自存档）'}
+
+            mp = None
+            src = mode
+            filled = 0
+            map_err = None if path else '没有 .MAP 文件'
+            if mode != 'save' and path:
+                try:
+                    mp = mr.parse_map(path)
+                except Exception as e:
+                    mp = None
+                    map_err = str(e)
+            if mp is not None and mode == 'merge':
+                try:
+                    _sv = doc.terrain_from_save(theater)
+                except Exception:
+                    _sv = None
+                if _sv:
+                    _trm = dict(mp['terrain'])
+                    for _xy, _v in _sv['terrain'].items():
+                        if _xy not in _trm:
+                            _trm[_xy] = _v
+                            filled += 1
+                    mp = dict(mp)
+                    mp['terrain'] = _trm
+                    mp['size'] = (max(mp['size'][0], _sv['size'][0]),
+                                  max(mp['size'][1], _sv['size'][1]))
+                    mp['has_terrain'] = True
+            if mp is None:
+                mp = doc.terrain_from_save(theater)
+                src = 'save'
+            else:
+                mp = dict(mp)
+            mp['theater'] = theater
+            blds = doc.buildings()
+            mp_sz = mp['size']
+            cl = doc.coord_limit()
+            mp['size'] = mr.canvas_size(mp, blds)
+            mp['size'] = (max(mp['size'][0], min(cl[0], 2 * mp_sz[0])),
+                          max(mp['size'][1], min(cl[1], 2 * mp_sz[1])))
+
+            # 建筑/单位行（与 _mv_blds / _mv_unit_rows 同结构，但不写共享缓存）
+            gk = {}
+            for _ in range(40):
+                try:
+                    gk = dict(doc.house_keys() or {})
+                except Exception:
+                    gk = {}
+                if gk or not getattr(doc, '_house_keys_busy', False):
+                    break
+                time.sleep(0.05)
+            bdata = []
+            for b in blds:
+                x, y = b.get('x'), b.get('y')
+                if x is None or y is None:
+                    continue
+                h = b.get('house')
+                if isinstance(h, int) or (isinstance(h, str) and h.isdigit()):
+                    try:
+                        h = gk.get(int(h), str(h))
+                    except (TypeError, ValueError):
+                        h = str(h)
+                bdata.append({'x': int(x), 'y': int(y),
+                              'type': str(b.get('type') or '?'), 'house': str(h or '')})
+            udata = []
+            if params['want_true'] and params['want_u']:
+                try:
+                    for r in (doc.unit_records() or []):
+                        x, y = r.get('x'), r.get('y')
+                        if x is None or y is None:
+                            continue
+                        try:
+                            facing = int(r.get('facing') or 0) & 0xFFFF
+                        except (TypeError, ValueError):
+                            facing = 0
+                        udata.append({'x': int(x), 'y': int(y),
+                                      'type': str(r.get('type') or '?'),
+                                      'house': str(r.get('house') or ''),
+                                      'class': str(r.get('class') or ''),
+                                      'facing': facing})
+                except Exception:
+                    udata = []
+            ovl = None
+            trees = None
+            try:
+                if params['want_true'] and params['draw_ovl']:
+                    oc = doc.overlay_cells() or {}
+                    if oc:
+                        od = doc.overlay_data_cells() or {}
+                        ovl = {xy: (t, od.get(xy, 0)) for xy, t in oc.items()}
+            except Exception:
+                ovl = None
+            try:
+                if params['want_true'] and params['draw_tree']:
+                    trees = [(t.get('x'), t.get('y'), t.get('type'))
+                             for t in (doc.terrain_objects() or [])]
+            except Exception:
+                trees = None
+
+            pack = {
+                'plain_len': plain_len, 'path': path, 'theater': theater,
+                'theater_infer': theater_infer, 'mt': mt, 'mp': mp, 'blds': blds,
+                'src': src, 'filled': filled, 'map_err': map_err,
+                'occ': mr.occupancy(blds), 'size0': mr.canvas_size(mp, blds),
+                'udata': udata, 'bdata': bdata,
+            }
+            if params['want_true'] and gdir:
+                try:
+                    w, h, buf, meta = tr.render_true_map(
+                        gdir, path or '', vfs=vfs, scale=1, use_level=True, mp=mp,
+                        overlays=ovl, terrain_objs=trees,
+                        draw_overlays=params['draw_ovl'], draw_trees=params['draw_tree'],
+                        units=udata if params['want_u'] else None,
+                        buildings=bdata if params['want_u'] else None,
+                        draw_entities=params['want_u'])
+                    pack.update({'w': w, 'h': h, 'buf': buf, 'meta': meta})
+                except Exception as _etm:
+                    pack['tm_err'] = str(_etm)
+            if getattr(self, '_mv_bg_gen', 0) != gen:
+                return          # 已被换档/手动选图作废，不再发结果
+            self.q.put(('mv_bg', gen, doc, pack))
+        except Exception as e:
+            try:
+                self.q.put(('mv_bg_err', gen, doc, str(e)))
+            except Exception:
+                _swallow()
+
+    def _mv_on_bg_ready(self, gen, doc, pack):
+        """主线程（`_poll` 收到 `('mv_bg', ...)`）：应用数据并生成 PhotoImage。"""
+        bg = getattr(self, '_mv_bg', None)
+        if (bg is None or bg.get('gen') != gen or bg.get('state') != 'loading'
+                or doc is not self.doc or gen != getattr(self, '_mv_bg_gen', -1)):
+            return
+        # 后台计算期间如果玩家在主线程改过档（明文长度变了），这份预渲染作废并重跑一轮
+        if len(doc.plain) != pack.get('plain_len'):
+            self._mv_start_bg_load()
+            return
+        st = self.mv_state
+        if st.get('path') != pack['path']:
+            self._mv_start_bg_load()
+            return
+        theater = pack['theater']
+        st.update({'mp': pack['mp'], 'ok': True, 'blds': pack['blds'],
+                   'occ': pack['occ'], 'size0': pack['size0'], 'src': pack['src'],
+                   'filled': pack['filled'], 'map_err': pack['map_err'],
+                   'udata': pack['udata'], 'bdata': pack['bdata'],
+                   'path': pack['path'], 'gdata': None, 'wpdata': None, 'marks': None,
+                   'canv': None, 'dims': None, 'img': None, 'tm': None, 'scale': 1})
+        self.mv_theater = theater
+        try:
+            self.mv_theater_var.set(theater)
+        except Exception:
+            _swallow()
+        st['theater_infer'] = pack.get('theater_infer')
+        if pack.get('theater_infer'):
+            self._mv_theater_infer = pack['theater_infer']
+
+        # 立即在主线程把底图像素做成 PhotoImage（~0.5s），随后释放大像素缓冲
+        if pack.get('buf') is not None:
+            try:
+                img = self._mv_photo_from_buf(pack['w'], pack['h'], pack['buf'])
+                st['img'] = img
+                st['tm'] = self._mv_tm_meta_dict(1, pack['w'], pack['h'], pack['meta'])
+            except Exception as e:
+                st['img'] = None
+                st['tm'] = None
+                pack['tm_err'] = str(e)
+            finally:
+                pack['buf'] = None
+
+        ok = bool(pack['mt'].get('ok')) and pack['src'] != 'save'
+        _nm = os.path.basename(pack['path']) if pack['path'] else '（无 .MAP）'
+        self.mv_lbl.config(text='%s%s' % (_nm, ' ✓' if ok else ' ⚠'),
+                           foreground=ui_theme.T['ok'] if ok else ui_theme.T['warn'])
+        self._map_full_text = '%s ｜ %s' % (_nm, pack['mt'].get('msg', ''))
+        self.mv_deferred = True
+        self._mv_bg = {'gen': gen, 'doc': doc, 'state': 'ready', 'err': None}
+        try:
+            self._refresh_unit_rule_label()
+        except Exception:
+            _swallow()
+        if self._on_map_tab():
+            self._mv_present_map()
+
+    def _mv_on_bg_err(self, gen, doc, err):
+        """主线程：后台整体失败（不弹窗，切页时自动回退原同步 mv_load）。"""
+        bg = getattr(self, '_mv_bg', None)
+        if bg is None or bg.get('gen') != gen or doc is not self.doc:
+            return
+        self._mv_bg = {'gen': gen, 'doc': doc, 'state': 'error', 'err': err}
+        try:
+            self.mv_lbl.config(text='地图后台预加载未成功（切到本页时自动加载）',
+                               foreground=ui_theme.T['warn'])
+        except Exception:
+            _swallow()
+        if self._on_map_tab():
+            self._mv_present_map()
+
+    def _mv_present_map(self):
+        """切到「地图 · 选位」页时把地图弄到画布上（已就绪 ⇒ 毫秒级；在算 ⇒ 等它自动好）。"""
+        st = getattr(self, 'mv_state', None)
+        if not st or not self.doc:
+            return
+        bg = getattr(self, '_mv_bg', None)
+        if (bg and bg.get('state') == 'ready' and bg.get('doc') is self.doc
+                and st.get('ok') and st.get('mp')):
+            self._mv_present_ticket = getattr(self, '_mv_present_ticket', 0) + 1
+            self.mv_deferred = False
+            bg['state'] = 'shown'
+            if st.get('img') is not None and st.get('tm'):
+                self._mv_blit_true_img(center=True)
+                self.status.set('%s（后台已预加载）' % os.path.basename(st['path'])
+                                if st.get('path') else '地形（后台已预加载）')
+            else:
+                # 底图像素没算成（如游戏目录为空）：地形已就绪，走正常渲染/色块回退即可
+                self.mv_render()
+            self.mv_info.config(text='点格子选位 → 上方「放置」选类型 → 放置；下方给出落位判定')
+            return
+        if bg and bg.get('state') == 'loading' and bg.get('doc') is self.doc:
+            self.mv_deferred = True
+            self.mv_lbl.config(text='后台正在准备地图…好了自动显示',
+                               foreground=ui_theme.T['warn'])
+            self.mv_info.config(text='地图正在后台加载（地形 + TMP 真图底图），不卡界面；加载完会自动显示在这里。')
+            self.status.set('后台正在准备地图…')
+            self._mv_present_ticket = getattr(self, '_mv_present_ticket', 0) + 1
+            t = self._mv_present_ticket
+            self.after(200, lambda: self._mv_present_wait(t, time.time() + 180))
+            return
+        # 已经贴好过（例如切走再切回来）：画面原样保留，不动
+        if (bg and bg.get('state') == 'shown' and bg.get('doc') is self.doc
+                and st.get('img') is not None and self.mv_canvas.find_all()):
+            self.mv_deferred = False
+            return
+        self._mv_present_fallback()
+
+    def _mv_present_wait(self, ticket, deadline):
+        if ticket != getattr(self, '_mv_present_ticket', -1):
+            return
+        if not self._on_map_tab():
+            return
+        bg = getattr(self, '_mv_bg', None)
+        if not bg or bg.get('state') != 'loading' or bg.get('doc') is not self.doc:
+            self._mv_present_map()
+            return
+        if time.time() > deadline:
+            self._mv_present_fallback()
+            return
+        self.after(250, lambda: self._mv_present_wait(ticket, deadline))
+
+    def _mv_present_fallback(self):
+        """兜底：回到旧版的同步 mv_load（后台未启动/失败/超时时使用）。"""
+        st = getattr(self, 'mv_state', None) or {}
+        self.mv_deferred = False
+        _p = getattr(self, '_mv_defer_path', None) or st.get('path')
+        try:
+            if _p:
+                self.status.set('正在解析地图 %s …' % os.path.basename(_p))
+            else:
+                self.status.set('没有 .MAP：正在用存档格对象重建地形…')
+            self.update_idletasks()
+            self.mv_load(_p)
+        except Exception:
+            _swallow()
 
     def _mv_ready_text(self):
         """一句话说明**这份档**能怎么放建筑（玩家一眼就知道哪种方式可用）。"""
@@ -588,6 +995,10 @@ class MapViewPage(object):
         """
         st = self.mv_state
         self._mv_cancel_render_job()        # 换图/换档：作废还没执行的缩放重绘
+        # ★前台主动加载地图（选图/自动匹配/切数据源/兜底）⇒ 作废后台预加载
+        self._mv_bg_gen = getattr(self, '_mv_bg_gen', 0) + 1
+        self._mv_bg = None
+        self._mv_present_ticket = getattr(self, '_mv_present_ticket', 0) + 1
         # ★§285：没有 .MAP（path 为空 / 文件不在了）也照样能画 —— 地形改用存档格对象。
         if path and not os.path.exists(str(path)):
             st['map_err'] = '地图文件不在了：%s' % os.path.basename(str(path))
@@ -883,7 +1294,8 @@ class MapViewPage(object):
         并留滞回区间防止临界宽度来回抖动。只在内联显隐状态变化时才改 pack。
         """
         for attr, key in (('_mv_mode_inline', '_mv_inline_mode_on'),
-                          ('_mv_more_inline', '_mv_inline_more_on')):
+                          ('_mv_more_inline', '_mv_inline_more_on'),
+                          ('_mv_gift_inline', '_mv_inline_gift_on')):
             inline = getattr(self, attr, None)
             if inline is None or not inline.winfo_exists():
                 continue
@@ -2391,9 +2803,34 @@ class MapViewPage(object):
             overlays=ovl, terrain_objs=trees,
             draw_overlays=draw_ovl, draw_trees=draw_tree,
             units=us_rows, buildings=bd_rows, draw_entities=want_u)
-        # ★2026-12-26（默认真图+全显示后切页渲染 12-17s）：PhotoImage 改走 **PPM 临时文件**
-        #   —— Tk 原生读 PPM（73MP 大图 0.5s）vs base64 PNG（to_png 2.2s + Tk 解码 3.2s）
-        #   实测省 ~4.7s；读入后即删文件。不支持/失败回退原 PNG 路径。
+        img = self._mv_photo_from_buf(w, h, buf)
+        if z > 1:
+            img = img.zoom(z, z)            # 放大交给 Tk（C 层，比 py 逐像素快）
+        st['img'] = img
+        st['tm'] = self._mv_tm_meta_dict(z, w, h, meta)
+        self._mv_blit_true_img(center=False)
+
+    @staticmethod
+    def _mv_tm_meta_dict(z, w, h, meta):
+        return {'zoom': z, 'offset': tuple(meta.get('offset') or (0, 0)),
+                'base': (w, h), 'px': (w * z, h * z),
+                'files': meta.get('files'), 'tiles': meta.get('tiles'),
+                'fill': meta.get('fill'), 'lv0': meta.get('lv0', 0),
+                'ovl': meta.get('ovl', 0), 'trees': meta.get('trees', 0),
+                'tanim': meta.get('tanim', 0),
+                'units': meta.get('units', 0), 'blds': meta.get('blds', 0),
+                'baux': meta.get('baux', 0), 'btur_vxl': meta.get('btur_vxl', 0),
+                'ufb': meta.get('ufb') or [], 'bfb': meta.get('bfb') or [],
+                'ovl_fb': meta.get('ovl_fallback') or [],
+                'tree_fb': meta.get('tree_fallback') or []}
+
+    def _mv_photo_from_buf(self, w, h, buf):
+        """把 RGB 像素字节流做成 tk.PhotoImage（**必须在主线程调用**）。
+
+        PPM 临时文件法：Tk 原生读 PPM（73MP 大图 ~0.5s）远快于 base64 PNG（压缩+解码 ~5s）。
+        """
+        import base64
+        import map_render as mr
         img = None
         try:
             import tempfile as _tf
@@ -2419,23 +2856,18 @@ class MapViewPage(object):
                 fp = os.path.join(tempfile.gettempdir(), '_ra2_mapview_true.png')
                 open(fp, 'wb').write(png)
                 img = tk.PhotoImage(file=fp)
-        if z > 1:
-            img = img.zoom(z, z)            # 放大交给 Tk（C 层，比 py 逐像素快）
-        st['img'] = img
-        st['tm'] = {'zoom': z, 'offset': tuple(meta.get('offset') or (0, 0)),
-                    'base': (w, h), 'px': (w * z, h * z),
-                    'files': meta.get('files'), 'tiles': meta.get('tiles'),
-                    'fill': meta.get('fill'), 'lv0': meta.get('lv0', 0),
-                    'ovl': meta.get('ovl', 0), 'trees': meta.get('trees', 0),
-                    'tanim': meta.get('tanim', 0),
-                    'units': meta.get('units', 0), 'blds': meta.get('blds', 0),
-                    'baux': meta.get('baux', 0), 'btur_vxl': meta.get('btur_vxl', 0),
-                    'ufb': meta.get('ufb') or [], 'bfb': meta.get('bfb') or [],
-                    'ovl_fb': meta.get('ovl_fallback') or [],
-                    'tree_fb': meta.get('tree_fallback') or []}
+        return img
+
+    def _mv_blit_true_img(self, center=False):
+        """把已生成的 `st['img']` 真图底图贴上画布并画叠加层（纯 Tk 画布操作，毫秒级）。"""
+        st = self.mv_state
+        tm = st.get('tm') or {}
+        w, h = tm.get('base') or (1, 1)
+        z = int(tm.get('zoom') or 1)
+        self._mv_cancel_render_job()
         c = self.mv_canvas
         c.delete('all')
-        c.create_image(0, 0, anchor='nw', image=img)
+        c.create_image(0, 0, anchor='nw', image=st['img'])
         c.configure(scrollregion=(0, 0, w * z, h * z))
         for fn in (self._mv_draw_waypoints, self._mv_draw_markers, self._mv_draw_terrain,
                    self._mv_draw_overlays, self._mv_draw_units):
@@ -2451,6 +2883,8 @@ class MapViewPage(object):
             self._mv_fill_wp_combo()
         except Exception:
             _swallow()
+        if center:
+            self._mv_tm_view_center_default()
 
     # ---- 真图模式的叠加层（坐标 = 菱形中心，单位像素；原版公式换这些） ----
     def _mv_tm_draw_waypoints(self, c):

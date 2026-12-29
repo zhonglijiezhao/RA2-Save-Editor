@@ -47,19 +47,19 @@ for _ in range(6):
 
 # ── ① 页数 / 索引稳定性 ────────────────────────────────────
 tabs = app.nb.tabs()
-ck(len(tabs) == 11, '共 11 页（实得 %d）' % len(tabs))
-# 老索引不能被挤歪（6=地图 7=赠送 8=搜索 9=作战小队）
+ck(len(tabs) == 10, '共 11 页（实得 %d）' % len(tabs))
+# ★2026-12-30：「赠送建筑」并入「地图 · 选位」⇒ 共 10 页，后续索引前移 1 位
 WANT = {0: '概览', 1: '所属方金钱', 2: '触发', 3: '事件', 4: '行为',
-        5: '挂接', 6: '地图 · 选位', 7: '赠送建筑', 8: '明文搜索', 9: '作战小队'}
+        5: '挂接', 6: '地图 · 选位', 7: '明文搜索', 8: '作战小队'}
 try:
     rail = app.nb
-    texts = [getattr(p, '_nav_text', None) for p in rail._pages]
+    texts = [rail._rows[i]['lab']['text'] for i in range(len(rail._pages))]
 except Exception:
     texts = []
 if all(texts):
     for i, want in WANT.items():
         ck(texts[i] == want, '第 %d 页仍是「%s」（实得「%s」）' % (i, want, texts[i]))
-    ck(texts[10] == '武器 · 弹头', '第 10 页（末尾）是「武器 · 弹头」')
+    ck(texts[9] == '武器 · 弹头', '第 9 页（末尾）是「武器 · 弹头」')
 else:
     print('  （取不到页名，跳过索引断言）')
 
@@ -79,7 +79,7 @@ ck(app.doc is not None, '存档已载入')
 ck(getattr(app, '_wpn_loaded', True) is False,
    '开档时**没有**立刻扫武器表（懒加载，省 230ms）')
 
-app.nb.select(10)
+app.nb.select(9)
 for _ in range(10):
     app.update()
 ck(getattr(app, '_wpn_loaded', False) is True, '切到武器页后自动填充')
@@ -189,7 +189,7 @@ for _ in range(4):
 app._set_doc(m.SaveDoc(SRC))
 ck(getattr(app, '_wpn_loaded', False) is False,
    '不在武器页时换档 ⇒ 不扫类型表（懒加载）')
-app.nb.select(10)
+app.nb.select(9)
 for _ in range(8):
     app.update()
 ck(getattr(app, '_wpn_loaded', False) is True, '切回武器页会填充')
