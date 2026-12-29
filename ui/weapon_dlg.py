@@ -16,6 +16,15 @@
   所以输入框带下拉候选 + 实时「存在/不存在」提示。
 """
 
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import tkinter as tk
 
 import vera_weapon
@@ -233,7 +242,7 @@ class WeaponDialog(tk.Toplevel):
             try:
                 self.on_change()
             except Exception:                             # noqa: BLE001
-                pass
+                _swallow()
 
     def _close(self):
         if self.on_close:

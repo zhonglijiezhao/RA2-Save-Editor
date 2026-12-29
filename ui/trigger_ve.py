@@ -26,6 +26,15 @@
     所以这个窗口**不落盘**，改坏了关掉重开就干净了。
 """
 
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import tkinter as tk
 
 import fa2_tables
@@ -436,7 +445,7 @@ def _meaning(ix, ptype, value):
             if v is not None:
                 return '路径点 %d（%s）' % (v, text)
     except (TypeError, ValueError):
-        pass
+        _swallow()
     return ''
 
 
@@ -488,7 +497,7 @@ class _ArgField(object):
         try:
             self.widget.bind('<<ComboboxSelected>>', lambda e: fn())
         except Exception:                                  # noqa: BLE001
-            pass
+            _swallow()
 
 
 def _help_box(parent, text, height=5):

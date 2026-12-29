@@ -6,6 +6,15 @@
   所以 `self.xxx` 照旧指向同一个 App 实例，行为零变化。
   边界 = 原来 `_tab_xxx()` 那整段（含它引用的私有辅助方法）。
 """
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import os
 import sys
 
@@ -117,7 +126,7 @@ class HousesPage(object):
             try:
                 self.hs_attr_lbl.config(text='读不到这一项：%s' % e)
             except Exception:
-                pass
+                _swallow()
             return
         try:
             self.hs_iq.set(str(a['iq']))
@@ -130,7 +139,7 @@ class HousesPage(object):
                      % (a['name'], a['iq'], a['tech'], a['credits'],
                         '玩家控制' if a['player_ctrl'] else 'AI 控制'))
         except Exception:
-            pass
+            _swallow()
 
     def apply_house_attr(self):
         """把控件上的四项写进选中所属方的 House 对象（范围校验在 core 里）。"""

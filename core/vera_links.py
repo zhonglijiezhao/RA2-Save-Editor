@@ -21,6 +21,15 @@ PassengerCargo { passengers: seq<u64>, passenger_sizes: seq<f64>, capacity: u32,
   这才是玩家真正需要的"放出来"。
 """
 
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import struct
 
 import vera_walk
@@ -350,7 +359,7 @@ def detach(sess, passenger, cell=None):
             if cur != 5:
                 patches.append((moff, struct.pack('<i', 5)))
     except Exception:                                  # noqa: BLE001
-        pass
+        _swallow()
     patches.append((fo['start'] + fo['rx'], struct.pack('<H', cell[0])))
     patches.append((fo['start'] + fo['ry'], struct.pack('<H', cell[1])))
     lvl = oc.terrain_level_at(sess, cell[0], cell[1])

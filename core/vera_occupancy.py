@@ -25,6 +25,15 @@
     全乱。所以任何"挪位/克隆/删除"之前，先能把这些账对上，再谈改。
 """
 
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import struct
 
 import vera_walk
@@ -310,7 +319,7 @@ def check(sess, objects=None):
                 known_ids.add(_st.unpack_from('<Q', sess.buf, o2)[0])
                 o2 = sess.walker._value(v2, o2 + 8, 1)
         except Exception:                                  # noqa: BLE001
-            pass
+            _swallow()
     for layer in range(5):
         try:
             d0, n, _et = _sub_tuple_seq(sess, 'display', layer)
@@ -2269,7 +2278,7 @@ def map_dims(sess):
             m = {n: (a, b, t) for n, a, b, t in f}
             W = struct.unpack_from('<i', sess.buf, m['base'][0])[0]
     except Exception:                                  # noqa: BLE001
-        pass
+        _swallow()
     try:
         off, _e, _t = sess.walker.resolve(['sim', 'map', 'overlay_grid'])
         if sess.buf[off]:
@@ -2277,7 +2286,7 @@ def map_dims(sess):
             m = {n: (a, b, t) for n, a, b, t in f}
             S = struct.unpack_from('<H', sess.buf, m['width'][0])[0]
     except Exception:                                  # noqa: BLE001
-        pass
+        _swallow()
     # ★权威来源：`session.map_width/map_height` 就是等距网格边长（SOV 实测 510×510，
     #   而地图文件是 `Size=0,0,110,400` —— 110+400=510 ✓）。
     #   有它就优先用它，`overlay_grid` 只当兜底。
@@ -2290,7 +2299,7 @@ def map_dims(sess):
         if 0 < mw < 4096 and mw == mh:
             S = mw
     except Exception:                                  # noqa: BLE001
-        pass
+        _swallow()
     if W and S and S > W:
         H = S - W
     return W, H, S

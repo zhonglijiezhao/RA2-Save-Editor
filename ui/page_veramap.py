@@ -15,6 +15,15 @@
   改变 `scale` 后重画，这样格子边界始终清晰（老地图页签也是这个做法）。
 """
 
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import base64
 import os
 import queue
@@ -186,7 +195,7 @@ class VeraMapPage(object):
                                             width=880, justify='left',
                                             text='地图渲染出错（把这段发给开发者）：\n\n' + msg[2])
         except queue.Empty:
-            pass
+            _swallow()
         except Exception as e:                              # noqa: BLE001
             self.lbl.config(text='消息异常：%s' % e, fg='#b91c1c')
         self.canvas.after(120, self._poll)
@@ -317,7 +326,7 @@ class VeraMapPage(object):
             self.canvas.xview_moveto(max(0.0, min(1.0, fx)))
             self.canvas.yview_moveto(max(0.0, min(1.0, fy)))
         except Exception:                                  # noqa: BLE001
-            pass
+            _swallow()
 
     def goto_xy(self):
         if not self.ready:
@@ -396,7 +405,7 @@ class VeraMapPage(object):
             try:
                 self.host.select_object(best)
             except Exception:                              # noqa: BLE001
-                pass
+                _swallow()
         else:
             self.picked = None
             self.canvas.delete('sel')

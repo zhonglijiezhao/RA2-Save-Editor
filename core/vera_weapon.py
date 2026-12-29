@@ -28,6 +28,15 @@
     改完 `_shift_cache()` 把缓存里的绝对偏移平移，免得为了一次改名重走 34MB（约 4.5s）。
 """
 
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import struct
 
 import vera_edit
@@ -289,7 +298,7 @@ def set_many(sess, changes, relax_rules=True):
         try:
             vera_edit.set_rules_hash(sess, 0)
         except Exception:                             # noqa: BLE001
-            pass                                      # 老信封没 rules_off 就别挡着改值
+            _swallow()                                      # 老信封没 rules_off 就别挡着改值
     return len(edits)
 
 

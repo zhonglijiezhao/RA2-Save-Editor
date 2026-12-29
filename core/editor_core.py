@@ -8783,7 +8783,7 @@ class SaveDoc(object):
                 if isinstance(t.get('x'), int) and isinstance(t.get('y'), int):
                     tree_cells.add((t['x'], t['y']))
         except Exception:
-            pass
+            _swallow()
         return {'co': co, 'bld_cells': bld_cells, 'unit_cells': unit_cells,
                 'tree_cells': tree_cells, 'ini_path': ini_path}
 
@@ -9984,7 +9984,7 @@ class SaveDoc(object):
             try:
                 self._invalidate_if_shifted()
             except Exception:
-                pass
+                _swallow()
         return removed
 
     def audit_swizzle_dangling(self):
@@ -15144,14 +15144,14 @@ class SaveDoc(object):
                 if _va and _va.get('size'):
                     _ox, _oy = int(_va['size'][0]) + 20, int(_va['size'][1]) + 20
             except Exception:
-                pass
+                _swallow()
             if _ox is None:
                 try:
                     _sz = self.map_size()
                     if _sz:
                         _ox, _oy = int(_sz[0]) + 20, int(_sz[1]) + 20
                 except Exception:
-                    pass
+                    _swallow()
             if _ox is None:
                 _ox, _oy = 450, 450
             orphan_cell = (min(480, max(16, _ox)), min(480, max(16, _oy)))

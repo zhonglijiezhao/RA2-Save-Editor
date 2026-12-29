@@ -12,6 +12,15 @@
 窗口不独占输入（玩家可以不关窗继续双击地图上的另一个建筑/单位，窗口会切到新的对象）。
 """
 
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import os
 import sys
 import tkinter as tk
@@ -41,7 +50,7 @@ class ObjectOptionsDialog(tk.Toplevel):
         try:
             self.transient(master)
         except Exception:
-            pass
+            _swallow()
         self.resizable(True, False)
         self.protocol('WM_DELETE_WINDOW', self._on_close)
         self.bind('<Escape>', lambda e: self._on_close())
@@ -242,7 +251,7 @@ class ObjectOptionsDialog(tk.Toplevel):
         try:
             self.app._refresh_title()
         except Exception:
-            pass
+            _swallow()
         try:
             msg = '；'.join(r['report']) if r['report'] else '数值无变化'
             self.app.status.set('✅ %s %s：%s（尚未保存）' % (
@@ -250,12 +259,12 @@ class ObjectOptionsDialog(tk.Toplevel):
                 ('(%d,%d)' % (opt['x'], opt['y'])) if opt['x'] is not None else '',
                 msg))
         except Exception:
-            pass
+            _swallow()
         try:
             if r['report']:
                 self.app._gift_log('[对象选项] %s %s' % (opt['type'], '；'.join(r['report'])))
         except Exception:
-            pass
+            _swallow()
         if r.get('warnings'):
             messagebox.showwarning('已写入，但有提示', '\n'.join(r['warnings']), parent=self)
 
@@ -271,7 +280,7 @@ class ObjectOptionsDialog(tk.Toplevel):
                 if mv_st.get('sel') and hasattr(self.app, 'mv_info'):
                     self.app.mv_info.config(text=self.app._mv_info_text(*mv_st['sel']))
         except Exception:
-            pass
+            _swallow()
         self._on_close()
 
     def _on_close(self):
@@ -280,7 +289,7 @@ class ObjectOptionsDialog(tk.Toplevel):
         try:
             self.destroy()
         except Exception:
-            pass
+            _swallow()
 
 
 def open_obj_options(app, kind, ref):

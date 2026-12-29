@@ -27,6 +27,15 @@
     默认**置为禁用** —— 复制品带着同样的事件，若立刻启用会重复触发。
 """
 
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import struct
 
 import vera_edit
@@ -455,7 +464,7 @@ def house_ids(sess):
             out[h['name'].lower()] = h['name_id']
             out[h['short'].lower()] = h['name_id']
     except Exception:                                      # noqa: BLE001
-        pass
+        _swallow()
     return out
 
 

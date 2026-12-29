@@ -700,7 +700,7 @@ class MapViewPage(object):
                     _h = ctypes.windll.kernel32.GetCurrentThread()
                     ctypes.windll.kernel32.SetThreadPriority(_h, -1)  # THREAD_PRIORITY_BELOW_NORMAL
                 except Exception:
-                    pass
+                    _swallow()
 
             import map_render as mr
             import tile_render as tr
@@ -1910,7 +1910,7 @@ class MapViewPage(object):
             try:
                 menu.grab_release()
             except Exception:
-                pass
+                _swallow()
 
     def _mv_on_marks(self):
         """勾选变化 ⇒ **只重画标记层**（不重绘整图：大图全量要 2 秒以上）。"""
@@ -4688,7 +4688,7 @@ class MapViewPage(object):
             try:
                 self._mv_after_move_refresh(sx, sy, render=True)
             except Exception:
-                pass
+                _swallow()
             messagebox.showerror('移动失败', '%s %s 移动到 (%d,%d) 失败：\n%s'
                                              % ('建筑' if kind == 'building' else '单位',
                                                 label, nx, ny, e))
@@ -4974,7 +4974,7 @@ class MapViewPage(object):
         try:
             self.mv_click(event)
         except Exception:
-            pass
+            _swallow()
         if not self.doc:
             return
         st = getattr(self, 'mv_state', None) or {}
@@ -4991,7 +4991,7 @@ class MapViewPage(object):
             try:
                 self.status.set('格 (%d,%d) 上没有建筑或单位' % (sel[0], sel[1]))
             except Exception:
-                pass
+                _swallow()
 
     def mv_backup(self):
         """一键备份当前存档（只复制、不删改；用户钦定：尺寸一致即认定同图 ⇒ 动手前先备份）"""

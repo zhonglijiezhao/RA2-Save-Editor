@@ -526,7 +526,7 @@ def collapse_panel(parent, label, hint=''):
                foreground=[('active', T['ink'])],
                bordercolor=[('active', T['line_soft'])])
     except Exception:
-        pass
+        _swallow()
 
     btn = ttk.Button(head, text='%s ▸' % label, style='Collapse.TButton')
     btn.pack(side='left')

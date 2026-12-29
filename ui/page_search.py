@@ -455,9 +455,9 @@ class SearchPage(object):
                         _ct.windll.kernel32.SetThreadPriority(
                             _ct.windll.kernel32.GetCurrentThread(), -1)
                     except Exception:
-                        pass
+                        _swallow()
             except Exception:
-                pass
+                _swallow()
             try:
                 doc = SaveDoc(path)
                 self.q.put(('loaded', doc))

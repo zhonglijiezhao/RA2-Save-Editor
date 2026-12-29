@@ -19,6 +19,15 @@
       否则宁可报错也不落盘 —— bincode 走错一处，游戏只会给一句"載入遊戲發生錯誤"；
     · 覆盖原档前先写 `.bak`。
 """
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import os
 import queue
 import threading
@@ -75,7 +84,7 @@ class VeraSaveWindow(tk.Toplevel):
             try:
                 self.iconbitmap(icon_path)
             except Exception:
-                pass
+                _swallow()
         self._start_parse()
         self.after(120, self._poll)
         self.protocol('WM_DELETE_WINDOW', self._on_close)
@@ -921,7 +930,7 @@ class VeraSaveWindow(tk.Toplevel):
                 import vera_map
                 vera_map.terrain_of(sess)
             except Exception:                            # noqa: BLE001
-                pass
+                _swallow()
         threading.Thread(target=work, daemon=True).start()
 
     def _poll(self):
@@ -942,7 +951,7 @@ class VeraSaveWindow(tk.Toplevel):
                     self._wpn_busy = False
                     self.lbl_wpn.config(text='武器表读不了：%s' % msg[1], fg='#b91c1c')
         except queue.Empty:
-            pass
+            _swallow()
         except Exception as e:                           # 单条坏消息不能让轮询停摆
             self.lbl_status.config(text='消息处理异常：%s' % e, fg='#b91c1c')
         self.after(120, self._poll)
@@ -976,7 +985,7 @@ class VeraSaveWindow(tk.Toplevel):
                 if key in self.var_va:
                     self.var_va[key].set(str(va.get(key, '')))
         except Exception:                                 # noqa: BLE001
-            pass
+            _swallow()
         if items:
             self.tree.selection_set(self.tree.get_children()[0])
             self._on_pick()
@@ -984,7 +993,7 @@ class VeraSaveWindow(tk.Toplevel):
         try:
             self._map.set_data(sess, objs)
         except Exception:                                 # noqa: BLE001
-            pass
+            _swallow()
 
     def _fill_tree(self):
         self.tree.delete(*self.tree.get_children())
@@ -1019,7 +1028,7 @@ class VeraSaveWindow(tk.Toplevel):
                 if hi.get().strip() and val > int(hi.get()):
                     return False
             except ValueError:
-                pass
+                _swallow()
         return True
 
     def _apply_filter(self):
@@ -1079,7 +1088,7 @@ class VeraSaveWindow(tk.Toplevel):
             import vera_weapon as vw
             vw._CACHE.clear()
         except Exception:                                 # noqa: BLE001
-            pass
+            _swallow()
         self.wpn_ready = False
         self._fill_tree()
         self._fill_objects(cats)
@@ -1088,7 +1097,7 @@ class VeraSaveWindow(tk.Toplevel):
         try:
             self._map.set_data(self.sess, self.objects, refresh=True)
         except Exception:                                 # noqa: BLE001
-            pass
+            _swallow()
         self.cmb_owner['values'] = [it['name'] for it in self.items]
         try:
             if self.tree_wpn.get_children():
@@ -1097,7 +1106,7 @@ class VeraSaveWindow(tk.Toplevel):
                 self.lbl_wpn.config(text='对象改过了，切回「武器表」会重新读类型表',
                                     fg='#b45309')
         except Exception:                                 # noqa: BLE001
-            pass
+            _swallow()
 
     # ---------------- 存档名 ----------------
     def _rename(self):
@@ -1462,7 +1471,7 @@ class VeraSaveWindow(tk.Toplevel):
                 self.tree_trig.selection_set(str(sub['index']))
                 self.tree_trig.see(str(sub['index']))
             except Exception:                             # noqa: BLE001
-                pass
+                _swallow()
         self.lbl_status.config(
             text='已新建标签 %s（触发 %s）：选中它点「编辑选中…」加事件；'
                  '空触发不会被轮询，加了事件保存时会自动登记；还没写盘'
@@ -1492,7 +1501,7 @@ class VeraSaveWindow(tk.Toplevel):
         try:
             win.geometry('+%d+%d' % (self.winfo_rootx() + 80, self.winfo_rooty() + 60))
         except Exception:
-            pass
+            _swallow()
 
     def _open_waypoints(self):
         """路径点表（`session.waypoints`，**存在存档里**，不是地图）。"""
@@ -1513,7 +1522,7 @@ class VeraSaveWindow(tk.Toplevel):
         try:
             win.geometry('+%d+%d' % (self.winfo_rootx() + 90, self.winfo_rooty() + 70))
         except Exception:
-            pass
+            _swallow()
 
     def _open_tags(self):
         """标签列表：改名字 / repeat / 设主触发（可以跨链，见 TagsDialog）。"""
@@ -1534,7 +1543,7 @@ class VeraSaveWindow(tk.Toplevel):
         try:
             win.geometry('+%d+%d' % (self.winfo_rootx() + 90, self.winfo_rooty() + 70))
         except Exception:
-            pass
+            _swallow()
 
     def _delete_trigger(self):
         """删除选中触发（定义/状态/顺序/挂接/链指针全收拾）。"""
@@ -1749,4 +1758,4 @@ class VeraSaveWindow(tk.Toplevel):
         try:
             self.destroy()
         except Exception:
-            pass
+            _swallow()

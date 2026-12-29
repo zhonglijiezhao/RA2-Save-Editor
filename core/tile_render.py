@@ -42,6 +42,15 @@
        （tile 0）画（`cell.cpp`：`ITType != ISOTILE_NONE ? ... : IsometricTileTypes[TILE_CLEAR]`）；
      · 绘制顺序 = 引擎序（`Tactical::Draw_Tiles`）：`rx+ry` 升序（屏幕行），同排 `rx` 升序。
 """
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import math
 import os
 import re
@@ -1732,7 +1741,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                             if dsrc.get('turretanimy') is not None and not out['turret_dy']:
                                 out['turret_dy'] = int(float(dsrc.get('turretanimy')))
                         except (TypeError, ValueError):
-                            pass
+                            _swallow()
                     # ★体素炮管（GTGCANBARL，巨炮「无炮管」缺的这层）：vera20k
                     #   `building_voxel_pair_names`：TurretAnim 名第 4 位之后含 `TUR`
                     #   ⇒ 炮管名 = 该 `TUR` 前的串 + `BARL`（GTGCANTUR → GTGCANBARL）；

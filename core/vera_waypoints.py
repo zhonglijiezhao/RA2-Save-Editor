@@ -12,6 +12,15 @@
    所以改坐标之后，用它的动作/小队自动跟着变 —— 不需要再改别处。
 """
 
+try:
+    from diag import swallow as _swallow
+except Exception:
+    try:
+        from core.diag import swallow as _swallow
+    except Exception:
+        def _swallow(*a, **k):
+            pass
+
 import struct
 
 import vera_walk
@@ -110,14 +119,14 @@ def users_of(sess, wid):
                 if a.get('waypoint') == wid:
                     out.append(('动作', '%s 的动作 #%d（%s）' % (t['id'], j, a['name'])))
     except Exception:                                   # noqa: BLE001
-        pass
+        _swallow()
     try:
         sc = vera_trigger.scan(sess)
         for tid, name, wp in _team_waypoints(sess):
             if wp == wid:
                 out.append(('小队', '%s（%s）' % (tid, name)))
     except Exception:                                   # noqa: BLE001
-        pass
+        _swallow()
     return out
 
 

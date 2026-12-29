@@ -842,7 +842,7 @@ def get_types(save_dir=None, game_dir=None, map_path=None):
                 _st = os.stat(_cp)
                 csf_stamp = (_cp, _st.st_size, _st.st_mtime_ns)
             except Exception:
-                pass
+                _swallow()
             break
     key = (rules_path, art_path, mp, csf_stamp)
     g = _CACHE.get(key)

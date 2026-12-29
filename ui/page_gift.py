@@ -1621,7 +1621,7 @@ class GiftPage(object):
                     self.doc.set_building_power(True, base=b['base'])
                     n += 1
                 except Exception:
-                    pass
+                    _swallow()
             self._mv_power_refresh()
             self.status.set('✅ 已把 %d 栋改成通电（记得另存）' % n)
             self._gift_log('[耗能/工作] 批量通电 %d 栋' % n)
