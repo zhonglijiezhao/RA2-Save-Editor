@@ -9826,7 +9826,9 @@ class SaveDoc(object):
                              '_internal', 'swizzle_slots.json')
         try:
             data = json.load(open(p, encoding='utf-8'))
-            for v in data.values():
+            for ck, v in data.items():
+                if ck.startswith('_') or not isinstance(v, dict):
+                    continue
                 out.append((bytes.fromhex(v['clsid']), int(v['size']), tuple(v['offs'])))
         except Exception:
             out = []
@@ -9965,6 +9967,74 @@ class SaveDoc(object):
             except Exception:
                 pass
         return removed
+
+    def audit_swizzle_dangling(self):
+        """全档 Swizzle 对账审计 → `(dangling_list, nonzero_slots, known_id_count)`。
+
+        原理（ra2-decomp `swizzle.cpp`）：读档 `Process_Tables` 触发 `1/0` 的**充要条件**是
+        某个非零 Swizzle 指针槽的值在 `PointerTable`（各对象 `Here_I_Am` 上报的自键）里找不到。
+        这里扫描本工具已提取的 51 类对象全部非零 Swizzle 槽，检查其值是否都能在本档自键集合
+        （CLSID 锚点的 `+16` 自键）里找到。返回的 `dangling_list` 元素为 `(pos, val)`。
+        用于「零孤儿彻底删」测试档的离线字节级自证。
+        """
+        defs = self._swizzle_defs()
+        pl = bytes(self.plain)
+        n = len(pl)
+        # 1) 收集全档所有 CLSID 记录自键（PointerTable 可报到 id 超集，含内嵌 Locomotion 自键）
+        known_ids = set()
+        for raw in self._all_clsid_raws():
+            pos = 0
+            while True:
+                i = pl.find(raw, pos)
+                if i < 0:
+                    break
+                pos = i + 16
+                if i + 20 <= n:
+                    sid = struct.unpack_from('<I', pl, i + 16)[0]
+                    if sid:
+                        known_ids.add(sid)
+        # 2) 扫所有已识别类的真 Swizzle 槽
+        nonzero = 0
+        dangling = []
+        for raw, size, offs in defs:
+            pos = 0
+            while True:
+                i = pl.find(raw, pos)
+                if i < 0:
+                    break
+                pos = i + 16
+                if i + 24 > n:
+                    continue
+                if not (0x7C0000 <= struct.unpack_from('<I', pl, i + 20)[0] <= 0x800000):
+                    continue
+                this_off = i + 20
+                for o in offs:
+                    sp = this_off + o
+                    if sp + 4 > n:
+                        continue
+                    val = struct.unpack_from('<I', pl, sp)[0]
+                    if val:
+                        nonzero += 1
+                        if val not in known_ids:
+                            dangling.append((sp, val))
+        return dangling, nonzero, len(known_ids)
+
+    @classmethod
+    def _all_clsid_raws(cls):
+        """swizzle_slots.json 里的 `_all_clsids_hex`（ra2_i.cpp 全部 CLSID）。"""
+        if getattr(cls, '_all_clsid_raws_list', None) is None:
+            p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'swizzle_slots.json')
+            if not os.path.exists(p) and getattr(sys, 'frozen', False):
+                p = os.path.join(os.path.dirname(os.path.abspath(sys.executable)),
+                                 '_internal', 'swizzle_slots.json')
+            raws = []
+            try:
+                data = json.load(open(p, encoding='utf-8'))
+                raws = [bytes.fromhex(h) for h in data.get('_all_clsids_hex', [])]
+            except Exception:
+                raws = [v[0] for v in cls._swizzle_defs()]
+            cls._all_clsid_raws_list = raws
+        return cls._all_clsid_raws_list
 
     def leftover_refs(self, keys):
         """这些键还剩几处**真指针引用**（>0 ⇒ 进游戏 Swizzle 对账除零必弹框）。
@@ -14888,7 +14958,9 @@ class SaveDoc(object):
           ③ 从各登记表剔掉该建筑的键（每张表各自 −1 计数）；
           ④ 清掉该建筑的全部格子占用（键清 0，并把格−8 / 格+0x1C 的标志位清掉）。
           ⑤ 伴随对象（0~4 个，键在 `g+16+1388..1400` = 记录 `+0x57C..+0x588`）二选一：
-             · `drop_companion=True`  ⇒ **删掉伴随对象**并连登记一起剔 —— **⚠ 引用未剔净必弹框**。
+             · `drop_companion=True`  ⇒ **真删伴随对象（零孤儿）**：按 CLSID 起点删整 476B 记录
+               并把 Anim 容器头 count −1，再清向量表与指针槽引用。旧版误从 `gpos−16` 起删导致
+               流错位 16B 必弹框，2026-12-29 已修正（离线 Swizzle 审计零新增悬空，待游戏实测）。
              · `drop_companion=False`（**默认**）⇒ **保留孤儿伴随**，但把它的坐标
                （`obj+0xC0/+0xC4` = Anim 记录 `+0xB0/+0xB4`）搬到 `orphan_cell`
                （默认 `'auto'` = 全图尺寸 +20 格的地图外坐标）—— **✅ 实测可用**。
@@ -14935,9 +15007,19 @@ class SaveDoc(object):
         tkey = struct.unpack_from('<I', pl, g + 16 + 1316)[0]
         px, py = struct.unpack_from('<II', pl, g + 16 + 600)
         cx, cy = (px - 128) // 256, (py - 128) // 256
-        cks = [struct.unpack_from('<I', pl, g + 16 + off)[0]
-               for off in (1388, 1392, 1396, 1400)]
-        cks = [k for k in cks if k]
+        # ★2026-12-29 修正：Anims 共有 21 槽（源码 BuildingClass::Load 反汇编循环 0x15 次，
+        #   this+0x55C 起 ⇒ 相对 g 为 g+0x570 起连续 21 个 u32；旧代码只读 4 个槽会漏伴随）。
+        #   只收其中确实属于本档 AnimClass 自键的值，绝不误收非动画字段。
+        try:
+            _anim_keys = {k for _g, k in self.anim_records(pl)}
+        except Exception:
+            _anim_keys = set()
+        _raw21 = (struct.unpack_from('<21I', pl, g + 0x570)
+                  if g + 0x570 + 84 <= len(pl) else ())
+        cks = []
+        for _v in _raw21:
+            if _v and (_v in _anim_keys if _anim_keys else True) and _v not in cks:
+                cks.append(_v)
         owner_before = struct.unpack_from('<I', pl, g + 16 + self.BLD_OWNER_OFF)[0]
         tname = None
         for nm, k in sorted(self.building_types().items()):
@@ -15007,29 +15089,61 @@ class SaveDoc(object):
                 _ox, _oy = 450, 450
             orphan_cell = (min(480, max(16, _ox)), min(480, max(16, _oy)))
         out['orphan_target'] = list(orphan_cell) if orphan_cell is not None else None
-        if cks and (drop_companion or orphan_cell is not None):
+        if cks and drop_companion:
+            # ★2026-12-29 重写「真删伴随」：旧版用 `_find_comp_obj`（返回 gpos−16）直接 del 476B，
+            #   等于砍掉前一条记录末尾 16B、留下自己末尾 16B，导致后续流整体错位 16B ——
+            #   这才是当年「删伴随必弹框」的真凶，不是什么缺替身对象！
+            #   正确删法：从 CLSID 起点 gpos 删整 476B，并把所在 [count][N×476B] 容器头 count −1。
+            #   所有待删项按 gpos **从大到小**删 ⇒ 未删记录偏移和段首 count_pos 全部不受影响。
+            to_del_comp = []
+            _all_recs = self.anim_records(bytes(pl))
+            _g2k = {gpos: k for gpos, k in _all_recs}
+            for ck in list(cks):
+                still = False
+                for gg in self._bld_group()[0]:
+                    for oo in range(21):
+                        if struct.unpack_from('<I', pl, gg + 0x570 + 4 * oo)[0] == ck:
+                            still = True
+                            break
+                    if still:
+                        break
+                if still:
+                    continue                    # 还有别的建筑在用它 ⇒ 不删
+                gpos = next((gg for gg, kk in _all_recs if kk == ck), None)
+                if gpos is None or pl[gpos:gpos + 4] != self.COMP_MARK:
+                    continue
+                # 定位连续 476B 段首 arr_g0（段首前 4 字节应 == 段内条数）
+                arr_g0 = gpos
+                while (arr_g0 - self.COMP_SIZE >= 0
+                       and pl[arr_g0 - self.COMP_SIZE:arr_g0 - self.COMP_SIZE + 4] == self.COMP_MARK):
+                    arr_g0 -= self.COMP_SIZE
+                # 段尾
+                arr_end = arr_g0 + self.COMP_SIZE
+                while (arr_end + self.COMP_SIZE <= len(pl)
+                       and pl[arr_end:arr_end + 4] == self.COMP_MARK):
+                    arr_end += self.COMP_SIZE
+                span_cnt = (arr_end - arr_g0) // self.COMP_SIZE
+                if arr_g0 < 4 or struct.unpack_from('<I', pl, arr_g0 - 4)[0] != span_cnt:
+                    raise RuntimeError('伴随对象数组头计数校验失败，拒绝删伴随（存档未继续改坏）')
+                to_del_comp.append((gpos, arr_g0 - 4, ck))
+            to_del_comp.sort(key=lambda t: -t[0])
+            for gpos, cpos, ck in to_del_comp:
+                cur_n = struct.unpack_from('<I', pl, cpos)[0]
+                del pl[gpos:gpos + self.COMP_SIZE]
+                struct.pack_into('<I', pl, cpos, cur_n - 1)
+                removed_comp.append(ck)
+            # 位置已变，后续一律重新查缓存
+            self._cellbase_memo = None
+        elif cks and (not drop_companion and orphan_cell is not None):
             for ck in list(cks):
                 obj = self._find_comp_obj(pl, ck)
                 if obj is None:
                     continue
-                if drop_companion:
-                    still = False
-                    for gg in self._bld_group()[0]:
-                        for off in (1388, 1392, 1396, 1400):
-                            if struct.unpack_from('<I', pl, gg + 16 + off)[0] == ck:
-                                still = True
-                                break
-                        if still:
-                            break
-                    if still:
-                        continue                    # 还有别的建筑在用它 ⇒ 不能删
-                    del pl[obj:obj + self.COMP_SIZE]
-                    removed_comp.append(ck)
-                else:
-                    # ★★★ 2026-10-16 实测（D1/D2）：把孤儿伴随的格搬走 ⇒ 残影消失、载入正常
-                    struct.pack_into('<II', pl, obj + self.COMP_CELLX_OFF,
-                                     orphan_cell[0] * 256, orphan_cell[1] * 256)
-                    moved_comp.append(ck)
+                # ★★★ 2026-10-16 实测（D1/D2）：把孤儿伴随的格搬走 ⇒ 残影消失、载入正常
+                #   注：obj 此处是 gpos−16，COMP_CELLX_OFF=0xC0 正好落在记录 gpos+0xB0 坐标槽。
+                struct.pack_into('<II', pl, obj + self.COMP_CELLX_OFF,
+                                 orphan_cell[0] * 256, orphan_cell[1] * 256)
+                moved_comp.append(ck)
         out['companions_removed'] = removed_comp
         out['companions_moved'] = moved_comp
         # ---------------- ③ 剔登记表里的键 ----------------
