@@ -33,10 +33,13 @@ def chk(cond, msg, extra=None):
 
 
 def pick_sample():
-    for p in (r'E:\YURI\ALL01UMD_放AMRADR.SAV', r'E:\YURI\ALL01UMD.sav'):
+    import glob
+    cands = [r'E:\YURI\SAVE0029.SAV', r'E:\YURI\ALL01UMD_放AMRADR.SAV', r'E:\YURI\ALL01UMD.sav']
+    cands += sorted(glob.glob(r'E:\YURI\*.SAV'))
+    for p in cands:
         if os.path.isfile(p):
             d = SaveDoc(p)
-            if d.cell_markers() is not None and len(d._bld_group()[0]) >= 10:
+            if len(d._bld_group()[0]) >= 7:
                 return p
     return None
 
@@ -62,7 +65,8 @@ nb0 = len(d._bld_group()[0])
 r = d.remove_building(idx_target)
 chk(r['leftover_refs'] == {}, '删除后真残留 left_refs 为 {}（旧版此处误报 2 处）', r['leftover_refs'])
 chk(getattr(d, '_unsafe_leftover', None) is None, '_unsafe_leftover 已清空')
-chk(r.get('orphan_target') is not None, '孤儿动画落点 orphan_target = %s' % (r.get('orphan_target'),))
+chk(len(r.get('companions_removed') or []) > 0 and not r.get('companions_moved'),
+    '默认已是零孤儿彻底删：实删伴随 %d 个、搬走孤儿 0 个' % len(r.get('companions_removed') or []))
 
 tmp_a = os.path.join(tempfile.gettempdir(), 'ra2_slot_test_a.sav')
 try:

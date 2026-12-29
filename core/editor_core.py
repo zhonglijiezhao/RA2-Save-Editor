@@ -14947,7 +14947,7 @@ class SaveDoc(object):
     BLD_REC_MIN = 1700          # 记录长度合理区间（实测 1860 / 1872）
     BLD_REC_MAX = 2000
 
-    def remove_building(self, idx, drop_companion=False, clear_cells=True, orphan_cell='auto',
+    def remove_building(self, idx, drop_companion=True, clear_cells=True, orphan_cell='auto',
                         trim_lists=True):
         r"""从存档里**删掉第 idx 栋建筑**（0 基，顺序同 `_bld_group()`）。
 
@@ -14957,13 +14957,15 @@ class SaveDoc(object):
           ② 建筑组计数 −1；
           ③ 从各登记表剔掉该建筑的键（每张表各自 −1 计数）；
           ④ 清掉该建筑的全部格子占用（键清 0，并把格−8 / 格+0x1C 的标志位清掉）。
-          ⑤ 伴随对象（0~4 个，键在 `g+16+1388..1400` = 记录 `+0x57C..+0x588`）二选一：
-             · `drop_companion=True`  ⇒ **真删伴随对象（零孤儿）**：按 CLSID 起点删整 476B 记录
-               并把 Anim 容器头 count −1，再清向量表与指针槽引用。旧版误从 `gpos−16` 起删导致
-               流错位 16B 必弹框，2026-12-29 已修正（离线 Swizzle 审计零新增悬空，待游戏实测）。
-             · `drop_companion=False`（**默认**）⇒ **保留孤儿伴随**，但把它的坐标
-               （`obj+0xC0/+0xC4` = Anim 记录 `+0xB0/+0xB4`）搬到 `orphan_cell`
-               （默认 `'auto'` = 全图尺寸 +20 格的地图外坐标）—— **✅ 实测可用**。
+          ⑤ 伴随对象（21 个 `Anims` 槽里的全部 `AnimClass`，非旧版只认 4 槽）二选一：
+             · `drop_companion=True`（**默认，零孤儿彻底删**）：按 CLSID 起点从大到小删整
+               476B 记录、Anim 容器头 count −1，并清向量表项与真 Swizzle 指针槽引用。
+               **✅ 2026-12-29 游戏内实测通过**（基档 SAVE0029：删兵营 1 伴随、矿场 4 伴随、
+               连删兵营/重工/矿场 7 伴随均正常进图；离线 Swizzle 审计 0 悬空、被删键全文 0 次）。
+             · `drop_companion=False`（旧留孤儿备选）⇒ 保留孤儿伴随，但把它的坐标
+               （`obj+0xC0/+0xC4`）搬到 `orphan_cell`（默认 `'auto'` = 全图尺寸 +20 格外）。
+          ⚠ 历史更正：当年「删伴随必弹框」的真凶是旧代码用 `_find_comp_obj`（`gpos−16`）
+            错位删字节导致后续流偏移 16B，并非引擎要求保留孤儿（详见下方旧实测段备查）。
           ★2026-12-29 源码定案（ra2-decomp `src/ra2_i.cpp`、`src/swizzle.cpp`、`src/anim.cpp`）：
             · 伴随对象 CLSID 前 4 字节 `c3 2d 27 0e` = `CLSID_AnimClass`（0x0E272DC3），
               即**建筑附属动画对象 AnimClass**，不是 Locomotor、也不是建筑图形本体；
@@ -15070,7 +15072,7 @@ class SaveDoc(object):
         #   旧写法用 map_size()（固定偏移 0x348E）+50，实测 ALL01UMD 档在 0x348E 误读成 (7,80)
         #   ⇒ 孤儿动画被搬到 (57,130)，按 LocalSize (2,5,72,187) 算仍在可视区内（会看到残影）。
         #   当年 D1 搬到 (300,300) 超出全图已实测新开/重载均正常，+20 格且钳在 ≤480 很安全。
-        if orphan_cell == 'auto':
+        if not drop_companion and orphan_cell == 'auto':
             _ox = _oy = None
             try:
                 _va = self.visible_area()
@@ -15088,7 +15090,8 @@ class SaveDoc(object):
             if _ox is None:
                 _ox, _oy = 450, 450
             orphan_cell = (min(480, max(16, _ox)), min(480, max(16, _oy)))
-        out['orphan_target'] = list(orphan_cell) if orphan_cell is not None else None
+        out['orphan_target'] = (list(orphan_cell)
+                                if (not drop_companion and orphan_cell is not None) else None)
         if cks and drop_companion:
             # ★2026-12-29 重写「真删伴随」：旧版用 `_find_comp_obj`（返回 gpos−16）直接 del 476B，
             #   等于砍掉前一条记录末尾 16B、留下自己末尾 16B，导致后续流整体错位 16B ——
