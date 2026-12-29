@@ -24,6 +24,7 @@ def _c(*parts):
 #   没有内置规则也能正常跑：`game_ini.find_sources()` 会依次找 存档目录 → 上一级 → 内置，
 #   存档放在游戏目录里时天然就能读到游戏自己的 rulesmd.ini；别处则用 config.json 的 game_dir。
 _datas = [(_c('art_sizes.json'), '.'), (_c('type_signature.json'), '.'),
+          (_c('swizzle_slots.json'), '.'),
           (_c('unit_comp_lib', '*.bin'), 'unit_comp_lib'),
           (_c('unit_comp_lib', 'index.json'), 'unit_comp_lib'),
           # ★ LZO 加速 DLL（C 后端）：没有它也能跑，只是慢（纯 Python 回退）

@@ -9801,56 +9801,186 @@ class SaveDoc(object):
                 continue
         return None
 
-    def sweep_key_refs(self, keys):
-        """把若干**对象键**从所有认得出的登记表里剔掉 → 剔了几处。
+    # ---- ★2026-12-29 源码级精确残留检测（只查真会被 Swizzle 的指针槽位） ----
+    # 依据 ra2-decomp（YR 1.001 matching 源码）：
+    #   · `swizzle.cpp` `SwizzleManagerClass::Process_Tables`（0x6CF350）：读档时对象指针槽
+    #     存的是目标 id；`Load` 非 0 值进 RequestTable，`Process_Tables` 找不到对应 id 时
+    #     执行 `1/0` 除零 ⇒ Internal Error；而 **id == 0 直接 return S_OK（跳过）**。
+    #   · 所以对象内部指针槽残留 **原地清 0 即可**，不用删字节、不用改计数、不移动后续偏移。
+    #   · 全局向量表（`Save_Vector`/`Load_Vector`）的条目也是指针 id，残留条目删条目并减 count。
+    #   · 非指针区域（音频数据、普通整数、结构体常量）里恰好出现同样 4 字节 = **字节巧合**，
+    #     读档不会被 Swizzle 引用 ⇒ 旧版全文搜字节把它们误报成残留，导致"删了楼不让存盘"。
+    # 槽位偏移表 `core/swizzle_slots.json`：沿各 `Load` 函数反汇编 `call 0x6CF240` 参数与
+    # `BASECLASS` 继承链提取，并用 10 份原生档自键不变量验证（BuildingClass 6943/6943 命中）。
+    _swizzle_defs_cache = None
 
-        ★§288：删建筑/删单位之后，只要还有一处残留，游戏加载器就会在"键归并"那步
-          断言失败 ⇒ 玩家看到的就是 `Internal error` 弹框。所以这件事必须做到底，
-          而且要能独立调用（GUI 的「清理残留引用」、自检都用它）。
+    @classmethod
+    def _swizzle_defs(cls):
+        """返回 [(clsid_bytes16, fixed_size, offs_tuple)]，offs 相对对象内存 `this` 起点。"""
+        if cls._swizzle_defs_cache is not None:
+            return cls._swizzle_defs_cache
+        out = []
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'swizzle_slots.json')
+        if not os.path.exists(p) and getattr(sys, 'frozen', False):
+            p = os.path.join(os.path.dirname(os.path.abspath(sys.executable)),
+                             '_internal', 'swizzle_slots.json')
+        try:
+            data = json.load(open(p, encoding='utf-8'))
+            for v in data.values():
+                out.append((bytes.fromhex(v['clsid']), int(v['size']), tuple(v['offs'])))
+        except Exception:
+            out = []
+        cls._swizzle_defs_cache = out
+        return out
+
+    def _scan_true_refs(self, keys):
+        """扫描真指针引用 → `(slot_hits, vec_hits, known_ids)`。
+
+        `slot_hits`: `{k: [pos…]}`，全部是已识别对象体内、机器码确认会 `Swizzle` 的指针槽；
+        `vec_hits`:  `{k: [pos…]}`，真实向量表元素位（段首 count == 段长，或经验证的 `[1][key]`）；
+        `known_ids`: 本次顺带收集到的全档已加载对象自键集合。
         """
-        pl = self.plain
+        want = {int(k) for k in keys if k}
+        slot_hits = {k: [] for k in want}
+        vec_hits = {k: [] for k in want}
+        known_ids = set()
+        if not want:
+            return slot_hits, vec_hits, known_ids
+        pl = bytes(self.plain)
+        n = len(pl)
+        for raw, size, offs in self._swizzle_defs():
+            pos = 0
+            while True:
+                i = pl.find(raw, pos)
+                if i < 0:
+                    break
+                pos = i + 16
+                if i + 24 > n:
+                    continue
+                vt = struct.unpack_from('<I', pl, i + 20)[0]
+                if not (0x7C0000 <= vt <= 0x800000):
+                    continue
+                sid = struct.unpack_from('<I', pl, i + 16)[0]
+                if sid:
+                    known_ids.add(sid)
+                this_off = i + 20
+                for o in offs:
+                    sp = this_off + o
+                    if sp + 4 > n:
+                        continue
+                    val = struct.unpack_from('<I', pl, sp)[0]
+                    if val in slot_hits:
+                        slot_hits[val].append(sp)
+        # 向量表命中：_key_tables 认出的多元素表
+        for k in want:
+            seen_pos = set()
+            for tb in self._key_tables(k):
+                ent, cnt = tb['first'], tb['n']
+                for t in range(cnt):
+                    p = ent + 4 * t
+                    if p in seen_pos:
+                        continue
+                    if struct.unpack_from('<I', pl, p)[0] == k:
+                        seen_pos.add(p)
+                        vec_hits[k].append(p)
+            # 单元素向量 `[u32 1][key]`：加上下文验证（前后 256B 内至少 4 个其它已知对象自键），
+            # 防止非表数据里恰好出现 01 00 00 00 + key 被当成表项误删字节。
+            pat = struct.pack('<I', k)
+            q = pl.find(pat)
+            while q >= 0:
+                if q >= 4 and struct.unpack_from('<I', pl, q - 4)[0] == 1 and q not in seen_pos:
+                    nearby = 0
+                    s0 = max(0, q - 256)
+                    for u in range(s0, min(n, q + 260), 4):
+                        if u <= q - 4 or u >= q + 4:
+                            if struct.unpack_from('<I', pl, u)[0] in known_ids:
+                                nearby += 1
+                    if nearby >= 4:
+                        seen_pos.add(q)
+                        vec_hits[k].append(q)
+                q = pl.find(pat, q + 1)
+        return slot_hits, vec_hits, known_ids
+
+    def pointer_refs(self, keys):
+        """只返回**真正会被引擎读档 Swizzle 引用**的位置 → `{key: [pos…]}`（无引用返回 `{}`）。"""
+        slot_hits, vec_hits, _k = self._scan_true_refs(keys)
+        out = {}
+        for k in list(slot_hits.keys()) + list(vec_hits.keys()):
+            pos = sorted(set(slot_hits.get(k, [])) | set(vec_hits.get(k, [])))
+            if pos:
+                out[k] = pos
+        return out
+
+    def sweep_key_refs(self, keys):
+        """精准清除若干**对象键**的真残留引用 → 清理的引用处数。
+
+        · 对象内真 Swizzle 指针槽：**原地 4 字节写 0**（`Swizzle` 遇 0 直接跳过，长度/偏移不变）；
+        · 真向量表里的条目：删掉 4 字节条目并减表头 count（从偏移大的往小删，表头偏移不漂）。
+        """
+        keys = {int(k) for k in keys if k}
+        if not keys:
+            return 0
         removed = 0
-        for _round in range(2000):
-            hit = None
-            for k in sorted(keys, reverse=True):
-                pat = struct.pack('<I', k)
-                # a) 认得出的键表（段长 == 段首计数）
-                for tb in self._key_tables(k):
-                    ent, cpos, n = tb['first'], tb['count_pos'], tb['n']
-                    for i in range(n):
-                        if struct.unpack_from('<I', pl, ent + 4 * i)[0] == k:
-                            hit = (ent + 4 * i, cpos, k)
+        pl = self.plain
+        for _round in range(8):
+            _s, vec_hits, _k = self._scan_true_refs(keys)
+            # 本轮先删向量表项：收集 (pos, cpos)，去重后按 pos 倒序删
+            to_del = {}
+            for k, plist in vec_hits.items():
+                for p in plist:
+                    cpos = p - 4
+                    # 定位表头 count_pos（单条表就是 p-4）
+                    tb_found = None
+                    for tb in self._key_tables(k):
+                        if tb['first'] <= p < tb['first'] + 4 * tb['n']:
+                            tb_found = tb['count_pos']
                             break
-                    if hit:
-                        break
-                if hit:
-                    break
-                # b) 单条键表 `[u32 1][key]`
-                i = bytes(pl).find(pat)
-                while i >= 0:
-                    if i >= 4 and struct.unpack_from('<I', pl, i - 4)[0] == 1:
-                        hit = (i, i - 4, k)
-                        break
-                    i = bytes(pl).find(pat, i + 1)
-                if hit:
-                    break
-            if not hit:
+                    to_del[p] = tb_found if tb_found is not None else cpos
+            if to_del:
+                # 同一张表的多个条目按位置倒序处理，count 每次减 1
+                for pos in sorted(to_del.keys(), reverse=True):
+                    cpos = to_del[pos]
+                    if not (0 <= cpos < pos <= len(pl) - 4):
+                        continue
+                    if struct.unpack_from('<I', pl, cpos)[0] == 0:
+                        continue
+                    struct.pack_into('<I', pl, cpos,
+                                     struct.unpack_from('<I', pl, cpos)[0] - 1)
+                    del pl[pos:pos + 4]
+                    removed += 1
+            # 再做对象内真指针槽清 0（长度不变，偏移不受上面向量删除影响，因为每次现场重扫）
+            slot_hits, _v, _k2 = self._scan_true_refs(keys)
+            n_zero = 0
+            for k, plist in slot_hits.items():
+                for pos in plist:
+                    if 0 <= pos <= len(pl) - 4 and struct.unpack_from('<I', pl, pos)[0] == k:
+                        struct.pack_into('<I', pl, pos, 0)
+                        n_zero += 1
+            removed += n_zero
+            if n_zero == 0 and not to_del:
                 break
-            pos, cpos, k = hit
-            cnt = struct.unpack_from('<I', pl, cpos)[0]
-            struct.pack_into('<I', pl, cpos, cnt - 1 if cnt > 1 else 0)
-            del pl[pos:pos + 4]
-            removed += 1
+        if removed:
+            try:
+                self._invalidate_if_shifted()
+            except Exception:
+                pass
         return removed
 
     def leftover_refs(self, keys):
-        """这些键在明文里还剩几处（>0 ⇒ 载入必弹框）。"""
+        """这些键还剩几处**真指针引用**（>0 ⇒ 进游戏 Swizzle 对账除零必弹框）。
+
+        2026-12-29 起不再全文搜 4 字节子串（旧写法把非指针区的字节巧合误报成残留）。
+        """
+        return self.pointer_refs(keys)
+
+    def raw_key_occurrences(self, keys, limit=8):
+        """调试对照用：全文搜 4 字节子串的原始命中位置（含非指针字节巧合）。"""
         pl = bytes(self.plain)
         out = {}
         for k in keys:
             pat = struct.pack('<I', k)
             hits, i = [], pl.find(pat)
-            while i >= 0 and len(hits) < 4:
+            while i >= 0 and len(hits) < limit:
                 hits.append(i)
                 i = pl.find(pat, i + 1)
             if hits:
@@ -14966,17 +15096,9 @@ class SaveDoc(object):
             found_any.add(k)
         out['stray_swept'] = swept
         # 扫尾后再算"残留"：任何表里还能找到的键 = 载入必炸，直接报出来
-        leftover = {}
-        for k in sorted(drop):
-            blob = bytes(pl)
-            pat = struct.pack('<I', k)
-            hits, i = [], blob.find(pat)
-            while i >= 0 and len(hits) < 4:
-                hits.append(i)
-                i = blob.find(pat, i + 1)
-            if hits:
-                leftover[k] = hits
-        # ★§288：扫尾可能仍有漏网（新表型 / 旧档）⇒ 用 sweep_key_refs 再剔一遍
+        # 只查真 Swizzle 指针槽与向量表（旧版全文搜字节会把非指针数据巧合误报成残留）
+        leftover = self.leftover_refs(drop)
+        # 2026-12-29 升级：leftover 只统计真 Swizzle 指针槽与向量表残留；有则自动精准清理再复查
         if leftover:
             _n2 = self.sweep_key_refs(set(leftover))
             if _n2:
@@ -14985,6 +15107,8 @@ class SaveDoc(object):
         if leftover:
             # 清不掉就别让它悄悄存盘（进游戏必弹框）
             self._unsafe_leftover = dict(leftover)
+        else:
+            self._unsafe_leftover = None
         out['leftover_refs'] = leftover
         out['untabled_keys'] = sorted(drop - found_any)   # 任何表里都没找到的键（正常应为空）
         self._blds = None
