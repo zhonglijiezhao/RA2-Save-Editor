@@ -952,7 +952,7 @@ class MapViewPage(object):
         st['wpdata'] = (mp, only)
         return st['wpdata']
 
-    def _mv_draw_wp_mark(self, c, cx, cy, n, u=1.0, kind='save'):
+    def _mv_draw_wp_mark(self, c, cx, cy, n, u=1.0, kind='save', tags=('wp',)):
         """★2026-12-26（玩家：「路径点非常难辨认 仿照地编中的设计」）：FA2 版路径点标记。
 
         照 FinalAlert 2 的样子（玩家截图）：**绿椭圆**圈住该格 + **绿旗**（深色描边、
@@ -962,6 +962,8 @@ class MapViewPage(object):
           kind='diverge' ：地图 [Waypoints] 同号坐标不同 ⇒ 外圈再加橙椭圆 + 右侧「号*」
           kind='only'    ：只有地图有、存档没有 ⇒ 灰旗灰牌（不抢眼）
         编号文字锚点恒为 `(cx, cy)`（格中心）—— 自检与信息栏按这个坐标定位。
+        ★2026-12-29：`tags` 可选——正常绘制混入 `wp` 层；拖动预览传 `('dragghost',)`
+          复用同一套几何（预览标记与真标记长得一模一样，松手不跳形）。
         """
         m = ui_theme.MAP
         dim = (kind == 'only')
@@ -976,28 +978,28 @@ class MapViewPage(object):
         if kind == 'diverge':
             c.create_oval(cx - rx - 3.0 * u, cy - ry - 3.0 * u,
                           cx + rx + 3.0 * u, cy + ry + 3.0 * u,
-                          outline=m['wp_warn'], width=lw, tags=('wp',))
+                          outline=m['wp_warn'], width=lw, tags=tags)
         c.create_oval(cx - rx, cy - ry, cx + rx, cy + ry,
-                      outline=ring, width=lw, tags=('wp',))
+                      outline=ring, width=lw, tags=tags)
         pole, fw, fh = 13.0 * u, 11.0 * u, 7.0 * u
         top = cy - ry - pole
         c.create_line(cx, cy - ry, cx, top, fill=edge,
-                      width=max(1, int(round(1.2 * u))), tags=('wp',))
+                      width=max(1, int(round(1.2 * u))), tags=tags)
         c.create_rectangle(cx - fw, top, cx - 0.5 * u, top + fh,
-                           fill=flag, outline=edge, width=1, tags=('wp',))
+                           fill=flag, outline=edge, width=1, tags=tags)
         txt = str(n)
         fp = max(8, int(round(10.0 * u)))
         bw = max(14.0 * u, len(txt) * 6.6 * u + 7.0 * u)
         bh = max(13.0 * u, fp + 4.0 * u)
         c.create_rectangle(cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0,
-                           fill=bg, outline=edge, width=1, tags=('wp',))
+                           fill=bg, outline=edge, width=1, tags=tags)
         c.create_text(cx, cy, text=txt, fill=fg,
-                      font=('Consolas', -fp, 'bold'), tags=('wp',))
+                      font=('Consolas', -fp, 'bold'), tags=tags)
         if kind == 'diverge':
             c.create_text(cx + rx + 4.0 * u, cy - ry - pole * 0.5, text='%d*' % n,
                           fill=m['wp_warn'], anchor='w',
                           font=('Consolas', -max(8, int(round(9.0 * u))), 'bold'),
-                          tags=('wp',))
+                          tags=tags)
 
     def _mv_draw_waypoints(self, c):
         """画路径点。**以存档为准**（引擎读档走存档），地图 [Waypoints] 只作对照。
@@ -3538,8 +3540,124 @@ class MapViewPage(object):
                     return ('building', b)
         return None
 
+    # ---------------- 路径点标记的几何 / 像素命中（★2026-12-29 路径点也可左键拖动） ----------------
+    # 手感与单位/建筑一致：左键按在路径点标记（绿椭圆 + 绿旗 + 蓝底编号牌）上按住拖走，
+    # 松开左键落到目标格 ⇒ `SaveDoc.set_waypoint()` 原地改 4 字节（只写存档、不写 .map）。
+    # 标记是**像素级**拾取（比单位/建筑的整格拾取更精确）：点在标记上就拖路径点，
+    # 点同一格的其它位置仍按原逻辑选单位/建筑；看不见（「路径点」勾选框关）就不响应。
+
+    def _mv_wp_mark_u(self):
+        """路径点标记缩放系数 u —— 与 `_mv_draw_waypoints` / `_mv_tm_draw_waypoints` 同口径。"""
+        st = getattr(self, 'mv_state', None) or {}
+        if self._mv_tm_on():
+            z = int((st.get('tm') or {}).get('zoom') or 1)
+            return min(2.2, 1.0 + 0.4 * (z - 1))          # z=1:1.0 2:1.4 3:1.8 4:2.2
+        s = max(1, int(st.get('scale') or 8))
+        return max(0.75, min(1.8, s / 10.0))
+
+    def _mv_wp_screen(self, x0, y0):
+        """路径点（存档格坐标）→ 画布像素中心 `(cx, cy)`（与绘制同一套换算）。"""
+        if self._mv_tm_on():
+            return self._mv_tm_c(int(x0), int(y0))
+        st = getattr(self, 'mv_state', None) or {}
+        s = max(1, int(st.get('scale') or 8))
+        x, y = self._mv_cell(int(x0), int(y0))
+        sx = s * self._mv_xscale()
+        return (x * sx + sx / 2.0, y * s + s / 2.0)
+
+    def _mv_wp_mark_bbox(self, cx, cy, n, u):
+        """路径点标记拾取盒 `(x0, y0, x1, y1)`：与 `_mv_draw_wp_mark` 几何一致，另留 2px 容差。
+
+        覆盖 绿椭圆(cx±10u, cy±5u) + 旗杆/旗面(顶部到 cy-5u-13u) + 编号牌(以 cy 为中心)。
+        """
+        rx, ry = 10.0 * u, 5.0 * u
+        pole, fw = 13.0 * u, 11.0 * u
+        fp = max(8, int(round(10.0 * u)))
+        bw = max(14.0 * u, len(str(n)) * 6.6 * u + 7.0 * u)
+        bh = max(13.0 * u, fp + 4.0 * u)
+        pad = 2.0
+        return (cx - max(rx, bw / 2.0, fw) - pad,
+                cy - ry - pole - pad,
+                cx + max(rx, bw / 2.0) + pad,
+                cy + max(ry, bh / 2.0) + pad)
+
+    def _mv_pick_wp_at(self, event):
+        """鼠标位置是否落在某个**存档路径点**的标记上 → `(n, (x, y))` / None。
+
+        · 只看存档里有的号（灰牌=只在 .map 里有的不拖：本项目铁律不写 .map）；
+        · 多个标记重叠时取离鼠标最近的，平手取号小的；
+        · 坐标用画布坐标系（`canvasx/canvasy`），与绘制同一坐标空间。
+        """
+        if not self.doc:
+            return None
+        try:
+            px, py = self.mv_canvas.canvasx(event.x), self.mv_canvas.canvasy(event.y)
+        except Exception:
+            return None
+        try:
+            sv = dict(self.doc.waypoints_save() or {})
+        except Exception:
+            sv = {}
+        if not sv:
+            return None
+        u = self._mv_wp_mark_u()
+        tm = self._mv_tm_on()
+        W = H = 0
+        if not tm:                       # 与 `_mv_draw_waypoints` 一致：非真图只画显示范围内的点
+            try:
+                W, H = self._mv_disp_size()
+            except Exception:
+                W = H = 0
+        best = None
+        for n, (x0, y0) in sorted(sv.items()):
+            try:
+                if W and H:
+                    dx, dy = self._mv_cell(x0, y0)
+                    if not (0 <= dx < W and 0 <= dy < H):
+                        continue
+                cx, cy = self._mv_wp_screen(x0, y0)
+            except Exception:
+                continue
+            bx0, by0, bx1, by1 = self._mv_wp_mark_bbox(cx, cy, n, u)
+            if bx0 <= px <= bx1 and by0 <= py <= by1:
+                d = (px - cx) ** 2 + (py - cy) ** 2
+                if best is None or d < best[0]:
+                    best = (d, int(n), (int(x0), int(y0)))
+        return None if best is None else (best[1], best[2])
+
+    def _mv_check_wp_drop(self, n, x, y):
+        """把 n 号路径点拖到 (x,y) 能否落 → `(ok, reason)`（只读，不写任何字节）。"""
+        n = int(n)
+        x, y = int(x), int(y)
+        W = H = 0
+        try:
+            W, H = self._mv_cell_space()
+        except Exception:
+            _swallow()
+        if not (0 <= x < W and 0 <= y < H):
+            return False, '目标 (%d,%d) 不在当前地图范围 %d×%d 内（x 0..%d，y 0..%d）' % (
+                x, y, W, H, W - 1, H - 1)
+        lim = int(getattr(self.doc, 'WP_COORD_MAX', 511) or 511)
+        if x > lim or y > lim:
+            return False, '坐标超出路径点坐标上限 0..%d' % lim
+        try:
+            sv = dict(self.doc.waypoints_save() or {}) if self.doc else {}
+        except Exception:
+            sv = {}
+        same = sorted(k for k, c in sv.items()
+                      if k != n and (int(c[0]), int(c[1])) == (x, y))
+        if same:
+            return False, '目标 (%d,%d) 已有 %s 号路径点（同格只留一个）' % (
+                x, y, '、'.join(str(v) for v in same))
+        return True, ''
+
     def _mv_left_press(self, event):
-        """左键按下：先照旧选中该格，再记录拖拽起点与候选对象。"""
+        """左键按下：先照旧选中该格，再记录拖拽起点与候选对象。
+
+        ★2026-12-29：先做**路径点标记**像素命中（标记画在最上层，与地编里一样
+          点牌子就是选路径点）；命中且「路径点」层开着 ⇒ 这次拖的是路径点
+          （`kind='waypoint'`），否则才走建筑/单位/空格容差的原逻辑。
+        """
         self._mv_l_press = None
         try:
             self.mv_click(event)
@@ -3547,6 +3665,21 @@ class MapViewPage(object):
             _swallow()
         if not self.doc:
             return
+        try:
+            wp_on = bool(getattr(self, 'mv_wp', None) and self.mv_wp.get())
+        except Exception:
+            wp_on = False
+        if wp_on:
+            hit = self._mv_pick_wp_at(event)
+            if hit:
+                n, (wx, wy) = hit
+                self._mv_l_press = {
+                    'cell': (wx, wy), 'src': (wx, wy), 'b_off': (0, 0),
+                    'px': int(getattr(event, 'x', 0)), 'py': int(getattr(event, 'y', 0)),
+                    'kind': 'waypoint', 'obj': {'n': n, 'x': wx, 'y': wy},
+                    'dragging': False, 'rcache': {},
+                }
+                return
         cell = self._mv_event_cell(event)
         if not cell:
             return
@@ -3581,12 +3714,19 @@ class MapViewPage(object):
                 self.mv_canvas.config(cursor='fleur')
             except Exception:
                 _swallow()
+            what = ('%d 号路径点' % p['obj']['n']) if p['kind'] == 'waypoint' \
+                else (p['obj'].get('type') or '')
             self.status.set('拖拽移动中：%s —— 拖到目标位置松开左键放下（绿可放 / 红不可放）'
-                            % (p['obj'].get('type') or ''))
+                            % what)
         cell = self._mv_event_cell(event)
         p['hover_cell'] = tuple(cell) if cell else None
         if not cell:
             self.mv_canvas.delete('dragghost')
+            return
+        if p['kind'] == 'waypoint':
+            wx, wy = int(cell[0]), int(cell[1])
+            ok, msg = self._mv_check_wp_drop(p['obj']['n'], wx, wy)
+            self._mv_draw_wp_drag_ghost(p, wx, wy, ok, msg)
             return
         offx, offy = p.get('b_off', (0, 0))
         nx, ny = int(cell[0]) - offx, int(cell[1]) - offy
@@ -3626,6 +3766,10 @@ class MapViewPage(object):
             return
         kind, obj = p['kind'], p['obj']
         sx, sy = p.get('src') or p['cell']
+        if kind == 'waypoint':
+            cell = self._mv_event_cell(event) or p.get('hover_cell')
+            self._mv_finish_wp_drag(obj['n'], int(sx), int(sy), cell)
+            return
         offx, offy = p.get('b_off', (0, 0))
         cell = self._mv_event_cell(event) or p.get('hover_cell')
         nx = int(cell[0]) - offx if cell else -99999
@@ -3778,6 +3922,169 @@ class MapViewPage(object):
                     _swallow()
         except Exception:
             _swallow()
+
+    # ---------------- ★2026-12-29 左键拖拽路径点（与单位/建筑同一套手感） ----------------
+    def _mv_draw_wp_drag_ghost(self, p, wx, wy, ok, msg):
+        """路径点拖拽预览：目标格绿/红高亮 + 目标位置画同款编号牌 + 原格虚线框 + 标签。"""
+        c = self.mv_canvas
+        try:
+            c.delete('dragghost')
+        except Exception:
+            _swallow()
+        n = p['obj']['n']
+        sx, sy = p.get('src') or p['cell']
+        outline = '#16A34A' if ok else '#DC2626'
+        fill = '#86EFAC' if ok else '#FCA5A5'
+        tm = self._mv_tm_on()
+
+        def _cell_shape(x, y, **kw):
+            if tm:
+                z = int(self._mv_tm_geom().get('zoom') or 1)
+                cx, cy = self._mv_tm_c(x, y)
+                pts = (cx, cy - 15 * z, cx + 30 * z, cy, cx, cy + 15 * z, cx - 30 * z, cy)
+                return c.create_polygon(*pts, tags=('dragghost',), **kw)
+            dx, dy = self._mv_cell(x, y)
+            s = self._mv_scale_now()
+            sxp = s * self._mv_xscale()
+            return c.create_rectangle(dx * sxp, dy * s, (dx + 1) * sxp, (dy + 1) * s,
+                                      tags=('dragghost',), **kw)
+
+        try:
+            _cell_shape(wx, wy, fill=fill, outline='', stipple='gray50')
+            _cell_shape(wx, wy, fill='', outline=outline, width=2)
+            _cell_shape(sx, sy, fill='', outline='#FACC15', width=2, dash=(4, 3))
+        except Exception:
+            _swallow()
+        # 目标位置的编号牌预览（dragghost 标签；可放=亮色同款，不可放=灰样提示）
+        try:
+            cx, cy = self._mv_wp_screen(wx, wy)
+            self._mv_draw_wp_mark(c, cx, cy, n, self._mv_wp_mark_u(),
+                                  'save' if ok else 'only', tags=('dragghost',))
+        except Exception:
+            _swallow()
+        label = '%d 号路径点  (%d,%d)%s' % (n, wx, wy,
+                                           '' if ok else ('\n不可放：' + msg))
+        try:
+            if tm:
+                z = int(self._mv_tm_geom().get('zoom') or 1)
+                tx, ty = self._mv_tm_c(wx, wy)
+                ty -= (20 * z + 10)
+            else:
+                dx, dy = self._mv_cell(wx, wy)
+                s = self._mv_scale_now()
+                tx, ty = (dx + 0.5) * s * self._mv_xscale(), dy * s - 6
+            tid = c.create_text(tx + 4, ty - 10, anchor='w', text=label,
+                                fill='#14532D' if ok else '#991B1B',
+                                font=('Microsoft YaHei UI', 9, 'bold'), tags=('dragghost',))
+            bb = c.bbox(tid)
+            if bb:
+                rid = c.create_rectangle(bb[0] - 5, bb[1] - 3, bb[2] + 5, bb[3] + 3,
+                                         fill='#FFF8DC' if ok else '#FEE2E2',
+                                         outline=outline, width=1, tags=('dragghost',))
+                try:
+                    c.tag_lower(rid, tid)
+                except Exception:
+                    _swallow()
+        except Exception:
+            _swallow()
+
+    def _mv_finish_wp_drag(self, n, sx, sy, cell):
+        """松开左键：把 n 号路径点从 (sx,sy) 拖到 `cell` 对应格并落盘（只写存档 4 字节）。"""
+        if not cell:
+            self._mv_refresh_sel()
+            self.status.set('已放回原位 (%d,%d)，未改动' % (sx, sy))
+            return False
+        nx, ny = int(cell[0]), int(cell[1])
+        if (nx, ny) == (sx, sy):
+            self._mv_refresh_sel()
+            self.status.set('已放回原位 (%d,%d)，未改动' % (sx, sy))
+            return False
+        ok, why = self._mv_check_wp_drop(n, nx, ny)
+        if not ok:
+            self.status.set('未移动 %d 号路径点：%s' % (n, why))
+            try:
+                self.mv_info.config(text='未移动 %d 号路径点（仍在格 (%d,%d)）：\n%s'
+                                         % (n, sx, sy, why))
+            except Exception:
+                _swallow()
+            try:
+                self.bell()
+            except Exception:
+                _swallow()
+            self._mv_refresh_sel()
+            return False
+        map_pos = None                        # 地图那份只作对照（绝不写）
+        try:
+            _mp, _only = self._mv_wp_points()
+            map_pos = _mp.get(n)
+        except Exception:
+            _swallow()
+        try:
+            res = self.doc.set_waypoint(n, nx, ny)
+        except Exception as e:
+            self.status.set('移动 %d 号路径点失败：%s' % (n, e))
+            try:
+                messagebox.showerror('移动失败', '%d 号路径点移到 (%d,%d) 失败：\n%s'
+                                                 % (n, nx, ny, e))
+            except Exception:
+                _swallow()
+            try:
+                self._mv_after_wp_move_refresh(n, sx, sy)
+            except Exception:
+                _swallow()
+            return False
+        self._mv_after_wp_move_refresh(n, res[0], res[1])
+        warn = ''
+        if map_pos and (int(map_pos[0]), int(map_pos[1])) != (res[0], res[1]):
+            warn = '　⚠ 与地图 [Waypoints] 不一致（只改了存档）'
+        self.status.set('已把 %d 号路径点从 (%d,%d) 移到 (%d,%d)%s　→ 记得「保存」写盘'
+                        % (n, sx, sy, res[0], res[1], warn))
+        try:
+            tail = ''
+            if map_pos and (int(map_pos[0]), int(map_pos[1])) != (res[0], res[1]):
+                tail = ('\n\n⚠ 地图 [Waypoints] 里 %d 号在 (%d,%d) —— 本工具只写存档，'
+                        '地图那份请你自己在地编里改。' % (n, map_pos[0], map_pos[1]))
+            self.mv_info.config(
+                text='已把 %d 号路径点从 (%d,%d) 移到 (%d,%d)（只写存档路径点表 4 字节，'
+                     '存档长度不变）。\n改的是当前内存里的存档，确认无误后请点「另存为新文件」写盘。%s'
+                     % (n, sx, sy, res[0], res[1], tail))
+        except Exception:
+            _swallow()
+        return True
+
+    def _mv_after_wp_move_refresh(self, n, sel_x, sel_y):
+        """路径点拖动落盘后：清缓存、重画路径点层、选中新格并回填输入框。"""
+        st = getattr(self, 'mv_state', None) or {}
+        st['wpdata'] = None
+        st['gdata'] = None
+        st['sel'] = (int(sel_x), int(sel_y))
+        st['last_disp'] = None
+        try:
+            self._mv_fill_wp_combo()
+        except Exception:
+            _swallow()
+        try:
+            c = self.mv_canvas
+            c.delete('wp')
+            if bool(getattr(self, 'mv_wp', None) and self.mv_wp.get()):
+                self._mv_draw_waypoints(c)
+                # 重画的 wp 图元会落在最顶层 ⇒ 降回原来的层级（在地形/标记/单位/选中框之下）
+                for anchor in ('terr', 'cellmark', 'ovl', 'unit', 'selbox'):
+                    if c.find_withtag(anchor):
+                        c.tag_lower('wp', anchor)
+                        break
+        except Exception:
+            _swallow()
+        try:
+            if getattr(self, 'mv_gwp', None) is not None:
+                self.mv_gwp.set(str(n))
+            if getattr(self, 'mv_gx', None) is not None:
+                self.mv_gx.set(str(sel_x))
+            if getattr(self, 'mv_gy', None) is not None:
+                self.mv_gy.set(str(sel_y))
+        except Exception:
+            _swallow()
+        self._mv_refresh_sel()
 
     # ---------------- 双击地图建筑/单位 → 地编式「选项」弹窗（2026-12-27） ----------------
     def _mv_objects_on_cell(self, cell):
