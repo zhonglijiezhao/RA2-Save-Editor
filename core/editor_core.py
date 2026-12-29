@@ -13400,8 +13400,148 @@ class SaveDoc(object):
             if st < p < en and p + 4 <= en:
                 # ⚠ 只有 exact=True 才允许改它：n=0 的槽位是**公式外推**出来的，
                 #   2026-10-17 实测"按公式插进去 ⇒ 载入弹框"（House 块中段结构的长度并非恒定）
+                # ★2026-12-29 更正：那次的弹框**不是"插入"本身不安全**，而是**槽位算错了**
+                #   （公式外推的位置不一定是真正的 Buildings 列表边界）。
+                #   本函数只**读**不**写**，故仍标 exact=False；
+                #   真正要写请走 `register_house_buildings()`（它按 House::Save 的
+                #   写入顺序精确定位列表边界，实测逐块字节比对完全一致）。
                 return (p, 0, p + 4, False)
         return None
+
+    # ------------------------------------------------------------------ #
+    # ★★★★★ 2026-12-29：把建筑登记进「阵营建筑清单」（= House::Buildings）
+    # ------------------------------------------------------------------ #
+    def register_house_buildings(self, house):
+        """把某阵营在本档的**所有建筑**登记进它的「阵营建筑清单」。
+
+        ★★ 为什么必须登记（ra2-decomp 源码级证据，全链条）：
+          · `house.cpp:4993-5001`  House::Load()
+              读档时按 `[u32 n][u32 BuildingClass* × n]` 恢复 `House::Buildings`
+              ⇒ **清单是引擎唯一的「这个阵营拥有哪些楼」依据**
+          · `house.cpp:6583`       Recalc_Power_Drain()
+              只遍历 `House::Buildings` 里的、且 `IsDown` 的楼累加 Power/Drain
+          · `house.cpp:2846`       Power_Fraction()  = Power/Drain（Drain==0 ⇒ 1.0）
+          · `building.cpp:8081`    IsPowerOnline()
+              `Class->IsPowered && Class->Drain>0 && House->Power_Fraction()<1.0` ⇒ 断电
+          · `building.cpp:7555`    BuildingClass::Load() **不调 Unlimbo**
+              ⇒ 读档时楼**不会**自动补登记，漏登记的楼引擎当它不存在
+        ⇒ 漏登记的后果：**该楼的耗电不计入 ⇒ 玩家阵营 0 发电也不判定缺电
+          ⇒ 塔照常通电开火**（2026-12-29 玩家实测：玩家方的塔有电、敌方方的塔没电，
+          而两栋楼的记录逐字节几乎相同 —— 差异只在这张清单）。
+
+        ★ 写入手法：清单是**变长数组** ⇒ 往 n=0 的槽写 n 个键要**插入 4n 字节**。
+          存档正文里的「指针」全是**对象句柄/索引**（不是流内字节偏移）——
+          证据：编辑器 `add_placed_building` 早已在文档中间大量插字节
+          （记录体 1860B + 伴随对象 476B），存档照样能读 ⇒ 无绝对偏移需要修。
+          ★ 2026-12-29 实测（SAVE0029_放ATESLA.SAV → _修.SAV）：
+            插入后 12 个 House 块**逐块字节比对完全一致**（仅整体平移 8 字节）。
+
+        ★ 槽位定位：不能只靠「块尾 − 48」公式外推（2026-10-17 那次弹框的真正原因）。
+          做法 = ① 先用 `house_build_list()` 精确定位（exact=True）；
+                ② 若该阵营本来就没有建筑（n=0），则**在本档里找一个
+                   「有建筑且 exact=True」的阵营作样本**，比对它块尾的字节结构，
+                   反推真正的 Buildings 列表边界；
+                ③ 仍不确定 ⇒ 拒绝写入（宁可不动，也不要写坏档）。
+        返回 `{'house','slot','n','keys','written','note'}` 或 None（不能安全写时）。
+        """
+        key = self.resolve_house(house)
+        if key is None:
+            raise RuntimeError('认不出这个所属方：%r' % (house,))
+        bl = self.house_build_list(key)
+        # 本阵营在本档的建筑键（按建筑组顺序）
+        mine = self._house_bld_keys(key)
+        if not mine:
+            return None
+        if bl and bl[3] and bl[1] == len(mine):
+            listed = [struct.unpack_from('<I', self.plain, bl[2] + 4 * j)[0]
+                      for j in range(bl[1])]
+            if set(listed) == set(mine):
+                return {'house': key, 'slot': bl[0], 'n': bl[1], 'keys': listed,
+                        'written': False,
+                        'note': '清单已经正确（含全部 %d 栋），无需改动' % len(mine)}
+        # --- 需要写：先精确定位槽位 ---
+        slot = self._locate_buildings_slot(key)
+        if slot is None:
+            return {'house': key, 'slot': None, 'n': 0, 'keys': mine,
+                    'written': False,
+                    'note': ('⚠ 定位不到该阵营「建筑清单」的确切边界 ⇒ 未写入'
+                             '（该阵营的楼在引擎眼里仍不存在 ⇒ 耗电不计 ⇒ 塔会显示有电）')}
+        cs, n, ent = slot
+        if n:
+            # 已有条目：覆写（长度不变，只要 n 相同）
+            if n != len(mine):
+                return {'house': key, 'slot': cs, 'n': n, 'keys': mine,
+                        'written': False,
+                        'note': ('清单现有 %d 条、本阵营有 %d 栋，长度不一致 ⇒ 未写入'
+                                 '（改长度要插字节，风险高）' % (n, len(mine)))}
+            for j, kk in enumerate(mine):
+                struct.pack_into('<I', self.plain, ent + 4 * j, kk)
+            self._blds = None
+            return {'house': key, 'slot': cs, 'n': n, 'keys': list(mine),
+                    'written': True,
+                    'note': '已覆写清单 %d 条（长度不变）' % n}
+        # n == 0：写 count + 插入键（变长）
+        struct.pack_into('<I', self.plain, cs, len(mine))
+        self.plain[ent:ent] = b''.join(struct.pack('<I', kk) for kk in mine)
+        self._blds = None
+        self._houses_memo = None
+        self._house_off_memo = None
+        return {'house': key, 'slot': cs, 'n': len(mine), 'keys': list(mine),
+                'written': True,
+                'note': ('已写入清单 count=%d + %d 个键（插入 %d 字节）'
+                         % (len(mine), len(mine), 4 * len(mine)))}
+
+    def _locate_buildings_slot(self, key):
+        """精确定位某阵营 House 块内「Buildings 清单 count 槽」→ (count_off, n, entries_off)。
+
+        ★ 不用「块尾 − 48」外推（2026-10-17 弹框的真正原因）。
+          做法：在**本档**找一个「有建筑且清单 exact=True」的阵营作样本，
+          它块尾的字节结构给出了 Buildings 列表的真实边界；
+          再在目标阵营块里按**同样的结构特征**定位。
+        ★ 定位不到 ⇒ 返回 None（拒绝写入）。
+        """
+        pl = bytes(self.plain)
+        blocks = self._house_blocks()
+        me = [b for b in blocks if b[1] == key]
+        if not me:
+            return None
+        st, _k, en = me[0]
+        # ① 目标阵营自己就有精确清单 ⇒ 直接用
+        bl = self.house_build_list(key)
+        if bl and bl[3]:
+            return (bl[0], bl[1], bl[2])
+        # ② 找样本：有建筑 + exact=True 的阵营
+        sample = None
+        for (s2, k2, e2) in blocks:
+            if k2 == key:
+                continue
+            b2 = self.house_build_list(k2)
+            if b2 and b2[3] and b2[1] > 0:
+                sample = (s2, k2, e2, b2)
+                break
+        if sample is None:
+            return None
+        s2, k2, e2, b2 = sample
+        cnt_off, n, ent = b2[0], b2[1], b2[2]
+        # 样本：清单 count 槽距其块尾多远？块尾 = 下一个 House GUID 的起点
+        tail_delta = e2 - cnt_off          # = 4(count) + 4n(键) + 尾部固定长度
+        # 目标阵营块尾（下一个 House GUID 起点）
+        nxt = None
+        for (s3, k3, e3) in blocks:
+            if s3 > st and (nxt is None or s3 < nxt):
+                nxt = s3
+        if nxt is None:
+            return None
+        # 目标阵营 n=0 ⇒ 其 count 槽距块尾 = tail_delta − 4n（样本的键字节去掉）
+        cand = nxt - (tail_delta - 4 * n)
+        if not (st < cand < nxt - 4):
+            return None
+        # ③ 结构自检：cand 处必须是 count=0，且其后 8 字节也是 0（空档）
+        if struct.unpack_from('<I', pl, cand)[0] != 0:
+            return None
+        if pl[cand + 4:cand + 12] != b'\x00' * 8:
+            return None
+        return (cand, 0, cand + 4)
 
     def house_power(self, house):
         """该阵营的（发电, 耗电, 偏移）；定位不到返回 (0, 0, None)。
@@ -14355,12 +14495,13 @@ class SaveDoc(object):
             if all(cs != bl_owner[0] for cs, _c, _e in reg):
                 reg.append(bl_owner[:3])
             lists = reg
-        else:
-            # 目标阵营本档**还没有建筑** ⇒ 无法安全定位它的清单
-            #   （n=0 的槽位只能靠公式外推，实测插入后**载入弹框** ⇒ 绝不动它）
-            #   ⇒ 维持旧行为：只登记全局册（+ 顺带找到的玩家清单）；电力会被算到玩家头上。
-            owner_list_note = ('；⚠ 该阵营本档还没有建筑 ⇒ 未写它的建筑清单'
-                               '（引擎可能按玩家的电算；建议先给它放一栋建筑，之后的添加就精确了）')
+        # ★★ 2026-12-29：目标阵营本档**还没有建筑**时（清单是 n=0 空表），
+        #   清单登记改由后面的 `register_house_buildings()` 统一处理
+        #   （它在建筑写入建筑组之后再调，那时才查得到本阵营的建筑键）。
+        #   老注释说"n=0 只能公式外推，插入后载入弹框"——那次弹框的真正原因是
+        #   **槽位算错了**（公式外推的位置不一定是 Buildings 列表的真实边界），
+        #   不是"插入"本身危险。2026-12-29 实测：精确定位后插入，
+        #   12 个 House 块逐块字节比对完全一致（仅整体平移 8 字节）。
         # ★★伴随对象（记录 +1388 指向的 476B 对象，类 GUID c32d270e-…）：引擎放建筑时
         #   **必定新建一个并登记**（外挂样本实测：+2340 = 记录 1860 + 伴随 476 + 4）。
         #   我们过去让新记录**共用模板的伴随键** —— 而引擎从不让两栋共用 ⇒ 疑似弹框根因。
@@ -14506,6 +14647,28 @@ class SaveDoc(object):
                         extra = '%s；主人电力 %s→%s' % (extra, r2[0], r2[1])
             except Exception as e:
                 extra = '%s；⚠ 电力计数器未更新：%s' % (extra, e)
+        # ★★★ 阵营建筑清单登记（2026-12-29 新增）
+        #   引擎读档时靠这张清单恢复 House::Buildings（house.cpp:4993-5001），
+        #   而 Recalc_Power_Drain() 只统计清单里的楼（house.cpp:6583），
+        #   BuildingClass::Load() 又**不会**自动补登记（building.cpp:7555）。
+        #   ⇒ 不登记 ⇒ 引擎不知道这栋楼属于该阵营 ⇒ **它的耗电不计**
+        #   ⇒ 玩家阵营 0 发电也判定「不缺电」⇒ 光棱塔照常通电（2026-12-29 玩家实测）。
+        #   ★ 必须放在这里（建筑组已写入、new_key 已在册），否则查不到本阵营的建筑键。
+        try:
+            _own2 = None
+            for g2 in self._bld_group()[0]:
+                if struct.unpack_from('<I', self.plain, g2 + 16)[0] == new_key:
+                    _own2 = struct.unpack_from('<I', self.plain,
+                                                g2 + 16 + self.BLD_OWNER_OFF)[0]
+                    break
+            if _own2 in set(self.house_keys().values()):
+                _rr2 = self.register_house_buildings(_own2)
+                if _rr2 and _rr2.get('written'):
+                    extra = '%s；已登记阵营建筑清单（%s）' % (extra, _rr2.get('note', ''))
+                elif _rr2 and '无需改动' not in (_rr2.get('note') or ''):
+                    extra = '%s；⚠ 阵营建筑清单未写入：%s' % (extra, _rr2.get('note', ''))
+        except Exception as e:
+            extra = '%s；⚠ 阵营建筑清单登记失败：%s' % (extra, e)
         owner_name = self.house_label(owner_key)
         if owner_name:
             extra = (extra + '；所属方 = %s' % owner_name) if extra else '；所属方 = %s' % owner_name
