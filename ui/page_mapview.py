@@ -87,10 +87,12 @@ class MapViewPage(object):
                        '★真图（默认视图）下勾「单位」= 把存档里的**单位与建筑**按真实 SHP 精灵画进底图'
                        '（所属方 16 级换色、影子帧、朝向帧；体素载具（Voxel=yes）与`TurretAnimIsVoxel`'
                        '建筑炮塔按 VXL 体素模型画出——含炮塔/炮管部件）；取消勾选即整层撤掉。\n'
-                       '单元标记（CellTag 挂接点）：默认开，同一个 CellTag 的格子画成同色。点中一格，'
-                       '信息栏会写「★单元标记：N 个（CellTag → 触发名）」；'
-                       '「🧹 删该格标记」把这格从 CellTag 上解挂（清 CellClass +80、挂接数 −1，'
-                       '对象本身不删、存档长度不变）；「📋 列出标记…」可双击跳格、多选批量删。'
+                       '单元标记（CellTag 挂接点）：默认开，同一个 CellTag 的格子画成同色。'
+                       '**左键按住绿圈黄叉直接拖到新格子松手**即可移动（只把该格的挂接键挪过去，'
+                       'CellTag 挂接总数不变、长度不变；目标格已有标记时不落）。'
+                       '删除：选中格后按 **Delete** 键直接删该格标记（不弹窗，只改内存、不保存即还原）；'
+                       '或**右键单击**格子弹出菜单（可只删某一个 CellTag 的标记；右键按住拖动仍是平移画面）；'
+                       '「🧹 删该格标记」按钮会弹确认框；「📋 列出标记…」可双击跳格、多选批量删。'
                        '只改存档、不写 .map —— 从地图重开任务，标记还会回来。',
                   foreground=ui_theme.T['ink_2'], wraplength=700,
                   justify='left').pack(anchor='w', pady=(4, 0))
@@ -450,6 +452,8 @@ class MapViewPage(object):
         self.mv_canvas.bind('<ButtonPress-3>', self._mv_drag_start)
         self.mv_canvas.bind('<B3-Motion>', self._mv_drag_move)
         self.mv_canvas.bind('<ButtonRelease-3>', self._mv_drag_end)
+        # ★2026-12-29：Delete 键删当前选中格的单元标记（只改内存，不保存即还原）
+        self.mv_canvas.bind('<Delete>', self._mv_on_delete_key)
 
         self.mv_info = ttk.Label(f, text='', foreground=ui_theme.T['ink'], justify='left',
                                  wraplength=700)   # ★§289：原来 980 > 工作区 722 ⇒ 被裁
@@ -1097,23 +1101,326 @@ class MapViewPage(object):
             self._mv_draw_cellmark_shape(c, cx, cy, rx, ry, lw, xw)
         return len(marks)
 
-    def _mv_draw_cellmark_shape(self, c, cx, cy, rx, ry, lw, xw):
+    def _mv_draw_cellmark_shape(self, c, cx, cy, rx, ry, lw, xw, tags=('cellmark',)):
         """地编同款单元标记：绿圈椭圆（#37BF1E 边、#AF3516 红底）+ 内部黄色 X 叉（#F0E020）。
 
         造型、配色与尺寸比例取自玩家给的参考地编截图（原图标记外径约 30×17px），
         叉线端点收在椭圆半径 78% 处（与绿圈之间留一圈红底，同参考图），比旧版 3px 青小十字醒目得多。
+        `tags` 可选：拖拽 ghost 复用时传 `('dragghost',)`，松手随预览层一起清掉。
         """
         m = ui_theme.MAP
         fill = m.get('cm_fill', '#AF3516')
         ring = m.get('cm_ring', '#37BF1E')
         cross = m.get('cm_x', '#F0E020')
         c.create_oval(cx - rx, cy - ry, cx + rx, cy + ry,
-                      fill=fill, outline=ring, width=lw, tags=('cellmark',))
+                      fill=fill, outline=ring, width=lw, tags=tags)
         ex, ey = 0.78 * rx, 0.78 * ry
         c.create_line(cx - ex, cy - ey, cx + ex, cy + ey,
-                      fill=cross, width=xw, tags=('cellmark',))
+                      fill=cross, width=xw, tags=tags)
         c.create_line(cx - ex, cy + ey, cx + ex, cy - ey,
-                      fill=cross, width=xw, tags=('cellmark',))
+                      fill=cross, width=xw, tags=tags)
+
+    # ---------------- ★2026-12-29 单元标记：像素拾取 / 左键拖动 / Delete 与右键菜单 ----------------
+    def _mv_mark_screen(self, x0, y0):
+        """单元标记（格坐标）→ 画布像素中心 `(cx, cy)`（与两种视图的绘制完全同口径）。"""
+        if self._mv_tm_on():
+            return self._mv_tm_c(int(x0), int(y0))
+        st = getattr(self, 'mv_state', None) or {}
+        s = max(1, int(st.get('scale') or 8))
+        mx, my = self._mv_cell(int(x0), int(y0))
+        sx = s * self._mv_xscale()
+        return (mx * sx + sx / 2.0, my * s + s / 2.0)
+
+    def _mv_mark_radii(self):
+        """单元标记绘制椭圆的半宽/半高 `(rx, ry)`（与 `_mv_draw_markers` / tm 版一致）。"""
+        if self._mv_tm_on():
+            z = max(1, int(self._mv_tm_geom().get('zoom') or 1))
+            return (15.0 * z, 8.5 * z)
+        st = getattr(self, 'mv_state', None) or {}
+        s = max(1, int(st.get('scale') or 8))
+        sx = s * self._mv_xscale()
+        return (max(4.0, min(sx * 0.48, 22.0)), max(2.5, min(s * 0.42, 12.0)))
+
+    def _mv_pick_mark_at(self, event):
+        """鼠标位置落在哪个单元标记椭圆上 → `{'marker': m, 'others': [...]}` 或 None。
+
+        判据：
+          · 「单元标记」勾选必须开着（看不见的不拖）；
+          · 非真图倍率 s<2 时本来就没画标记，也不响应；
+          · 椭圆方程 `(dx/rx)^2 + (dy/ry)^2 <= 1.3`（比外接矩形准，少抢路径点旗杆/牌子）；
+          · 同一格挂多个 CellTag 时，拖动离点击像素最近的那个，并在 `others` 里带回同格其它标记。
+        """
+        if not self.doc:
+            return None
+        try:
+            if not bool(getattr(self, 'mv_marks', None) and self.mv_marks.get()):
+                return None
+        except Exception:
+            return None
+        if not self._mv_tm_on():
+            st = getattr(self, 'mv_state', None) or {}
+            if int(st.get('scale') or 1) < 2:
+                return None
+        try:
+            px = self.mv_canvas.canvasx(event.x)
+            py = self.mv_canvas.canvasy(event.y)
+        except Exception:
+            return None
+        rx, ry = self._mv_mark_radii()
+        best = None
+        for m in (self._mv_marks_data() or []):
+            try:
+                cx, cy = self._mv_mark_screen(m['x'], m['y'])
+            except Exception:
+                continue
+            q = ((px - cx) / rx) ** 2 + ((py - cy) / ry) ** 2
+            if q <= 1.3 and (best is None or q < best[0]):
+                best = (q, m)
+        if best is None:
+            return None
+        m0 = best[1]
+        others = [m for m in self._mv_marks_data()
+                  if (int(m['x']), int(m['y'])) == (int(m0['x']), int(m0['y']))
+                  and int(m['cell_key']) != int(m0['cell_key'])]
+        return {'marker': m0, 'others': others}
+
+    def _mv_check_mark_drop(self, m, nx, ny):
+        """单元标记能否落到 `(nx, ny)` → `(ok, reason)`（只读）。"""
+        try:
+            W, H = self._mv_cell_space()
+        except Exception:
+            W = H = 0
+        if W and H and not (0 <= nx < W and 0 <= ny < H):
+            return False, '目标 (%d,%d) 超出地图范围 %d×%d' % (nx, ny, W, H)
+        try:
+            return self.doc.check_cell_marker_move(m, nx, ny)
+        except Exception as e:
+            return False, '检查失败：%s' % e
+
+    def _mv_draw_mark_drag_ghost(self, p, nx, ny, ok, msg):
+        """单元标记拖拽预览：目标格绿/红高亮 + 目标位置画同款椭圆叉 + 原格虚线框 + 标签。"""
+        c = self.mv_canvas
+        try:
+            c.delete('dragghost')
+        except Exception:
+            _swallow()
+        m = p['obj']
+        sx, sy = p.get('src') or p['cell']
+        outline = '#16A34A' if ok else '#DC2626'
+        fill = '#86EFAC' if ok else '#FCA5A5'
+        tm = self._mv_tm_on()
+
+        def _cell_shape(x, y, **kw):
+            if tm:
+                z = int(self._mv_tm_geom().get('zoom') or 1)
+                cx, cy = self._mv_tm_c(x, y)
+                pts = (cx, cy - 15 * z, cx + 30 * z, cy, cx, cy + 15 * z, cx - 30 * z, cy)
+                return c.create_polygon(*pts, tags=('dragghost',), **kw)
+            dx, dy = self._mv_cell(x, y)
+            s = self._mv_scale_now()
+            sxp = s * self._mv_xscale()
+            return c.create_rectangle(dx * sxp, dy * s, (dx + 1) * sxp, (dy + 1) * s,
+                                      tags=('dragghost',), **kw)
+
+        try:
+            _cell_shape(nx, ny, fill=fill, outline='', stipple='gray50')
+            _cell_shape(nx, ny, fill='', outline=outline, width=2)
+            _cell_shape(sx, sy, fill='', outline='#FACC15', width=2, dash=(4, 3))
+            cx, cy = self._mv_mark_screen(nx, ny)
+            rx, ry = self._mv_mark_radii()
+            lw = max(1, int(round(rx / 8.0)))
+            xw = max(1, int(round(rx / 8.0)))
+            self._mv_draw_cellmark_shape(c, cx, cy, rx, ry, lw, xw, tags=('dragghost',))
+        except Exception:
+            _swallow()
+        nm = m.get('trigger_name') or (m.get('trigger') or '?')
+        label = '单元标记 %08X「%s」→ (%d,%d)%s' % (
+            int(m['cell_key']), nm, nx, ny, '' if ok else ('\n不可放：' + msg))
+        try:
+            if tm:
+                z = int(self._mv_tm_geom().get('zoom') or 1)
+                tx, ty = self._mv_tm_c(nx, ny)
+                ty -= (20 * z + 10)
+            else:
+                dx, dy = self._mv_cell(nx, ny)
+                s = self._mv_scale_now()
+                tx, ty = (dx + 0.5) * s * self._mv_xscale(), dy * s - 6
+            tid = c.create_text(tx + 4, ty - 10, anchor='w', text=label,
+                                fill='#14532D' if ok else '#991B1B',
+                                font=('Microsoft YaHei UI', 9, 'bold'), tags=('dragghost',))
+            bb = c.bbox(tid)
+            if bb:
+                rid = c.create_rectangle(bb[0] - 5, bb[1] - 3, bb[2] + 5, bb[3] + 3,
+                                         fill='#FFF8DC' if ok else '#FEE2E2',
+                                         outline=outline, width=1, tags=('dragghost',))
+                try:
+                    c.tag_lower(rid, tid)
+                except Exception:
+                    _swallow()
+        except Exception:
+            _swallow()
+
+    def _mv_after_mark_refresh(self, sel_x, sel_y):
+        """单元标记增删/移动后：清缓存、重画标记层、选中目标格并刷新信息栏。"""
+        st = getattr(self, 'mv_state', None) or {}
+        st['marks'] = None
+        st['sel'] = (int(sel_x), int(sel_y))
+        try:
+            self.mv_canvas.delete('cellmark')
+            self._mv_draw_markers(self.mv_canvas)
+            self._mv_draw_sel()
+        except Exception:
+            _swallow()
+        try:
+            self.mv_gx.set(str(int(sel_x)))
+            self.mv_gy.set(str(int(sel_y)))
+        except Exception:
+            _swallow()
+        try:
+            self.mv_info.config(text=self._mv_info_text(int(sel_x), int(sel_y)))
+        except Exception:
+            _swallow()
+
+    def _mv_finish_mark_drag(self, m, sx, sy, cell):
+        """松开左键：把单元标记 `m` 从 (sx,sy) 挪到目标格 `cell`（只写内存存档）。"""
+        if not cell:
+            self._mv_after_mark_refresh(sx, sy)
+            self.status.set('已放回原位 (%d,%d)，未改动' % (sx, sy))
+            return False
+        nx, ny = int(cell[0]), int(cell[1])
+        if (nx, ny) == (sx, sy):
+            self._mv_after_mark_refresh(sx, sy)
+            self.status.set('已放回原位 (%d,%d)，未改动' % (sx, sy))
+            return False
+        ok, why = self._mv_check_mark_drop(m, nx, ny)
+        if not ok:
+            try:
+                self.bell()
+            except Exception:
+                _swallow()
+            self._mv_after_mark_refresh(sx, sy)
+            self.mv_info.config(text='未移动单元标记（仍在格 (%d,%d)）：\n%s'
+                                     % (sx, sy, why))
+            self.status.set('未移动单元标记 %08X：%s' % (int(m['cell_key']), why))
+            return False
+        try:
+            info = self.doc.move_cell_marker(m, nx, ny)
+        except Exception as e:
+            self._mv_after_mark_refresh(sx, sy)
+            self.status.set('移动单元标记失败（未落盘）：%s' % e)
+            messagebox.showerror('移动失败', '单元标记移到 (%d,%d) 失败：\n%s' % (nx, ny, e),
+                                 parent=self)
+            return False
+        self._mv_after_mark_refresh(nx, ny)
+        nm = info.get('trigger_name') or (info.get('trigger') or '?')
+        msg = ('已把单元标记 CellTag %08X（触发「%s」）从 (%d,%d) 移到 (%d,%d)。\n'
+               '做法：源格 CellClass +80 清 0、目标格 CellClass +80 写入该 CellTag 自键；'
+               'CellTag 挂接总数不变（仍为 %d），存档长度不变。\n'
+               '改的是当前内存里的存档，确认无误后请点「保存 / 另存为新文件」写盘；'
+               '只改存档、不写 .map。'
+               % (info['cell_key'], nm, sx, sy, nx, ny, info['count']))
+        try:
+            self.mv_info.config(text=msg)
+        except Exception:
+            _swallow()
+        self.status.set('移动完成：单元标记 %08X (%d,%d) → (%d,%d)（挂接总数 %d 不变）'
+                        % (info['cell_key'], sx, sy, nx, ny, info['count']))
+        return True
+
+    def mv_delete_marker_one(self, m, confirm=False, parent=None):
+        """精准删除**一条**单元标记（按它的 `link_off` + `cell_key`），返回是否删成。"""
+        if not self.doc or not m:
+            return False
+        x, y = int(m['x']), int(m['y'])
+        nm = m.get('trigger_name') or (m.get('trigger') or '?')
+        if confirm:
+            if not messagebox.askyesno(
+                    '删除单元标记',
+                    '删除 (%d,%d) 上 CellTag %08X（触发「%s」）的单元标记？\n\n'
+                    '该格 CellClass +80 清 0、CellTag 挂接数 %d → %d，对象不删、长度不变。\n'
+                    '只改内存存档，不保存即还原。' % (x, y, m['cell_key'], nm,
+                                                     m['count'], max(0, m['count'] - 1)),
+                    parent=parent or self):
+                return False
+        try:
+            self.doc.clear_cell_marker(m, rescan=True)
+        except Exception as e:
+            messagebox.showwarning('删除失败', '(%d,%d) CellTag %08X：%s' % (x, y, m['cell_key'], e),
+                                   parent=parent or self)
+            return False
+        self._mv_after_mark_refresh(x, y)
+        self.status.set('已删除 (%d,%d) 的单元标记 CellTag %08X（挂接数 %d → %d）—— 记得保存写盘'
+                        % (x, y, m['cell_key'], m['count'], max(0, m['count'] - 1)))
+        return True
+
+    def _mv_on_delete_key(self, _ev=None):
+        """按 Delete：直接删除当前选中格上的全部单元标记（不弹窗；只改内存，不保存即还原）。"""
+        st = getattr(self, 'mv_state', None)
+        if not self.doc or not st or not st.get('sel'):
+            return
+        x, y = st['sel']
+        try:
+            ms = self.doc.cell_markers_at(x, y)
+        except Exception:
+            return
+        if not ms:
+            return
+        okn, errs = 0, []
+        for i, m in enumerate(ms):
+            try:
+                self.doc.clear_cell_marker(m, rescan=(i == len(ms) - 1))
+                okn += 1
+            except Exception as e:
+                errs.append(str(e))
+        self._mv_after_mark_refresh(x, y)
+        self.status.set('Delete：已删除 (%d,%d) 的 %d 个单元标记（只改内存，不保存即还原）%s'
+                        % (x, y, okn, ('，%d 个失败' % len(errs)) if errs else ''))
+
+    def _mv_mark_context_menu(self, ev):
+        """右键单击地图格：弹出单元标记菜单（右键按住拖动仍是平移画面）。"""
+        if not self.doc:
+            return
+        cell = self._mv_event_cell(ev)
+        if not cell:
+            return
+        x, y = int(cell[0]), int(cell[1])
+        st = getattr(self, 'mv_state', None)
+        if st is not None:
+            st['sel'] = (x, y)
+            self._mv_refresh_sel()
+            try:
+                self.mv_info.config(text=self._mv_info_text(x, y))
+            except Exception:
+                _swallow()
+        try:
+            ms = self.doc.cell_markers_at(x, y)
+        except Exception:
+            ms = []
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label='格子 (%d,%d)　左键按住绿圈黄叉可拖动' % (x, y),
+                         state='disabled')
+        menu.add_separator()
+        if ms:
+            for m in ms[:10]:
+                nm = m.get('trigger_name') or (m.get('trigger') or '?')
+                menu.add_command(
+                    label='🗑 删除 CellTag %08X（%s，挂接 %d）' % (m['cell_key'], nm, m['count']),
+                    command=lambda mm=m: self.mv_delete_marker_one(mm, confirm=False))
+            if len(ms) > 10:
+                menu.add_command(
+                    label='🗑 删除该格全部 %d 个标记' % len(ms),
+                    command=lambda: self.mv_delete_markers())
+        else:
+            menu.add_command(label='该格没有单元标记', state='disabled')
+        menu.add_separator()
+        menu.add_command(label='📋 列出全部单元标记…', command=self.mv_list_markers)
+        try:
+            menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
 
     def _mv_on_marks(self):
         """勾选变化 ⇒ **只重画标记层**（不重绘整图：大图全量要 2 秒以上）。"""
@@ -1222,7 +1529,7 @@ class MapViewPage(object):
         frm = ttk.Frame(dlg, padding=8)
         frm.pack(fill='both', expand=True)
         ttk.Label(frm, text='双击一行 = 跳到该格；选中多行可一次删除。'
-                            '只改存档，不写 .map。',
+                            '在地图上左键按住绿圈黄叉可直接拖动，选中格按 Delete 也可删。只改存档，不写 .map。',
                   foreground=ui_theme.T['muted']).pack(anchor='w', pady=(0, 6))
         wrap = ttk.Frame(frm)
         wrap.pack(fill='both', expand=True)
@@ -2481,7 +2788,9 @@ class MapViewPage(object):
         return 'break'
 
     def _mv_drag_start(self, ev):
-        """右键按下：开始拖动画布（平移视图）。"""
+        """右键按下：开始拖动画布（平移视图）；同时记起点供「右键单击弹菜单」判定。"""
+        self._mv_r_press = (int(getattr(ev, 'x', 0)), int(getattr(ev, 'y', 0)))
+        self._mv_r_moved = False
         try:
             self.mv_canvas.scan_mark(ev.x, ev.y)
             self.mv_canvas.configure(cursor='fleur')
@@ -2492,17 +2801,30 @@ class MapViewPage(object):
     def _mv_drag_move(self, ev):
         """右键拖动：画布跟手平移。"""
         try:
+            r0 = getattr(self, '_mv_r_press', None)
+            if r0 and (int(ev.x) - r0[0]) ** 2 + (int(ev.y) - r0[1]) ** 2 >= 25:
+                self._mv_r_moved = True
             self.mv_canvas.scan_dragto(ev.x, ev.y, gain=1)
         except Exception:
             _swallow()
         return 'break'
 
-    def _mv_drag_end(self, _ev=None):
-        """松开右键：恢复光标。"""
+    def _mv_drag_end(self, ev=None):
+        """松开右键：恢复光标；若几乎没移动（右键单击）⇒ 弹出单元标记操作菜单。"""
+        moved = getattr(self, '_mv_r_moved', False)
+        r0 = getattr(self, '_mv_r_press', None)
+        self._mv_r_press = None
+        self._mv_r_moved = False
         try:
             self.mv_canvas.configure(cursor='')
         except Exception:
             _swallow()
+        if ev is not None and r0 is not None and not moved:
+            try:
+                if (int(ev.x) - r0[0]) ** 2 + (int(ev.y) - r0[1]) ** 2 < 25:
+                    self._mv_mark_context_menu(ev)
+            except Exception:
+                _swallow()
         return 'break'
 
     def _mv_cancel_render_job(self):
@@ -3660,10 +3982,25 @@ class MapViewPage(object):
         """
         self._mv_l_press = None
         try:
+            self.mv_canvas.focus_set()     # 让 Delete 键作用在地图上，而不是还留在输入框里
+        except Exception:
+            _swallow()
+        try:
             self.mv_click(event)
         except Exception:
             _swallow()
         if not self.doc:
+            return
+        # ★2026-12-29：单元标记画在路径点/单位之上 ⇒ 像素命中也最先查它（绿圈黄叉椭圆）
+        hit_m = self._mv_pick_mark_at(event)
+        if hit_m:
+            m0 = hit_m['marker']
+            mx, my = int(m0['x']), int(m0['y'])
+            self._mv_l_press = {
+                'cell': (mx, my), 'src': (mx, my), 'b_off': (0, 0),
+                'px': int(getattr(event, 'x', 0)), 'py': int(getattr(event, 'y', 0)),
+                'kind': 'cellmark', 'obj': dict(m0), 'dragging': False, 'rcache': {},
+            }
             return
         try:
             wp_on = bool(getattr(self, 'mv_wp', None) and self.mv_wp.get())
@@ -3714,14 +4051,23 @@ class MapViewPage(object):
                 self.mv_canvas.config(cursor='fleur')
             except Exception:
                 _swallow()
-            what = ('%d 号路径点' % p['obj']['n']) if p['kind'] == 'waypoint' \
-                else (p['obj'].get('type') or '')
+            if p['kind'] == 'waypoint':
+                what = '%d 号路径点' % p['obj']['n']
+            elif p['kind'] == 'cellmark':
+                what = '单元标记 CellTag %08X' % int(p['obj']['cell_key'])
+            else:
+                what = p['obj'].get('type') or ''
             self.status.set('拖拽移动中：%s —— 拖到目标位置松开左键放下（绿可放 / 红不可放）'
                             % what)
         cell = self._mv_event_cell(event)
         p['hover_cell'] = tuple(cell) if cell else None
         if not cell:
             self.mv_canvas.delete('dragghost')
+            return
+        if p['kind'] == 'cellmark':
+            mx, my = int(cell[0]), int(cell[1])
+            ok, msg = self._mv_check_mark_drop(p['obj'], mx, my)
+            self._mv_draw_mark_drag_ghost(p, mx, my, ok, msg)
             return
         if p['kind'] == 'waypoint':
             wx, wy = int(cell[0]), int(cell[1])
@@ -3766,6 +4112,10 @@ class MapViewPage(object):
             return
         kind, obj = p['kind'], p['obj']
         sx, sy = p.get('src') or p['cell']
+        if kind == 'cellmark':
+            cell = self._mv_event_cell(event) or p.get('hover_cell')
+            self._mv_finish_mark_drag(obj, int(sx), int(sy), cell)
+            return
         if kind == 'waypoint':
             cell = self._mv_event_cell(event) or p.get('hover_cell')
             self._mv_finish_wp_drag(obj['n'], int(sx), int(sy), cell)

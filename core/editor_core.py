@@ -18685,8 +18685,11 @@ class SaveDoc(object):
                 off = node_of.get(int(key))
                 if off is None:                 # +80 = 0（99% 的格）或挂了别的东西
                     continue
-                if pl[i + 8:i + 12] != self.CELL_MARK_TAIL:
-                    continue                    # 挂接点后面恒为 -1
+                # ★2026-12-29（拖动落格需要）：去掉旧的「+88 恒为 ffffffff」过滤。
+                #   实测 ALL01UMD 档 409 个真实挂接（+80 == 本档 CellTag 自键）里 81 个
+                #   在 +88 是 0x1E/0x70 等其它值（+88 不是标记专属字段）；若继续过滤，
+                #   把标记拖到这类格子上后地图上就会"凭空消失"。判据 `key in node_of`
+                #   已经限定 +80 必须是本档真实 CellTag 自键，足够精确。
                 if not (0 <= x < 2048 and 0 <= y < 2048):
                     continue
                 tag_key = int(struct.unpack_from('<I', pl, off + CELL_TAGKEY_OFF)[0])
@@ -18764,6 +18767,85 @@ class SaveDoc(object):
                 setattr(self, a, None)
         if rescan:
             # 批量删时前面几条可以先不重扫（rescan=False），最后一条再扫。
+            try:
+                self.invalidate_caches(rescan=True)
+            except Exception:
+                _swallow()
+        return info
+
+    def check_cell_marker_move(self, marker, nx, ny):
+        """把单元标记从 `(marker['x'], marker['y'])` 拖到 `(nx, ny)` 能否落 → `(ok, reason)`。
+
+        只读不写。单元标记不是独立对象，而是「该格 CellClass `+80` 存着 CellTag 自键」，
+        所以移动 = 把源格 `+80` 清 0、目标格 `+80` 写上同一个 CellTag 自键：
+          · 目标格必须有 CellClass 对象（在 `cell_offsets()` 里）；
+          · 目标格 `+80` 当前必须为 0（或已是同一个 CellTag 自键）；挂了别的 CellTag 则拒绝；
+          · 源格 `+80` 当前仍须等于该 CellTag 自键（防拿旧 dict 误改）。
+        """
+        nx, ny = int(nx), int(ny)
+        x, y = int(marker['x']), int(marker['y'])
+        cell_key = int(marker['cell_key'])
+        link_off = int(marker['link_off'])
+        if not (0 <= link_off <= len(self.plain) - 4):
+            return False, '源格挂接偏移越界（%d）' % link_off
+        cur_src = struct.unpack_from('<I', self.plain, link_off)[0]
+        if cur_src != cell_key:
+            return False, ('源格 (%d,%d) 现在挂的不是 CellTag %08X（实际 0x%08X），'
+                           '存档可能已被其它操作改动' % (x, y, cell_key, cur_src))
+        if (nx, ny) == (x, y):
+            return True, ''
+        try:
+            obj = self.cell_offsets().get((nx, ny))
+        except Exception as e:
+            return False, '读取格对象索引失败：%s' % e
+        if obj is None:
+            return False, '目标 (%d,%d) 不在存档的格对象表里' % (nx, ny)
+        dst_link = int(obj) + self.CELL_TAGLINK_OFF
+        if dst_link + 4 > len(self.plain):
+            return False, '目标格挂接字段越界'
+        cur_dst = struct.unpack_from('<I', self.plain, dst_link)[0]
+        if cur_dst == cell_key:
+            return False, ('目标格 (%d,%d) 已经有这个 CellTag 的单元标记了，'
+                           '每格留一个即可（拖过去会丢掉一个标记）' % (nx, ny))
+        if cur_dst:
+            return False, ('目标格 (%d,%d) 已挂着另一条单元标记（CellTag %08X），'
+                           '请先删掉它或换个格子' % (nx, ny, cur_dst))
+        return True, ''
+
+    def move_cell_marker(self, marker, nx, ny, dry_run=False, rescan=True):
+        """把单元标记挪到 `(nx, ny)`（**只改源/目标两格 CellClass +80，共 8 字节，长度不变**）。
+
+        `CellTag +64` 挂接总数**不变**（一格解挂、另一格挂上，净增减 0），
+        CellTag / 标签 / 触发定义全部不动。返回 info dict；`dry_run=True` 只校验不写。
+        """
+        nx, ny = int(nx), int(ny)
+        ok, why = self.check_cell_marker_move(marker, nx, ny)
+        if not ok:
+            raise ValueError(why)
+        pl = self.plain
+        x, y = int(marker['x']), int(marker['y'])
+        cell_key = int(marker['cell_key'])
+        src_link = int(marker['link_off'])
+        dst_obj = self.cell_offsets().get((nx, ny))
+        dst_link = int(dst_obj) + self.CELL_TAGLINK_OFF
+        cell_off = int(marker['cell_off'])
+        info = {'x': x, 'y': y, 'nx': nx, 'ny': ny,
+                'cell_key': cell_key, 'tag_key': marker.get('tag_key'),
+                'trigger': marker.get('trigger'),
+                'trigger_name': marker.get('trigger_name'),
+                'src_link': src_link, 'dst_link': dst_link,
+                'count': int(struct.unpack_from('<I', pl, cell_off + CELL_COUNT_OFF)[0]),
+                'unchanged': (nx, ny) == (x, y)}
+        if dry_run or info['unchanged']:
+            info['dry_run'] = bool(dry_run)
+            return info
+        pl[src_link:src_link + 4] = b'\x00\x00\x00\x00'
+        pl[dst_link:dst_link + 4] = struct.pack('<I', cell_key)
+        for a in ('_cellmarks', '_celltags', '_attov', '_instmaps', '_linkmaps',
+                  '_celltag_timer_memo'):
+            if hasattr(self, a):
+                setattr(self, a, None)
+        if rescan:
             try:
                 self.invalidate_caches(rescan=True)
             except Exception:
