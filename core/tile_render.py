@@ -1393,7 +1393,7 @@ def _terrain_registry(vfs):
 def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                     mp=None, use_level=True, overlays=None, terrain_objs=None,
                     draw_overlays=True, draw_trees=True,
-                    units=None, buildings=None, draw_entities=True):
+                    units=None, buildings=None, draw_entities=True, yield_cb=None):
     """真实 TMP 底图 → (w, h, bytearray RGB, meta)。
 
     `mp` 取 `map_render.parse_map` 的结果（IsoMapPack5 原始 (x,y) 等距坐标）。
@@ -1419,6 +1419,19 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
       · 画在底图之后（底图整张 → 覆盖物按引擎序 → 地形对象按引擎序）。
     """
     import map_render as _mr
+    # ★2026-12-30：可选 `yield_cb`（仅 GUI 后台预加载传入；离线/主线程调用为 None 零开销影响）——
+    #   让后台渲染线程能定期**主动 sleep 释放 GIL**、响应窗口最大化让路与换档立即取消，
+    #   避免纯 Python 像素循环每 5ms 抢 GIL 把主线程 Tk 重绘压成挤牙膏（开档最大化花屏根因）。
+    _yc_cnt = [0]
+
+    def _tick():
+        if yield_cb is None:
+            return
+        _yc_cnt[0] += 1
+        if _yc_cnt[0] >= 32:
+            _yc_cnt[0] = 0
+            yield_cb()
+
     if mp is None:
         mp = _mr.parse_map(map_path)
     tdef = _theater_def(mp.get('theater'))
@@ -1508,6 +1521,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
         cells = sorted(terrain.keys(), key=lambda k: (k[0] + k[1], k[0]))
     n_fill = 0
     for rx, ry in cells:
+        _tick()
         rec = terrain.get((rx, ry))
         if rec is None:
             if not (W and H):            # 无声明尺寸：不填充
@@ -1879,6 +1893,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                 n_units += 1
 
         for it in (units or ()):              # dict 或 (x, y, type, house[, class[, facing]])
+            _tick()
             if isinstance(it, dict):
                 rx, ry = it.get('x'), it.get('y')
                 tname = it.get('type')
@@ -1904,6 +1919,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             _put(rx, ry, tname, cls, house, facing, unit_fallback)
 
         for it in (buildings or ()):          # dict 或 (x, y, type, house)
+            _tick()
             if isinstance(it, dict):
                 rx, ry, tname, house = (it.get('x'), it.get('y'),
                                         it.get('type'), it.get('house'))
@@ -1950,6 +1966,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     # 绘制序 = 引擎序（rx+ry 升序，同排 rx 升序）—— 已在 diamond_cells 里排好
     stride = w * 3
     for _s, _rx, sx, sy, cell, pl_anim in placed:
+        _tick()
         dx = sx - min_x
         dy = sy - min_y
         for j, i, rgb in _cell_runs(cell, pal):
@@ -1968,6 +1985,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                        _frame_runs(_afr, pal))
     # 覆盖物：底图之后、按引擎格序（盘按类型分流：墙/围栏=unit、矿=theater、桥/岩石=iso）
     for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
+        _tick()
         _blit_runs(buf, stride, w, h, x0 - min_x, y0 - min_y, _frame_runs(fr, fr_pal))
     # 地形对象（树/石）与单位/建筑**同一条深度队列**：引擎按 (rx+ry, rx) 统一排序，
     #   树在建筑前面（格子更靠下/靠右）时树盖住建筑。之前树全画完再画单位建筑
@@ -1975,6 +1993,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     #   每项「先影后体」（影子只压暗，与树同法）。
     for _s, _rx, ax, ay, shp, body, shadow, _pal in sorted(
             tree_items + ent_items, key=lambda e: (e[0], e[1])):
+        _tick()
         if shadow:
             _blit_shadow(buf, stride, w, h,
                          ax + shadow['x'] - shp['w'] // 2 - min_x,

@@ -432,12 +432,32 @@ class SearchPage(object):
         # ★2026-10-28（审查 P0-4）：玩家可能在目录框里直接改了路径却没点刷新 ⇒
         #   开档前再同步一次，保证 core 用的是最新的游戏目录。
         self._sync_game_dir()
+        # ★2026-12-30：一决定换档就立即作废并叫停还在跑的旧后台地图预加载
+        #   （原来要到第 5 步 _mv_reset 才作废，导致开档解码和前 4 步里它还在抢 GIL/CPU）。
+        try:
+            self._mv_bg_gen = getattr(self, '_mv_bg_gen', 0) + 1
+            _bg = getattr(self, '_mv_bg', None)
+            if _bg and _bg.get('state') == 'loading':
+                _bg['state'] = 'stale'
+        except Exception:
+            _swallow()
         self._pending_load = True
         self._t_load = time.time()
         self.pbar.start(12)
         self.status.set('正在解码 %s …' % os.path.basename(path))
 
         def work():
+            try:
+                # 解码线程调低 OS 优先级：打开大档立刻最大化时少抢主线程重绘的 CPU
+                if sys.platform.startswith('win'):
+                    try:
+                        import ctypes as _ct
+                        _ct.windll.kernel32.SetThreadPriority(
+                            _ct.windll.kernel32.GetCurrentThread(), -1)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
             try:
                 doc = SaveDoc(path)
                 self.q.put(('loaded', doc))
@@ -665,10 +685,26 @@ class SearchPage(object):
         self.after(1, self._run_doc_stage)
 
     def _run_doc_stage(self):
-        """走一步 + 刷一次界面；走完收进度条。"""
+        """走一步 + 刷一次界面；走完收进度条。
+
+        ★2026-12-30：加重入保护（`self.update()` 期间若有回调/定时器再进来直接退出，
+          外层串行 after(1) 链不会断，不会重复 pop 步骤、也不会交错改界面导致残影）。
+        """
         steps = getattr(self, '_st_steps', None)
         if not steps:
             return
+        if getattr(self, '_in_doc_stage', False):
+            return
+        self._in_doc_stage = True
+        try:
+            self._run_doc_stage_body(steps)
+        finally:
+            self._in_doc_stage = False
+
+    def _run_doc_stage_body(self, steps):
+        # 开档步骤运行期间让任何旧后台任务主动让路（最大化/重排期间互不抢 GIL）
+        self._mv_bg_yield_until = max(getattr(self, '_mv_bg_yield_until', 0.0),
+                                      time.time() + 1.5)
         done = self._st_total - len(steps)
         name, fn = steps.pop(0)
         try:

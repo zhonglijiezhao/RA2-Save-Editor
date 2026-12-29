@@ -42,6 +42,11 @@ import tkinter as tk
 import ui_theme
 _HERE = _ROOT
 
+
+class _MvBgCancelled(Exception):
+    """后台地图预加载被作废（换档/手动选图/新预加载）⇒ 立即中止计算退出，不再白跑抢 GIL。"""
+
+
 class MapViewPage(object):
     def _tab_mapview(self, nb):
         f = ttk.Frame(nb, padding=8)
@@ -501,6 +506,11 @@ class MapViewPage(object):
         self._mv_bg_gen = 0
         self._mv_vfs_lock = threading.Lock()
         self._mv_present_ticket = 0
+        # ★2026-12-30 防「最大化花屏」：窗口尺寸活动让路时间戳（主线程写、后台只读普通 float）
+        self._mv_last_root_cfg = 0.0
+        self._mv_bg_yield_until = 0.0
+        self._mv_bg_sched_token = None
+        self.bind('<Configure>', self._on_root_cfg_for_mv, add='+')
         return f
 
     def _mv_reset(self, lazy=False):
@@ -583,8 +593,54 @@ class MapViewPage(object):
         except Exception:
             return False
 
-    def _mv_start_bg_load(self):
-        """开档步骤全部走完后调用（主线程）：收集 UI 参数快照并启动后台地图预加载线程。"""
+    def _on_root_cfg_for_mv(self, ev):
+        """根窗口 `<Configure>`（最大化/还原/拖拽改尺寸）：通知后台预加载主动让路。
+
+        ⚠ 子控件的 `<Configure>` 也会沿 bindtags 冒泡到根窗口 ⇒ 只认 `ev.widget is self`。
+        """
+        try:
+            if ev is not None and getattr(ev, 'widget', None) is not self:
+                return
+        except Exception:
+            return
+        now = time.time()
+        self._mv_last_root_cfg = now
+        # 让路窗口拉到 1.0s：覆盖最大化动画及随后的 tree_fit 延迟列宽重算（after 链），
+        # 期间后台一直睡，主线程独享 GIL 一口气把重排+重绘画完
+        self._mv_bg_yield_until = max(getattr(self, '_mv_bg_yield_until', 0.0), now + 1.0)
+
+    def _mv_bg_yield_cb(self, gen):
+        """后台渲染线程的让路/取消钩子（在后台线程里被 `render_true_map` 定期调用）。"""
+        if gen != getattr(self, '_mv_bg_gen', 0):
+            raise _MvBgCancelled()
+        now = time.time()
+        until = getattr(self, '_mv_bg_yield_until', 0.0)
+        if now < until:
+            # 窗口正在最大化/resize 或开档步骤进行中：睡到让路期结束（彻底不占 GIL）
+            end = min(until, now + 2.0)
+            while time.time() < end:
+                time.sleep(0.025)
+                if gen != getattr(self, '_mv_bg_gen', 0):
+                    raise _MvBgCancelled()
+            return
+        # 常规：sleep(0) 主动让出当前 GIL 时间片（微秒级返回，绝不触发 Windows 15ms 时钟粒度，
+        # 不会像 sleep(0.0012) 那样每 32 格睡 1.5ms 把后台拖慢好几倍）。
+        time.sleep(0)
+
+    def _mv_start_bg_load(self, _retry=0, _token=None, _doc=None):
+        """开档步骤全部走完后调用（主线程）：收集 UI 参数快照并启动后台地图预加载线程。
+
+        若玩家刚开档就最大化（最近 0.9s 内窗口尺寸还在变），延后到窗口稳定后再起线程，
+        让最大化的重排/重绘在没有任何后台 CPU/GIL 争抢的环境下瞬间完成。
+        """
+        if _token is not None:
+            if (_token is not getattr(self, '_mv_bg_sched_token', None)
+                    or _doc is not self.doc):
+                return
+        else:
+            _token = object()
+            self._mv_bg_sched_token = _token
+            _doc = self.doc      # ★规范化：重试 lambda 要传真实 doc，不能把默认参数 None 传下去
         if not self.doc or getattr(self.doc, 'is_vera', False):
             return
         st = getattr(self, 'mv_state', None)
@@ -593,7 +649,16 @@ class MapViewPage(object):
         doc = self.doc
         self._mv_bg_gen = getattr(self, '_mv_bg_gen', 0) + 1
         gen = self._mv_bg_gen
-        self._mv_present_ticket = getattr(self, '_mv_present_ticket', 0) + 1
+        if time.time() - getattr(self, '_mv_last_root_cfg', 0.0) < 0.9:
+            self._mv_bg = {'gen': gen, 'doc': doc, 'state': 'loading', 'err': None}
+            self.mv_lbl.config(text='后台正在准备地图…', foreground=ui_theme.T['muted'])
+            if _retry < 40:
+                self.after(500, lambda: self._mv_start_bg_load(
+                    _retry=_retry + 1, _token=_token, _doc=_doc))
+            return
+        # 启动瞬间先给主线程 0.15s 把手头收尾帧画完
+        self._mv_bg_yield_until = max(getattr(self, '_mv_bg_yield_until', 0.0),
+                                      time.time() + 0.15)
         self.mv_deferred = True
         p = getattr(getattr(doc, '_map', None), 'path', None) or st.get('path')
         if p and not os.path.exists(str(p)):
@@ -639,6 +704,8 @@ class MapViewPage(object):
 
             import map_render as mr
             import tile_render as tr
+            ycb = lambda: self._mv_bg_yield_cb(gen)
+            ycb()
             gdir = params['gdir']
             vfs = None
             with self._mv_vfs_lock:
@@ -701,6 +768,7 @@ class MapViewPage(object):
                     mp['size'] = (max(mp['size'][0], _sv['size'][0]),
                                   max(mp['size'][1], _sv['size'][1]))
                     mp['has_terrain'] = True
+            ycb()
             if mp is None:
                 mp = doc.terrain_from_save(theater)
                 src = 'save'
@@ -738,6 +806,7 @@ class MapViewPage(object):
                 bdata.append({'x': int(x), 'y': int(y),
                               'type': str(b.get('type') or '?'), 'house': str(h or '')})
             udata = []
+            ycb()
             if params['want_true'] and params['want_u']:
                 try:
                     for r in (doc.unit_records() or []):
@@ -787,24 +856,33 @@ class MapViewPage(object):
                         draw_overlays=params['draw_ovl'], draw_trees=params['draw_tree'],
                         units=udata if params['want_u'] else None,
                         buildings=bdata if params['want_u'] else None,
-                        draw_entities=params['want_u'])
+                        draw_entities=params['want_u'], yield_cb=ycb)
                     pack.update({'w': w, 'h': h, 'buf': buf, 'meta': meta})
+                except _MvBgCancelled:
+                    raise
                 except Exception as _etm:
                     pack['tm_err'] = str(_etm)
             if getattr(self, '_mv_bg_gen', 0) != gen:
                 return          # 已被换档/手动选图作废，不再发结果
             self.q.put(('mv_bg', gen, doc, pack))
+        except _MvBgCancelled:
+            # 被换档/手动选图/新预加载作废 ⇒ 已立即停算并释放 GIL，不发错误消息
+            return
         except Exception as e:
             try:
                 self.q.put(('mv_bg_err', gen, doc, str(e)))
             except Exception:
                 _swallow()
 
-    def _mv_on_bg_ready(self, gen, doc, pack):
+    def _mv_on_bg_ready(self, gen, doc, pack, _retry=0):
         """主线程（`_poll` 收到 `('mv_bg', ...)`）：应用数据并生成 PhotoImage。"""
         bg = getattr(self, '_mv_bg', None)
         if (bg is None or bg.get('gen') != gen or bg.get('state') != 'loading'
                 or doc is not self.doc or gen != getattr(self, '_mv_bg_gen', -1)):
+            return
+        # 窗口刚最大化/resize 完的 0.8s 内，延后做 PhotoImage（~0.5s 主线程活），别插在重绘中间
+        if (time.time() - getattr(self, '_mv_last_root_cfg', 0.0) < 0.8) and _retry < 20:
+            self.after(400, lambda: self._mv_on_bg_ready(gen, doc, pack, _retry=_retry + 1))
             return
         # 后台计算期间如果玩家在主线程改过档（明文长度变了），这份预渲染作废并重跑一轮
         if len(doc.plain) != pack.get('plain_len'):

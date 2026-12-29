@@ -105,6 +105,12 @@ app.update()
 dt_enter = time.time() - t1
 chk(dt_enter < 2.0, '后台未就绪时切页立即返回不卡 UI（%.3fs）' % dt_enter, dt_enter)
 _c0 = _rtm_calls[0]
+_mvr_calls = [0]
+_orig_mvr = app.mv_render
+def _count_mvr(*a, **k):
+    _mvr_calls[0] += 1
+    return _orig_mvr(*a, **k)
+app.mv_render = _count_mvr
 t1 = time.time()
 while time.time() - t1 < 120:
     app.update()
@@ -114,8 +120,10 @@ while time.time() - t1 < 120:
 dt_wait = time.time() - t1
 chk(not app.mv_deferred and len(app.mv_canvas.find_all()) > 0,
     '后台完成后地图页自动上屏（等待 %.2fs，图元 %d）' % (dt_wait, len(app.mv_canvas.find_all())))
-chk(_rtm_calls[0] == _c0, '★上屏直接用后台算好的底图，未重跑 render_true_map（%d→%d）'
-    % (_c0, _rtm_calls[0]), _rtm_calls[0] - _c0)
+app.mv_render = _orig_mvr
+chk(_mvr_calls[0] == 0 and app._mv_bg.get('state') == 'shown',
+    '★上屏走预生成底图直接贴图（mv_render 调用 %d 次，bg=%s，未走同步重载）'
+    % (_mvr_calls[0], app._mv_bg.get('state')), (_mvr_calls[0], app._mv_bg.get('state')))
 imgs = [i for i in app.mv_canvas.find_all() if app.mv_canvas.type(i) == 'image']
 chk(len(imgs) >= 1, '画布上有真图底图 image 图元（%d 个）' % len(imgs))
 
