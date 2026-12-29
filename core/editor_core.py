@@ -14757,10 +14757,21 @@ class SaveDoc(object):
           ② 建筑组计数 −1；
           ③ 从各登记表剔掉该建筑的键（每张表各自 −1 计数）；
           ④ 清掉该建筑的全部格子占用（键清 0，并把格−8 / 格+0x1C 的标志位清掉）。
-        ⑤ 伴随对象（0~4 个，键在建筑 `+1388..+1400`）二选一：
-             · `drop_companion=True`  ⇒ **删掉伴随对象**并连登记一起剔 —— **⚠ 会弹框，别用！**
-             · `drop_companion=False`（**默认**）⇒ **保留孤儿伴随**，但把它的格
-               （`+0xC0/+0xC4`）搬到 `orphan_cell`（默认 `(0, 0)`）—— **✅ 实测可用**。
+          ⑤ 伴随对象（0~4 个，键在 `g+16+1388..1400` = 记录 `+0x57C..+0x588`）二选一：
+             · `drop_companion=True`  ⇒ **删掉伴随对象**并连登记一起剔 —— **⚠ 引用未剔净必弹框**。
+             · `drop_companion=False`（**默认**）⇒ **保留孤儿伴随**，但把它的坐标
+               （`obj+0xC0/+0xC4` = Anim 记录 `+0xB0/+0xB4`）搬到 `orphan_cell`
+               （默认 `'auto'` = 全图尺寸 +20 格的地图外坐标）—— **✅ 实测可用**。
+          ★2026-12-29 源码定案（ra2-decomp `src/ra2_i.cpp`、`src/swizzle.cpp`、`src/anim.cpp`）：
+            · 伴随对象 CLSID 前 4 字节 `c3 2d 27 0e` = `CLSID_AnimClass`（0x0E272DC3），
+              即**建筑附属动画对象 AnimClass**，不是 Locomotor、也不是建筑图形本体；
+            · 当年误猜的「卖建筑时必补建的 `c42d270e` 替身对象」（0x0E272DC4）源码实为
+              **`CLSID_InfantryClass`（乘员步兵）**，是卖楼时逃出的士兵，与删除本身无关；
+            · 弹框真因 = `SwizzleManagerClass::Process_Tables`（0x6CF350）：读档时各对象
+              `Load` 用 `Here_I_Am` 上报自键，而所有非 0 指针槽（含全局对象向量元素）经
+              `Swizzle` 进入请求表；对账时请求的键没有任何已加载对象认领 ⇒ 执行 `1/0`
+              除零触发 Internal Error。留孤儿能进是因为孤儿自己会报到；直接删对象则要求
+              所有引用槽与列表项全部剔净。
 
         ★★★★★ **2026-10-16 23:40 玩家实测定案（干净母本 `原存档.SAV`，单变量）**：
           · `A1 删末位空指部(删伴随)` ❌弹框 ；`A2 删中间电厂(删伴随)` ❌弹框 ；
@@ -14840,14 +14851,32 @@ class SaveDoc(object):
                             cells += 1
         out['cells_cleared'] = cells
         self._cellbase_memo = None
-        # ---------------- ⑤ 伴随对象：删（弹框！）或「搬走」（默认，实测可用） ----------------
+        # ---------------- ⑤ 伴随对象（AnimClass）：删（易留悬空引用弹框）或搬走（默认） ----------------
         removed_comp, moved_comp = [], []
-        # ★2026-10-18：默认 'auto' = 挪到**地图外**（尺寸 +50 格）。
-        #   原来的 (0,0) 在地图角上：格子清干净后建筑本体已经没了，但伴随对象的画面还在，
-        #   若玩家探索过那个角就会看到一栋"幽灵电厂"。挪出地图就彻底看不见。
+        # ★2026-12-29 修：默认 'auto' 的落点改用 visible_area()['size']（存档里唯一的 [Map] Size
+        #   全图宽高）+ 20 格，保证落在全图与 LocalSize 之外。
+        #   旧写法用 map_size()（固定偏移 0x348E）+50，实测 ALL01UMD 档在 0x348E 误读成 (7,80)
+        #   ⇒ 孤儿动画被搬到 (57,130)，按 LocalSize (2,5,72,187) 算仍在可视区内（会看到残影）。
+        #   当年 D1 搬到 (300,300) 超出全图已实测新开/重载均正常，+20 格且钳在 ≤480 很安全。
         if orphan_cell == 'auto':
-            _sz = self.map_size()
-            orphan_cell = (_sz[0] + 50, _sz[1] + 50) if _sz else (400, 400)
+            _ox = _oy = None
+            try:
+                _va = self.visible_area()
+                if _va and _va.get('size'):
+                    _ox, _oy = int(_va['size'][0]) + 20, int(_va['size'][1]) + 20
+            except Exception:
+                pass
+            if _ox is None:
+                try:
+                    _sz = self.map_size()
+                    if _sz:
+                        _ox, _oy = int(_sz[0]) + 20, int(_sz[1]) + 20
+                except Exception:
+                    pass
+            if _ox is None:
+                _ox, _oy = 450, 450
+            orphan_cell = (min(480, max(16, _ox)), min(480, max(16, _oy)))
+        out['orphan_target'] = list(orphan_cell) if orphan_cell is not None else None
         if cks and (drop_companion or orphan_cell is not None):
             for ck in list(cks):
                 obj = self._find_comp_obj(pl, ck)
