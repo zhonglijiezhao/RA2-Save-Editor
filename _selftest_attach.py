@@ -123,5 +123,27 @@ except Exception as e:
     print('[8] 新写触发挂接测试: FAIL ✗（异常 %s）' % e)
     ok = False
 
+# [10]/[11] ★2026-12-30：原地改挂接字段不改明文长度，attach_overview 缓存必须立即失效
+#   （玩家实测：解除挂接后保存生效，但界面仍显示挂接 1 处 —— 根因即 _attov 未清）
+try:
+    _c0 = next(x for x in d.attach_overview() if x['node'] == node)['count']
+    d.detach_building(node, field)
+    _itb = next(x for x in d.attach_overview() if x['node'] == node)
+    _ok10 = (_itb['count'] == _c0 - 1
+             and field not in [b['field'] for b in _itb['buildings']])
+    print('[10] 解除后总览立即重算（不手动清缓存）: %s（count %d → %d）'
+          % ('PASS ✓' if _ok10 else 'FAIL ✗', _c0, _itb['count']))
+    ok &= _ok10
+    d.attach_trigger_to_building(node, field)
+    _itc = next(x for x in d.attach_overview() if x['node'] == node)
+    _ok11 = (_itc['count'] == _c0
+             and field in [b['field'] for b in _itc['buildings']])
+    print('[11] 重挂后总览立即重算（不手动清缓存）: %s（count → %d）'
+          % ('PASS ✓' if _ok11 else 'FAIL ✗', _itc['count']))
+    ok &= _ok11
+except Exception as e:
+    print('[10]/[11] 缓存失效自检异常: %s' % e)
+    ok = False
+
 print('结果:', 'PASS ✓' if ok else 'FAIL ✗')
 sys.exit(0 if ok else 1)

@@ -7300,7 +7300,7 @@ class SaveDoc(object):
         self.plain = pl
         for attr in ('_objs', '_events', '_actions', '_ticks', '_celltags', '_ctimerlist',
                      '_instmaps', '_tagobjs', '_tagrecs', '_blds', '_house_econ',
-                     '_custom_houses', '_house_keys_memo', '_houses_memo'):
+                     '_custom_houses', '_house_keys_memo', '_houses_memo', '_attov'):
             if hasattr(self, attr):
                 setattr(self, attr, None)
         o2 = self.trigger_objects(sid)
@@ -7326,6 +7326,9 @@ class SaveDoc(object):
         # ★§202：`buildings()` 有缓存，不改这里 ⇒ 挂上后列表里那栋的挂接键还是 0
         #   （玩家会以为没挂成功；自检也正是这么抓到它的）
         self._blds = None
+        # ★2026-12-30：原地改挂接字段不改变 `len(self.plain)`，`_attov` 键不变会返回
+        #   旧总览 ⇒ 挂接页计数/建筑列表不刷新（解除后仍显示挂着，保存却生效）。
+        self._attov = None
         return old
 
     def celltag_persist(self, node_off):
@@ -7374,6 +7377,7 @@ class SaveDoc(object):
         self.pending_attach.append((field_off, old))
         self._celltags = None
         self._blds = None
+        self._attov = None            # ★2026-12-30：清挂接总览缓存，解除后界面立即重算
         return old
 
     def free_attach_slot(self, cx, cy, mode='zero'):
@@ -18085,6 +18089,7 @@ class SaveDoc(object):
                     # ★再失效一次：上面 celltag_nodes() 建的是**改计数之前**的缓存
                     #   （否则总览会读回 count=0 —— 2026-10-15 自检抓到）
                     self._celltags = None
+                    self._attov = None       # ★2026-12-30：挂接总览缓存一并失效
                     self.pending_attach.extend([(f, 0) for _a, _b, f in attached])
                 warnings.extend(fails)
         return {'trigger_id': sid_t, 'tag_id': sid_g, 'index': idx,

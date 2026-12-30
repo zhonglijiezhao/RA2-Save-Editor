@@ -177,6 +177,8 @@ class AttachPage(object):
     def refresh_attach(self):
         if not hasattr(self, 'tma'):
             return
+        # ★2026-12-30：清空前先记住①的选中行，重扫/重插后恢复高亮（解除挂接后该行仍可选中继续挂）
+        self._attach_keep_sel = tuple(self.tma.selection() or ())
         for tv in (self.tma, self.tb, self.tc):
             tv.delete(*tv.get_children())
         if not self.doc:
@@ -268,7 +270,12 @@ class AttachPage(object):
         except Exception:
             flt = ''
         words = [w for w in flt.split() if w]
-        sel = self.tma.selection()
+        sel = self.tma.selection() or getattr(self, '_attach_keep_sel', ()) or ()
+        if hasattr(self, '_attach_keep_sel'):
+            try:
+                delattr(self, '_attach_keep_sel')
+            except Exception:
+                pass
         self.tma.delete(*self.tma.get_children())
         n = 0
         for iid, vals in (getattr(self, '_attach_rows', None) or []):
@@ -284,6 +291,9 @@ class AttachPage(object):
         keep = [s0 for s0 in sel if s0 in self.tma.get_children()]
         if keep:
             self.tma.selection_set(keep[0])
+        # ★2026-12-30：重插行后若恢复的 iid 与原先相同，Tk 不一定再发 `<<TreeviewSelect>>`，
+        #   导致②明细表不刷新（解除后①已是未挂接、②还留着旧建筑行）⇒ 显式同步一次。
+        self._attach_show_blds()
 
     def _attach_cur(self):
         sel = self.tma.selection()
@@ -533,7 +543,16 @@ class AttachPage(object):
             return
         self._attach_scanned = False
         self.refresh_attach()
-        self.status.set('已解除建筑(字段 0x%X，旧值 0x%08X) 的挂接（尚未保存）'
-                        % (field, old))
+        # ★2026-12-30：① 已重扫（挂接数变为最新，全解完显示「未挂接任何建筑」）、
+        #   ② 已由 _attach_show_blds 同步清空/缩减；状态栏给出明确成功反馈。
+        _remain = next((x.get('count') for x in (self._attach_ov or [])
+                        if x.get('node') == it.get('node')), 0)
+        _bpos = next((b for b in (it.get('buildings') or []) if b.get('field') == field), None)
+        _where = ('格(%d,%d)' % (_bpos['cx'], _bpos['cy'])
+                  if _bpos and _bpos.get('cx') is not None else ('字段 0x%X' % field))
+        self.status.set('✓ 解除挂接成功：%s 已与触发「%s %s」解绑（该触发现挂接 %s 处；'
+                        '列表已刷新，尚未保存，请「原地保存」或「另存为」）'
+                        % (_where, it.get('trigger_id') or '?',
+                           it.get('trigger_name') or '', _remain))
 
     # ---------------- 地图视图 / 选位（2026-10-15） ----------------
