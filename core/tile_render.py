@@ -389,8 +389,43 @@ def parse_pal(data):
 # ⑤ 游戏目录 VFS：散文件 → 顶层 MIX（expandmd* 数字大优先、再 ra2md/ra2）→ 嵌套
 # --------------------------------------------------------------------------- #
 class GameVfs(object):
-    def __init__(self, game_dir):
-        self.dir = game_dir
+    """地图/模型渲染用 VFS：散文件优先，再查 MIX 索引。
+
+    ★2026-12-30（玩家：「存档没有读取到游戏目录下的散装模型和地形文件」）：
+      玩家的存档常在 `D:\\YURI\\SAVE0029.SAV`（散装 `CGMIAM07.shp`、`SAKURA.URB`
+      这类剧场扩展名 SHP、散装 `artmd.ini` 都在存档旁边），而界面记住的「游戏目录」
+      却是另一个目录（如 `E:\\YURI`），甚至那边也有同名旧存档/同名散装 ini。
+      ⇒ `extra_dirs` 传**存档所在目录**等附加搜索目录：
+        · 散装文件查找顺序 = `extra_dirs`（存档目录）→ `self.dir`（游戏目录框）→ MIX；
+          存档目录排最前，保证它自己的 `artmd.ini` 和散装 SHP 成对生效，不被另一
+          游戏目录的同名散装 ini 截胡。
+        · `extra_dirs` 里的顶层 MIX 也参与索引（同档包优先级时排在游戏目录 MIX 前）。
+    """
+
+    # 纯语音/音乐/电影包对地图贴图无用，跳过省索引时间
+    _SKIP_MIX_PREFIX = ('language', 'langmd', 'movmd', 'movies', 'thememd',
+                        'themec', 'taunts')
+
+    @staticmethod
+    def _norm_dir(d):
+        try:
+            return os.path.normcase(os.path.normpath(os.path.abspath(str(d))))
+        except Exception:
+            return None
+
+    def __init__(self, game_dir, extra_dirs=None):
+        self.dir = game_dir or ''
+        ex = []
+        for d in (extra_dirs or ()):
+            nd = self._norm_dir(d)
+            if nd and os.path.isdir(nd) and nd not in ex:
+                ex.append(nd)
+        self.extra_dirs = ex
+        sd = list(ex)
+        nd0 = self._norm_dir(self.dir) if self.dir else None
+        if nd0 and os.path.isdir(nd0) and nd0 not in sd:
+            sd.append(nd0)
+        self._search_dirs = sd
         self._tops = None
         self._sub = {}            # (id(top), entry_id) -> parsed mix or None
         self._cache = {}          # 文件名小写 -> bytes | None
@@ -426,33 +461,43 @@ class GameVfs(object):
     def _open_tops(self):
         if self._tops is not None:
             return self._tops
-        names = []
-        try:
-            for fn in os.listdir(self.dir):
-                low = fn.lower()
-                if low.endswith('.mix'):
-                    names.append(fn)
-        except Exception:
-            names = []
-        # 优先级（高→低）：expandmd99 … expandmd01 → ra2md.mix → ra2.mix →
-        # language/langmd（只取必要的几类，其它跳过省时间）
+        pairs = []                # (rank_tuple, dir_idx, path, 文件名)
+        # 优先级（高→低）：expandmd99 … expandmd01 → 其它 expand*/patch*（含 expand01.mix）
+        #   → ra2md.mix → ra2.mix → ecache*/multimd*/ares.mix 等；跳过纯音视频包。
+        # ★2026-12-30 修：原来只开 expandmd*/ra2md/ra2 三类，YR 的 `expand01.mix`、
+        #   `ecache01.mix` 整个被漏掉 ⇒ 里面的散装/扩展模型与地形贴图全读不到。
         def rank(fn):
             low = fn.lower()
+            stem = low[:-4]
             if low.startswith('expandmd'):
                 digs = ''.join(c for c in low[8:-4] if c.isdigit())
                 return (0, -int(digs or 0))
+            if low.startswith('expand') or low.startswith('patch'):
+                digs = ''.join(c for c in stem if c.isdigit())
+                return (1, -int(digs or 0))
             if low == 'ra2md.mix':
-                return (1, 0)
-            if low == 'ra2.mix':
                 return (2, 0)
-            return (9, 0)
-        names.sort(key=rank)
-        tops = []
-        for fn in names:
-            if rank(fn)[0] == 9:
-                continue
+            if low == 'ra2.mix':
+                return (3, 0)
+            return (4, 0)
+        for _di, _d in enumerate(self._search_dirs):
             try:
-                m = _mix.parse_mix(os.path.join(self.dir, fn))
+                fns = os.listdir(_d)
+            except Exception:
+                fns = []
+            for fn in fns:
+                low = fn.lower()
+                if not low.endswith('.mix'):
+                    continue
+                if any(low.startswith(p) for p in self._SKIP_MIX_PREFIX):
+                    continue
+                # 先按包优先级排，再按目录顺序（extra_dirs 在前）⇒ 保证扩展包永远压基础包
+                pairs.append((rank(fn), _di, os.path.join(_d, fn), fn))
+        pairs.sort(key=lambda t: (t[0], t[1], t[3].lower()))
+        tops = []
+        for _rk, _di, fp, fn in pairs:
+            try:
+                m = _mix.parse_mix(fp)
             except Exception:
                 m = None
             if m:
@@ -484,12 +529,15 @@ class GameVfs(object):
         if key in self._cache:
             return self._cache[key]
         res = None
-        p = os.path.join(self.dir, name)
-        if os.path.isfile(p):
-            try:
-                res = open(p, 'rb').read()
-            except Exception:
-                res = None
+        for _d in self._search_dirs:
+            p = os.path.join(_d, name)
+            if os.path.isfile(p):
+                try:
+                    res = open(p, 'rb').read()
+                except Exception:
+                    res = None
+                if res is not None:
+                    break
         if res is None:
             fid = mix_hash(name)
             ie = self._ensure_index().get(fid)
@@ -511,7 +559,7 @@ def _theater_def(name):
     return d or THEATER_DEFS['TEMPERATE']
 
 
-def infer_theater(game_dir, tile_ids, vfs=None):
+def infer_theater(game_dir, tile_ids, vfs=None, extra_dirs=None):
     """★2026-12-26（SAVE6E87 玩家）：没有 .MAP 时**按存档地形 tile 索引自动推断剧场**。
 
     为什么：存档里没有剧场字段（§278 定案），但剧场选错 ⇒ TMP 后缀/取色全错，
@@ -1402,7 +1450,8 @@ def _terrain_registry(vfs):
 def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                     mp=None, use_level=True, overlays=None, terrain_objs=None,
                     draw_overlays=True, draw_trees=True,
-                    units=None, buildings=None, draw_entities=True, yield_cb=None):
+                    units=None, buildings=None, draw_entities=True, yield_cb=None,
+                    extra_dirs=None):
     """真实 TMP 底图 → (w, h, bytearray RGB, meta)。
 
     `mp` 取 `map_render.parse_map` 的结果（IsoMapPack5 原始 (x,y) 等距坐标）。

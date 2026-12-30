@@ -636,10 +636,13 @@ class SearchPage(object):
     def _st_finish(self):
         """⑥ 收尾：状态栏总结 + 延迟体检建造动画 + 后台预加载地图页。"""
         ms = getattr(self.doc, 'map_status', None)
-        self.status.set('已载入 %s：%d 条记录 · %s' % (
+        _note = getattr(self, '_auto_gdir_note', '') or ''
+        self._auto_gdir_note = ''
+        self.status.set('已载入 %s：%d 条记录 · %s%s' % (
             os.path.basename(self.doc.path), len(self.doc.records),
             '未挂地图' if getattr(self, '_map_mode', '') == 'no_map'
-            else (ms or {}).get('text', '')))
+            else (ms or {}).get('text', ''),
+            (' · ' + _note) if _note else ''))
         self._refresh_title()                 # ★P1-5：标题栏显示文件名（刚载入时无 *）
         try:
             self.after(400, self._auto_scan_anim)
@@ -655,6 +658,11 @@ class SearchPage(object):
     def _set_doc(self, doc):
         """**同步**刷新（自检脚本 / 命令行用；界面上走 `_set_doc_async` 才有读条）。"""
         self.doc = doc
+        if hasattr(self, '_auto_game_dir_for_doc'):
+            try:
+                self._auto_game_dir_for_doc(doc)
+            except Exception:
+                _swallow()
         self._warned_zero = False
         self._wpn_loaded = False          # ★换档 ⇒ 武器页要重填
         for _n, fn in self._doc_steps():
@@ -671,6 +679,11 @@ class SearchPage(object):
         "第几步 / 已用几秒"，窗口不会假死。
         """
         self.doc = doc
+        if hasattr(self, '_auto_game_dir_for_doc'):
+            try:
+                self._auto_game_dir_for_doc(doc)
+            except Exception:
+                _swallow()
         self._warned_zero = False
         self._wpn_loaded = False          # ★换档 ⇒ 武器页要重填
         self._st_steps = list(self._doc_steps())

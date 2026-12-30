@@ -466,6 +466,35 @@ class App(tk.Tk, OverviewPage, HousesPage, TriggersPage, EventsPage, ActionsPage
             _swallow()
         return bool(rp)
 
+    def _auto_game_dir_for_doc(self, doc):
+        """开档时：存档所在目录若本身就是游戏目录（含 gamemd.exe / ra2md.mix），
+        且与当前「游戏目录」框不同 ⇒ 自动切到存档目录（在地图预加载前执行）。
+
+        背景（2026-12-30 玩家）：存档在 `D:\\YURI\\SAVE0029.SAV`，散装模型
+        （`CGMIAM07.shp`）、地形树贴图（`SAKURA.URB` 等）和散装 `artmd.ini` 全在
+        `D:\\YURI`，而界面记住的是 `E:\\YURI`（那边连散装 ini 都有，唯独缺这些新模型）
+        ⇒ 樱花树变 fallback 绿点、别墅没贴图。切到存档目录让 rules/art/地形同源。
+        存档不在游戏目录（如拷到桌面子文件夹）时不动玩家手设的游戏目录，
+        由地图 VFS 的 `extra_dirs` 额外兜底读存档目录散文件。
+        """
+        try:
+            p = getattr(doc, 'path', '') or ''
+            if not p or getattr(doc, 'is_vera', False):
+                return False
+            sdir = os.path.dirname(os.path.abspath(p))
+            if not (os.path.isfile(os.path.join(sdir, 'gamemd.exe'))
+                    or os.path.isfile(os.path.join(sdir, 'ra2md.mix'))):
+                return False
+            cur = (self.game_dir.get() or '').strip()
+            if cur and os.path.normcase(os.path.normpath(sdir)) == os.path.normcase(os.path.normpath(cur)):
+                return False
+            self.apply_game_dir(sdir, persist=True)
+            self._auto_gdir_note = '游戏目录已随存档切到 %s（原 %s）' % (sdir, cur or '空')
+            return True
+        except Exception:
+            _swallow()
+            return False
+
 
     # ---------- 版本号 / 仓库链接（★2026-10-29 玩家要求） ----------
     def version_info_text(self):

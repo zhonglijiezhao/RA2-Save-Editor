@@ -2684,12 +2684,33 @@ class MapViewPage(object):
         except Exception:
             return False
 
-    def _mv_tm_vfs(self, gdir):
-        """按游戏目录缓存一份 GameVfs（扫描 MIX 索引要时间，别每次重建）。"""
+    def _mv_extra_dirs(self, gdir=''):
+        """存档所在目录作为附加散装文件搜索目录（★2026-12-30）。
+
+        玩家存档在 `D:\\YURI`（散装 `CGMIAM07.shp`、`SAKURA.URB` 都在旁边），而界面
+        「游戏目录」框可能停在 `E:\\YURI` ⇒ 光读 `gdir` 会漏掉存档目录的散装模型/地形。
+        把存档目录传给 `GameVfs(extra_dirs=...)`，它优先于 `gdir` 的散文件与 MIX。
+        """
+        try:
+            p = getattr(self.doc, 'path', '') if self.doc else ''
+            if p and os.path.isfile(str(p)):
+                d = os.path.dirname(os.path.abspath(str(p)))
+                if not gdir or (os.path.normcase(os.path.normpath(d))
+                                != os.path.normcase(os.path.normpath(str(gdir)))):
+                    return [d]
+        except Exception:
+            _swallow()
+        return []
+
+    def _mv_tm_vfs(self, gdir, extra_dirs=None):
+        """按 (游戏目录, 存档目录等附加目录) 缓存一份 GameVfs（扫 MIX 索引要时间，别每次重建）。"""
+        if extra_dirs is None:
+            extra_dirs = self._mv_extra_dirs(gdir)
+        key = (gdir, tuple(extra_dirs or ()))
         v = getattr(self, '_mv_vfs_cache', None)
-        if v is None or v[0] != gdir:
+        if v is None or v[0] != key:
             import tile_render as tr
-            v = (gdir, tr.GameVfs(gdir))
+            v = (key, tr.GameVfs(gdir, extra_dirs=extra_dirs))
             self._mv_vfs_cache = v
         return v[1]
 
