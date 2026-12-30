@@ -118,6 +118,24 @@ def test_on(path, label):
             vals = [struct.unpack_from('<I', pl, r['off'] + fo)[0] for fo in doc.UNIT_HOUSE_OFF]
             if not all(v == want_hk for v in vals):
                 house_ok = False
+    # ★出厂原地待命与伴随移动状态检查（防「直写单位不受控直冲」回归）
+    idle_ok = True
+    for inf, t, cx, cy, vet, h in placed:
+        r = next(x for x in got if x['key'] == inf['key'])
+        if struct.unpack_from('<i', pl, r['off'] + 20 + 172)[0] != 5 or struct.unpack_from('<i', pl, r['off'] + 20 + 1476)[0] != -1:
+            idle_ok = False
+        L = r['comp'] + 20
+        lcls = bytes(pl[r['comp']:r['comp']+16]).hex()
+        if lcls == '4427584a3998d111b70900a024ddafd1':
+            if struct.unpack_from('<3i', pl, L+28) != (0,0,0) or struct.unpack_from('<3i', pl, L+40) != (0,0,0) or pl[L+52] != 0 or pl[L+54] != 0:
+                idle_ok = False
+        elif lcls == '4127584a3998d111b70900a024ddafd1':
+            if struct.unpack_from('<3i', pl, L+52) != (0,0,0) or struct.unpack_from('<3i', pl, L+64) != (0,0,0) or pl[L+101] != 1:
+                idle_ok = False
+        elif lcls == '4227584a3998d111b70900a024ddafd1':
+            if struct.unpack_from('<3i', pl, L+24) != (0,0,0) or struct.unpack_from('<d', pl, L+88)[0] != 1.0:
+                idle_ok = False
+    check(idle_ok, '新单位均为原地待命出厂态（CurrentMission=GUARD，伴随 Destination/HeadTo 清零，速度/轨道初值正确）', stats)
     check(vet_ok, 'veterancy 等级槽 (+0x150) 写入正确', stats)
     check(house_ok, '指定所属方 House 双槽写入目标 House 自键', stats)
 

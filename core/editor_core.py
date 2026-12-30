@@ -6461,6 +6461,17 @@ class SaveDoc(object):
             struct.pack_into('<I', blk, fo - 20, tgt_hkey)
         for fo in (0x10C, 0x11C, 0x120):
             struct.pack_into('<I', blk, fo - 20, 0)
+        # ★2026-12-30 玩家实测修复（直写 E1 不受控向地图上方直冲至边界消失）：
+        #   根因①：主块 CurrentMission 众数取到了 2（MISSION_MOVE 移动任务），而空闲原生步兵是 5（MISSION_GUARD）。
+        #   强制原地待命出厂任务态（mission.hh：NONE=-1, GUARD=5）。
+        if 180 + 4 <= blk_size:
+            struct.pack_into('<3i', blk, 172, 5, -1, -1)  # CurrentMission=GUARD, Suspended/Queued=NONE
+        if 1476 + 4 <= blk_size:
+            struct.pack_into('<i', blk, 1476, -1)         # MegaMission = MISSION_NONE
+        # 根因②补充：主块中不走 Swizzle 的裸指针不能从样本众数带入旧进程地址，一律清 0。
+        for _pmo in (168, 1296, 1300, 1440, 1756):        # LineTrailer / FiringRadBeam / PlanningToken / unknown_5A0 / ElectricBolt
+            if 0 <= _pmo <= blk_size - 4 and _pmo not in szoffs[self.SYNTH_INF_CLSID if is_inf else self.SYNTH_UNIT_CLSID][1]:
+                struct.pack_into('<I', blk, _pmo, 0)
         struct.pack_into('<I', blk, 16, uid)             # UniqueID (mem 16)
         blk[144] = 1                                     # IsActive
         blk[148] = 2                                     # Layer = LAYER_GROUND
@@ -6468,9 +6479,11 @@ class SaveDoc(object):
         blk[153] = 1                                     # IsVisible
         lx, ly = cx * 256 + 128, cy * 256 + 128
         lz = int(self.cell_level(cx, cy) or 0) * 104
-        struct.pack_into('<3i', blk, 156, lx, ly, lz)
-        if 616 - 20 + 8 <= blk_size:
-            struct.pack_into('<2i', blk, 616 - 20, lx, ly)
+        struct.pack_into('<3i', blk, 156, lx, ly, lz)    # Location (mem 156)
+        if 596 + 12 <= blk_size:
+            struct.pack_into('<3i', blk, 596, lx, ly, lz) # LastSightCoords (mem 596 = 帧 +616) 与落点一致
+        if 648 + 12 <= blk_size:
+            struct.pack_into('<3i', blk, 648, 0, 0, 0)    # ChronoDestCoords = COORD_NONE
         if 1392 - 20 + 4 <= blk_size:
             struct.pack_into('<HH', blk, 1392 - 20, cx, cy)
         struct.pack_into('<I', blk, 224 - 20, cells[(cx, cy)])
@@ -6513,6 +6526,39 @@ class SaveDoc(object):
         for mo in szoffs[loco_cls_b][1]:
             if 0 <= mo <= lsize - 4:
                 struct.pack_into('<I', lblk, mo, 0)
+        # ★伴随裸块派生类的移动坐标/速度字段在 Load 的 NoInit placement new 里不会被重置，
+        #   必须严格按各 Loco 普通构造函数的初始化列表写成出厂值（COORD_NONE=(0,0,0)），
+        #   否则众数会把别的运动单位的 DestinationCoord/HeadToCoord 带进来让新单位直冲出去！
+        if lhex == '4427584a3998d111b70900a024ddafd1':
+            # WalkLocomotionClass(walk.cpp:64)：DestinationCoord(28)=0, HeadToCoord(40)=0,
+            # IsMoving/IsProcessing/IsReally(52,53,54)=0, Piggybacker(56)=NULL
+            struct.pack_into('<3i', lblk, 28, 0, 0, 0)
+            struct.pack_into('<3i', lblk, 40, 0, 0, 0)
+            lblk[52:56] = b'\x00\x00\x00\x00'
+            struct.pack_into('<I', lblk, 56, 0)
+        elif lhex == '4127584a3998d111b70900a024ddafd1':
+            # DriveLocomotionClass(drive.cpp:68)：Destination(52)/HeadToCoord(64)=0, SpeedAccum(76)/Speed(80)=0,
+            # TrackNumber(88)/TrackIndex(92)=-1, 状态bool(96~100)=0, IsLocomotorUnlocked(101)=1, Piggybackee(104)=NULL
+            struct.pack_into('<3i', lblk, 52, 0, 0, 0)
+            struct.pack_into('<3i', lblk, 64, 0, 0, 0)
+            struct.pack_into('<i', lblk, 76, 0)
+            struct.pack_into('<d', lblk, 80, 0.0)
+            struct.pack_into('<2i', lblk, 88, -1, -1)
+            lblk[96:101] = b'\x00' * 5
+            lblk[101] = 1
+            struct.pack_into('<I', lblk, 104, 0)
+        elif lhex == '4227584a3998d111b70900a024ddafd1':
+            # HoverLocomotionClass(hover.cpp:59)：Destination(24)/HeadToCoord(36)=0, Height(72)/Accel(80)=0.0,
+            # Boost(88)=1.0（源码构造 Boost(1)）, Bounciness(96)=0, WasShoved(104)=0, ShoveAccum(108)=0, WasPushed(112)=0
+            struct.pack_into('<3i', lblk, 24, 0, 0, 0)
+            struct.pack_into('<3i', lblk, 36, 0, 0, 0)
+            struct.pack_into('<d', lblk, 72, 0.0)
+            struct.pack_into('<d', lblk, 80, 0.0)
+            struct.pack_into('<d', lblk, 88, 1.0)
+            struct.pack_into('<d', lblk, 96, 0.0)
+            lblk[104] = 0
+            struct.pack_into('<i', lblk, 108, 0)
+            lblk[112] = 0
         struct.pack_into('<I', lblk, 8, unit_id)      # Owner
         struct.pack_into('<I', lblk, 12, unit_id)     # LinkedTo
         loco_stream = bytearray(loco_cls_b) + struct.pack('<I', loco_id) + lblk
