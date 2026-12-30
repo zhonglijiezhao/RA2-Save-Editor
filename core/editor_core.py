@@ -2218,6 +2218,7 @@ class SaveDoc(object):
         self._cache_len = n
         self._objs = None            # 事件/行为对象
         self._blds = None            # 建筑对象
+        self._utindex = None         # ★2026-12-30：类型索引也存绝对 off，明文变长必须作废（否则连续放置第 2 个读错类型）
         self._coffs = None           # 格对象偏移表
         self._ckey = None            # 格键 → 坐标
         self._events = None
@@ -6216,6 +6217,355 @@ class SaveDoc(object):
         info['note'] = '源码级类型参数直写（参数取自本档类型对象，按伴随类映射，非固定8槽签名）'
         return info
 
+    # ================= 源码级「纯直写放置」（零骨架克隆、零学习模板）=================
+    # ★2026-12-30 源码核对 + 游戏内实测（`DIRECT_SYNTH_V3.SAV` / `DIRECT_SYNTH_HTK.SAV`）：
+    #   玩家实测「完美通过」+ 运输上车/下车/重载全部通过。
+    #   核心机制（ra2-decomp）：
+    #   · 自键 = 存盘时对象内存地址（`Fetch_Swizzle_ID`），只需非 0 且全档唯一，读档 `Here_I_Am` 重映射；
+    #   · 工具早年说的「两张全局指针表」实为 `Map`（DisplayClass）显示层列表与 `Logic` 逻辑层列表
+    #     （`layer.cpp` `LayerClass`：`[count][ptr×count]`），互不包含，无 A⊆B 断言；
+    #   · `Swizzle` 对 id==0 直接跳过 ⇒ 不用的 Swizzle 指针槽全写 0 即彻底切断旧指针链；
+    #   · `logic.cpp` 主循环 `if (infantry->IsSubmittedToLayer) infantry->AI()` ⇒ 帧偏移 `st+172` 必须为 1；
+    #   · 裸块里非 Swizzle 的出厂字段不能写 0（如 `DeathCounter=-1` 写 0 会让单位第一帧自爆、
+    #     AudioController 回调常量 `0x87e294`、内嵌 VectorClass vptr `0x7e91ec`）⇒ 用正常样本 **u32 众数**；
+    #   · 主裸块后 **3 个尾随向量**：`RadioLinks` 出厂必须 `count=1,[0]=NULL`（`RadioClass()` 源码），
+    #     `RouteQueue`/`NavQueue` 写 count=0（共 16B）；Drive/Walk 伴随尾部多 1 字节 `haspiggy=0`。
+    SYNTH_INF_CLSID = bytes.fromhex('c42d270e0f9cd111b70900a024ddafd1')   # InfantryClass
+    SYNTH_UNIT_CLSID = bytes.fromhex('ca2d270e0f9cd111b70900a024ddafd1')  # UnitClass
+    SYNTH_TACTICAL_CLSID = bytes.fromhex('8ab356cf0d24d211817c006008055bb5')  # TacticalMapClass
+    # Loco CLSID → 尾部是否有 haspiggy 字节（源码 grep `haspiggy`：drive/walk/jumpjet/ship/teleport/droppod 有）
+    SYNTH_LOCO_PIGGY = {
+        '4127584a3998d111b70900a024ddafd1': True,    # Drive
+        '4427584a3998d111b70900a024ddafd1': True,    # Walk
+        '4227584a3998d111b70900a024ddafd1': False,   # Hover
+        '4627584a3998d111b70900a024ddafd1': False,   # Fly
+        '462c61921ff7d111ac9f006008055bb5': True,    # Jumpjet
+        '4727584a3998d111b70900a024ddafd1': True,    # Teleport
+        'e174ea2bca7cd311be1400104b62a16c': True,    # Ship
+        '6697b4b776e5d3119bd900104b972fe8': False,   # Rocket
+        'b841d15594dbd111ac98006008055bb5': False,   # Mech
+        '4527584a3998d111b70900a024ddafd1': True,    # DropPod
+        '4327584a3998d111b70900a024ddafd1': False,   # Tunnel
+    }
+    # 首批已游戏内全绿验证的移动方式：Walk 步兵、Drive 载具（其余 Loco 暂不冒进，走旧逻辑）
+    SYNTH_ENABLED_LOCO = {
+        '4427584a3998d111b70900a024ddafd1',   # Walk
+        '4127584a3998d111b70900a024ddafd1',   # Drive
+    }
+    # 跨档正常地面样本（步兵 21 / 载具 12）算出的 u32 众数裸块（zlib+base85），用于本档正常样本不足时兜底
+    _SYNTH_BUILTIN_B85 = {
+        'inf': "c-o8DP{&{c#3n$j1H^V~1Q^&ENC#6Mwc`}~4+J2(7K$067#jeIGl6Iz!=aIZp@9>jk_l=S%sdd_2jWT03=D$I5WWDKc{~zzaB~^4SSk(F*Sj*50i>N7i@WChM*wuaOlbTA7dG;vihQt#(Z~|m*t$5x@#!H35NoC=5*y}MbpP;Ui7S4Fp##v}iY-ow1%&kC3>OO^c7VvI<>o`u5HR6YD?qRekUe{y4@7M}e)EvU=5e5=T_&V_hApoVl80v(M%?)n1S<UMFvPfk_{~Jp#Icndj6{|*q{t!XW#sT<B{QCxNpJ%uK$H)}gbOY;_}qxEtR<Abi2=xZxbT!WFt!agyYQqle!QuVfx&=z0zWem<q)i_1^_^Rk*o",
+        'veh': "c-kw7sb>fQVjm!O0pfdW1Q^(tMliquG8+$=@~9oB*nc1ZnR9`i0gM@eY(}UWMl5DAfyE;j8dfrZF$}Om%>tW;1ST;vFmy9R*nDVa@krFc?O|lZ?iW@hHoAM}{6_%vFkwPdd*H%GepHbU_NX)_=mom_{^SA%X<`DIjCdggl=^DGv<VQmK>Y~wE2e)??PVmwd=5+@QHFs8NbW~ZN2CCpdU3`Plx+dT4iIKqZayLnIiQL&U=ha$e(gqz4`4cHf~9%9c?`EaIJ-b1nGr{J0n-(Jbx7#};zuqZelw9Yact!VBffG5OZo@P;m8-rWf3gydYKXO8aT|vmqr)~xIu|wC6TG=gFSM%zyNx<;8KInjUYJ|AWbR$j|1RyFVT64lyVO_WdOxNZn(kf$d4RX*xZIUZw@9lh$bXXO*XZ{2XB0lP-oG|4FJg#-3b",
+        'walk': "c-muNzy?0pW2X^-ABX{JK?9u",
+        'drive': "c-muNzy?0pLm3VbO2PqM1wWKdE!MRNI`{yp{(^nG%X2S@@N4$}|NpP&z+y503a1TO",
+    }
+    _swizzle_szoffs_cache = None
+    _synth_builtin_raw_cache = None
+
+    @classmethod
+    def _swizzle_szoffs(cls):
+        if cls._swizzle_szoffs_cache is None:
+            cls._swizzle_szoffs_cache = {c: (sz, offs) for c, sz, offs in cls._swizzle_defs()}
+        return cls._swizzle_szoffs_cache
+
+    @classmethod
+    def _synth_builtin_raw(cls, key):
+        if cls._synth_builtin_raw_cache is None:
+            import zlib, base64
+            cls._synth_builtin_raw_cache = {
+                k: zlib.decompress(base64.b85decode(v.encode('ascii')))
+                for k, v in cls._SYNTH_BUILTIN_B85.items()
+            }
+        return cls._synth_builtin_raw_cache[key]
+
+    def can_synth_unit(self, type_name):
+        """该型号是否可用纯源码直写（首批限 Walk 步兵 / Drive 载具，记录尺寸表齐全）。"""
+        try:
+            t = str(type_name).strip().upper()
+            info = self.unit_type_index().get(t) or self.unit_type_index().get(type_name)
+            if not info or info.get('class') not in ('infantry', 'vehicle'):
+                return False
+            is_inf = info['class'] == 'infantry'
+            snap = self._read_unit_type_params(t)
+            if snap['loco_guid'].hex() not in self.SYNTH_ENABLED_LOCO:
+                return False
+            szoffs = self._swizzle_szoffs()
+            blk_sz = szoffs[self.SYNTH_INF_CLSID if is_inf else self.SYNTH_UNIT_CLSID][0]
+            loco_sz = szoffs[snap['loco_guid']][0]
+            return blk_sz > 0 and loco_sz > 0 and snap['loco_guid'].hex() in self.SYNTH_LOCO_PIGGY
+        except Exception:
+            return False
+
+    @staticmethod
+    def _synth_u32_mode(samples):
+        from collections import Counter
+        if not samples:
+            return b''
+        nw = len(samples[0])
+        out = bytearray(nw * 4)
+        for w in range(nw):
+            vals = [s[w] for s in samples]
+            mv, cnt = Counter(vals).most_common(1)[0]
+            # 疑似旧进程堆地址且票数分散 ⇒ 置 0（静态镜像地址 0x4xxxxx~0xCxxxxx 保留）
+            if cnt * 5 < len(vals) and 0x01000000 <= mv <= 0x90000000 \
+                    and not (0x00400000 <= mv <= 0x00C00000):
+                mv = 0
+            struct.pack_into('<I', out, w * 4, mv)
+        return bytes(out)
+
+    def _synth_mode_block(self, is_inf, blk_size, min_samples=3):
+        """本档正常地面单位裸块的 u32 众数；样本不足时回退到已验证的内置标准众数模板。"""
+        cls_b = self.SYNTH_INF_CLSID if is_inf else self.SYNTH_UNIT_CLSID
+        pl = self.plain
+        samples = []
+        i = 0
+        while True:
+            j = pl.find(cls_b, i)
+            if j < 0:
+                break
+            i = j + 1
+            # IsActive@st+164、Layer@st+168(2=地面)、IsSubmittedToLayer@st+172 必须都正常
+            if j + 20 + blk_size <= len(pl) and pl[j+164] == 1 and pl[j+168] == 2 and pl[j+172] == 1:
+                blk = bytes(pl[j+20:j+20+blk_size])
+                samples.append(struct.unpack('<%dI' % (blk_size // 4), blk))
+        if len(samples) >= min_samples:
+            return self._synth_u32_mode(samples), 'local:%d' % len(samples)
+        return self._synth_builtin_raw('inf' if is_inf else 'veh'), 'builtin'
+
+    def _synth_find_layers(self):
+        """按源码固定流结构定位 `Logic` 层与 `Map` 地面显示层（不依赖骨架在不在层表里）。"""
+        pl = bytes(self.plain)
+        tpos = pl.find(self.SYNTH_TACTICAL_CLSID)
+        if tpos < 4:
+            raise UnitUnavailable('未定位到战术地图对象（Logic 层结构锚点缺失），无法直写')
+        logic_cp = None
+        for back in range(4, min(400000, tpos), 4):
+            p = tpos - back
+            n = struct.unpack_from('<I', pl, p)[0]
+            if 0 < n < 200000 and 4 + 4 * n == back:
+                if all(0x01000000 <= struct.unpack_from('<I', pl, p + 4 + 4*k)[0] <= 0x90000000
+                       for k in range(min(n, 20))):
+                    logic_cp = p
+                    break
+        if logic_cp is None:
+            raise UnitUnavailable('未定位到 Logic 逻辑层列表，无法直写')
+        # Map 地面层：本档任一正常地面单位自键所在的另一段层列表
+        map_cp = None
+        inf_r = [r for r in self.unit_records()
+                 if pl[r['off']+172] == 1 and pl[r['off']+168] == 2]
+        for r in inf_r[:20]:
+            for tb in self._key_tables(r['key']):
+                if tb['count_pos'] != logic_cp and tb['n'] > 0:
+                    map_cp = tb['count_pos']
+                    break
+            if map_cp is not None:
+                break
+        if map_cp is None:
+            raise UnitUnavailable('未定位到地面显示层列表，无法直写')
+        return logic_cp, map_cp
+
+    def add_unit_by_synth(self, type_name, cx, cy, house=None, veterancy=None, auto_nudge=False):
+        """**纯源码直写放置单位**（零骨架克隆、零学习模板；玩家 2026-12-30 实测 V3/上车/重载全绿）。
+
+        先在内存拼好全部修改补丁，最后一次性应用到 `self.plain`；任何前置校验失败直接抛错且不污染当前内存。
+        """
+        t = str(type_name).strip().upper()
+        if not self.can_synth_unit(t):
+            raise UnitUnavailable('型号 %s 暂不支持纯源码直写（当前限 Walk 步兵 / Drive 载具）' % t)
+        cx, cy = int(cx), int(cy)
+        lim = self.coord_limit()
+        if not (0 <= cx < lim[0] and 0 <= cy < lim[1]):
+            raise ValueError('格子 (%d,%d) 超出范围' % (cx, cy))
+        cells = {v: k for k, v in self._cell_by_key().items()}
+        if (cx, cy) not in cells:
+            raise RuntimeError('该档没有格 (%d,%d) 的格对象，无法落位' % (cx, cy))
+        warnings = []
+        _nudge = None
+        _ci = self.cell_flat_info(cx, cy)
+        if not _ci['is_flat'] and auto_nudge:
+            _alt = self.flat_cell_near(cx, cy)
+            if _alt:
+                _nudge = {'from': (cx, cy), 'to': _alt, 'why': _ci.get('why') or '不是平地'}
+                cx, cy = _alt
+        if self.cell_taken(cx, cy):
+            warnings.append('目标格 (%d,%d) 已被建筑/单位占用（引擎可能挤掉它）' % (cx, cy))
+
+        pl = bytes(self.plain)
+        is_inf = (self.unit_type_index()[t]['class'] == 'infantry')
+        type_key = self.unit_type_index()[t]['key']
+        snap = self._read_unit_type_params(t)
+        ms = snap.get('max_strength') or 100
+
+        # 所属方自键：指定则 house_key_of 解析；未指定则用本档一个正常地面单位的所属方 House 键
+        house_changed = False
+        tgt_hname = None
+        if house:
+            tgt_hkey = self.house_key_of(house)
+            if not tgt_hkey:
+                raise ValueError('认不出所属方 %r' % house)
+            tgt_hname = self._house_key_names().get(tgt_hkey, str(house))
+        else:
+            ref_ground = next((r for r in self.unit_records()
+                              if pl[r['off']+172] == 1 and pl[r['off']+168] == 2), None)
+            if ref_ground is None:
+                raise UnitUnavailable('本档找不到可作为所属方参照的正常地面单位')
+            tgt_hkey = struct.unpack_from('<I', pl, ref_ground['off'] + 560)[0]
+            tgt_hname = self._house_key_names().get(tgt_hkey) or '默认'
+
+        if veterancy is not None and int(veterancy) not in self.VET_NAMES:
+            raise ValueError('等级只能是 0/1/2，收到 %r' % (veterancy,))
+
+        # 自键与 UniqueID 分配（一次性批量分配，避免多个新单位互撞）
+        seed = [0x7E000001]
+        def alloc_key():
+            while pl.find(struct.pack('<I', seed[0])) >= 0:
+                seed[0] += 4
+            k = seed[0]
+            seed[0] += 4
+            return k
+
+        unit_id = alloc_key()
+        loco_id = alloc_key()
+        used_uid = set()
+        for cb in (self.SYNTH_INF_CLSID, self.SYNTH_UNIT_CLSID):
+            pos = 0
+            while True:
+                j = pl.find(cb, pos)
+                if j < 0:
+                    break
+                pos = j + 1
+                if j + 40 <= len(pl):
+                    used_uid.add(struct.unpack_from('<I', pl, j + 36)[0])
+        uid = max(used_uid | {1000000}) + 0x10
+        while uid in used_uid or pl.find(struct.pack('<I', uid)) >= 0:
+            uid += 0x10
+
+        # 主裸块：u32 众数出厂底 → 净化 Swizzle 槽 → 写必要指针/坐标/血量/标志
+        blk_size = self._swizzle_szoffs()[self.SYNTH_INF_CLSID if is_inf else self.SYNTH_UNIT_CLSID][0]
+        base_blk, mode_src = self._synth_mode_block(is_inf, blk_size)
+        blk = bytearray(base_blk)
+        szoffs = self._swizzle_szoffs()
+        for mo in szoffs[self.SYNTH_INF_CLSID if is_inf else self.SYNTH_UNIT_CLSID][1]:
+            if 0 <= mo <= blk_size - 4:
+                struct.pack_into('<I', blk, mo, 0)
+        struct.pack_into('<I', blk, 1728 if is_inf else 1732, type_key)
+        for fo in self.UNIT_HOUSE_OFF:
+            struct.pack_into('<I', blk, fo - 20, tgt_hkey)
+        for fo in (0x10C, 0x11C, 0x120):
+            struct.pack_into('<I', blk, fo - 20, 0)
+        struct.pack_into('<I', blk, 16, uid)             # UniqueID (mem 16)
+        blk[144] = 1                                     # IsActive
+        blk[148] = 2                                     # Layer = LAYER_GROUND
+        blk[152] = 1                                     # IsSubmittedToLayer（AI 开关）
+        blk[153] = 1                                     # IsVisible
+        lx, ly = cx * 256 + 128, cy * 256 + 128
+        lz = int(self.cell_level(cx, cy) or 0) * 104
+        struct.pack_into('<3i', blk, 156, lx, ly, lz)
+        if 616 - 20 + 8 <= blk_size:
+            struct.pack_into('<2i', blk, 616 - 20, lx, ly)
+        if 1392 - 20 + 4 <= blk_size:
+            struct.pack_into('<HH', blk, 1392 - 20, cx, cy)
+        struct.pack_into('<I', blk, 224 - 20, cells[(cx, cy)])
+        for fho in self.UNIT_HP_OFF:
+            mo = fho - 20
+            if 0 <= mo <= blk_size - 4:
+                struct.pack_into('<I', blk, mo, ms)
+        # 等级只写 +0x150（§270 铁律：绝不动 +0x164）
+        vet_out = struct.unpack_from('<i', blk, self.UNIT_VET_OFF[0] - 20)[0]
+        if veterancy is not None:
+            vet_out = int(veterancy)
+            struct.pack_into('<i', blk, self.UNIT_VET_OFF[0] - 20, vet_out)
+
+        # 伴随 Loco：标准 CLSID + u32 众数裸块（本档该 Loco 样本不足 3 时用内置 Walk/Drive 模板）
+        loco_cls_b = snap['loco_guid']
+        lhex = loco_cls_b.hex()
+        lsize = szoffs[loco_cls_b][0]
+        lsamples = []
+        pos = 0
+        while True:
+            j = pl.find(loco_cls_b, pos)
+            if j < 0:
+                break
+            pos = j + 1
+            if j + 20 + lsize <= len(pl):
+                lb = bytes(pl[j+20:j+20+lsize])
+                lsamples.append(struct.unpack('<%dI' % (lsize // 4), lb))
+        if len(lsamples) >= 3:
+            lblk = bytearray(self._synth_u32_mode(lsamples))
+        else:
+            lblk = bytearray(self._synth_builtin_raw('walk' if lhex == '4427584a3998d111b70900a024ddafd1' else 'drive'))
+            lblk = lblk[:lsize]
+        for mo in szoffs[loco_cls_b][1]:
+            if 0 <= mo <= lsize - 4:
+                struct.pack_into('<I', lblk, mo, 0)
+        struct.pack_into('<I', lblk, 8, unit_id)      # Owner
+        struct.pack_into('<I', lblk, 12, unit_id)     # LinkedTo
+        loco_stream = bytearray(loco_cls_b) + struct.pack('<I', loco_id) + lblk
+        if self.SYNTH_LOCO_PIGGY.get(lhex, False):
+            loco_stream += b'\x00'                     # haspiggy = false
+
+        # 完整记录帧 = 主 CLSID + 自键 + 裸块 + 3 个尾随向量(RadioLinks=1,NULL + Route=0 + Nav=0) + Loco 流
+        frame = (bytes(self.SYNTH_INF_CLSID if is_inf else self.SYNTH_UNIT_CLSID)
+                 + struct.pack('<I', unit_id) + bytes(blk)
+                 + struct.pack('<4I', 1, 0, 0, 0) + bytes(loco_stream))
+
+        # 组装全部修改补丁（旧偏移、长度、新字节），最后从后往前一次性应用
+        recs = self.unit_records()
+        inf_recs = [r for r in recs if r['class'] == 'infantry']
+        unit_recs = [r for r in recs if r['class'] != 'infantry']
+        logic_cp, map_cp = self._synth_find_layers()
+        patches = []
+        if is_inf:
+            if not inf_recs:
+                raise UnitUnavailable('本档 Infantry 主组为空，直写暂不支持从零建主组')
+            inf_cp = min(r['off'] for r in inf_recs) - 4
+            patches.append((inf_cp, 4, struct.pack('<I', struct.unpack_from('<I', pl, inf_cp)[0] + 1)))
+            patches.append((inf_cp + 4, 0, frame))
+        else:
+            if not unit_recs:
+                raise UnitUnavailable('本档 Units 主组为空，直写暂不支持从零建主组')
+            unit_cp = min(r['off'] for r in unit_recs) - 4
+            patches.append((unit_cp, 4, struct.pack('<I', struct.unpack_from('<I', pl, unit_cp)[0] + 1)))
+            patches.append((unit_cp + 4, 0, frame))
+
+        for lcp in (logic_cp, map_cp):
+            old_n = struct.unpack_from('<I', pl, lcp)[0]
+            patches.append((lcp, 4, struct.pack('<I', old_n + 1)))
+            patches.append((lcp + 4 + 4*old_n, 0, struct.pack('<I', unit_id)))
+
+        # 格占用者键（与克隆法一致：只写键，不碰标记字节）
+        if self.UNIT_CELL_OCC_MODE:
+            tgt_cell = self.cell_offsets().get((cx, cy))
+            if tgt_cell is not None:
+                patches.append((tgt_cell + self.CELL_OCC_OFF, 4, struct.pack('<I', unit_id)))
+
+        base_len = len(pl)
+        new_pl = bytearray(pl)
+        for pos, olen, nby in sorted(patches, key=lambda x: -x[0]):
+            new_pl[pos:pos+olen] = nby
+        self.plain = new_pl
+        self._invalidate_if_shifted()
+        for attr in ('_urecs', '_uoffs', '_occ', '_blds', '_occ_memo'):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+
+        loco_kind = 'Walk' if lhex == '4427584a3998d111b70900a024ddafd1' else 'Drive'
+        return {
+            'method': 'synth_direct',
+            'mode': '源码直写（零骨架）',
+            'comp_locomotor_kind': loco_kind,
+            'cell': (cx, cy), 'key': unit_id, 'template_key': unit_id,
+            'house': tgt_hname, 'template_house': tgt_hname, 'house_changed': house_changed,
+            'veterancy': veterancy if veterancy is not None else None,
+            'veterancy_name': self.VET_NAMES.get(veterancy, '沿用众数默认') if veterancy is not None else '默认',
+            'inst_id': uid, 'loco': loco_kind, 'comp_from': 'synth:%s' % lhex[:8],
+            'scaffold_type': t, 'scaffold_idle': True, 'scaffold_no_mission': True,
+            'cell_nudge': _nudge,
+            'tables': 2, 'delta': len(new_pl) - base_len, 'replaced': 1,
+            'warnings': warnings, 'template_mode': mode_src,
+            'note': '源码直写：u32 众数出厂裸块 + 净化 Swizzle 指针槽 + 主组/Logic层/地面层登记，零骨架克隆',
+        }
+
     # ================= §217 刷兵三件套：特遣部队 + 作战小队 + 触发(80) =================
     # ★★2026-10-23 玩家指路（截图 + `SAVE0029.SAV` 逆向）：
     #   带 `SPAWNS=` 的单位（V3 / 无畏 / 航母）**没法手写单位记录**（§209 那次隐形就是它），
@@ -9448,13 +9798,16 @@ class SaveDoc(object):
                                 'key': struct.unpack_from('<I', pl, ro + 16)[0],
                                 'cell': _ck,
                                 'x': _pxy[0], 'y': _pxy[1], 'pos_src': _pos_src,
-                                # ★2026-12-26 朝向社会 16 位（0..65535 一整圈，FacingClass 的
-                                #   Current）：跨 6 种单位类/3 份档验证 —— CLEG/SHK/E1/FV/APOC/AMCV
-                                #   与 SAVE4823 的 653 台**全不相同**、范围 51..65460，且紧跟的
-                                #   `+990` 为 0、`+992`=1（转向状态位），符合朝向结构。
-                                #   只读参考（地图真图选朝向帧用），不是编辑字段。
-                                'facing': (struct.unpack_from('<H', pl, ro + 988)[0]
-                                           if size > 990 else 0),
+                                # ★2026-12-30 修正：车体/单位朝向读 `ro+924`（u16，0..65535 一整圈），
+                                #   即 `PrimaryFacing`（类偏移 904 + 存档记录头 20 = 924）的当前 DirType。
+                                #   旧代码读的 `ro+988` 实为 `SoundRandomSeed`（类偏移 968 = 音效随机种子，
+                                #   见 `_ref/ra2_decomp_layouts/layout_UnitClass.txt`）——每辆车一个随机数，
+                                #   导致地图真图里所有单位朝向又乱又趋同。
+                                #   实证：SAVE0029.SAV 4 辆 AMCV 的 `+924` = 57344/0/32768/8192，
+                                #   渲染后与游戏内截图 4 辆车的朝向逐辆吻合（988 则完全不符）。
+                                #   与 `obj_options.U_FACING_DES`（改单位朝向落点）同一偏移，改完即所见。
+                                'facing': (struct.unpack_from('<H', pl, ro + 924)[0]
+                                           if size > 926 else 0),
                                 'house_key': struct.unpack_from('<I', pl, ro + self.UNIT_HOUSE_OFF[0])[0]
                                 if size > self.UNIT_HOUSE_OFF[0] + 4 else 0,
                                 'house': hname.get(

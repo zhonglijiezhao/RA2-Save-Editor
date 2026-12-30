@@ -1165,11 +1165,20 @@ class GiftPage(object):
             except Exception:
                 _has = True
             info = None
-            if not _has:
+            # ★2026-12-30 源码级「纯直写」（零骨架克隆、零学习模板）优先：
+            #   玩家实测（DIRECT_SYNTH_V3 / HTK 上车 / 重载）全绿；彻底避开 SLAV 未挂层导致的
+            #   「0 张全局指针表拒绝写入」与非空闲骨架继承问题。结构特殊不支持时回退旧路径。
+            if self.doc.can_synth_unit(tname):
+                try:
+                    info = self.doc.add_unit_by_synth(tname, sel[0], sel[1], house=house,
+                                                      veterancy=vet, auto_nudge=_nudge)
+                    self.status.set('已用「源码直写（零骨架）」放置 %s @(%d,%d)' % (tname, sel[0], sel[1]))
+                except Exception as _se:
+                    info = None
+                    self._gift_log('[源码直写回退] %s: %s（改用原路径）' % (tname, _se))
+            if info is None and not _has:
                 # ★2026-12-27 源码级「类型参数直写」（替代原「模板库 → 参考存档 → 硬克隆」与弹窗）：
-                #   源码 ra2-decomp 证明旧固定 8 槽签名在不同 Locomotor 类里对应不同成员（会写坏计时器/坐标），
-                #   真正的机体参数就在本档 UnitTypeClass 类型对象里（引擎已算好 rules 继承与默认值）。
-                #   这里零学习、零参考档直接放置；仅当目标不在类型表等硬条件不满足时才抛错提示。
+                #   机体参数取自本档 UnitTypeClass，脚手架仍由 add_unit_by_clone 搭。
                 info = self.doc.add_unit_by_rules(tname, sel[0], sel[1], house=house,
                                                   veterancy=vet, auto_nudge=_nudge)
                 self.status.set('已用「类型参数直写」放置 %s @(%d,%d)（伴随类 %s）'
@@ -1197,7 +1206,10 @@ class GiftPage(object):
             _terr = 'tile %d%s' % (_t[0], '' if _t[0] in (self.doc.walkable_tiles() or set()) else '（没被踩过·可疑）')
         else:
             _terr = '地图未加载'
-        _how_lbl = '已按类型参数直写放置单位' if info.get('method') == 'rules_direct' else '已克隆放置单位'
+        if info.get('method') == 'synth_direct':
+            _how_lbl = '已按源码直写放置单位（零骨架）'
+        else:
+            _how_lbl = '已按类型参数直写放置单位' if info.get('method') == 'rules_direct' else '已克隆放置单位'
         self.mv_info.config(
             text='✅ %s %s @(%d,%d) %s（自键 %#x，等级 %s，移动方式 %s，骨架 %s%s，地形 %s，'
                  '指针表 %d 张，明文 +%d B）%s'
