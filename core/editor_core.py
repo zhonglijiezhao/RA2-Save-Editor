@@ -8065,6 +8065,15 @@ class SaveDoc(object):
     #     T43（成功）是 `C8=18`；T44/T45（只出底座）是 `C8=-1`，**其余字段全同** ⇒ 单变量坐实。
     BLD_ANIM_FRESH = {'+0xAC': -1, '+0xC8': 18, '+0xBC': 0,
                       '+0x10C': 0, '+0x534': 1, '+0x6E4': 0}
+    # ★2026-12-30（玩家实测 p586 放光棱塔/空指部进游戏显示不全）：
+    #   工具对 'fresh' 写的 `534=1 / 6E4=0` 在 `building_anim_state()` 里恰好判为
+    #   **'stuck' 矛盾态**（既不播建造动画也不渲染完成图 ⇒ 残缺/无头），而且
+    #   `anim=False` 把 4 个动画槽清 0 后不补 476B 动画对象。
+    #   原生健康成品楼（ATESLA 光棱塔 / GAAIRC 空指部实测）共同形态 =
+    #     done 状态 `AC=5 / C8=-1 / 10C=0 / 534=1 / 6E4=1` + `+0x57C`（及原生用到的槽位）
+    #     挂有有效的 476B 动画对象。`finalize_placed_building` 就写这一套。
+    BLD_ANIM_DONE_PLACE = {'+0xAC': 5, '+0xC8': -1, '+0xBC': 0, '+0xD0': 14,
+                          '+0x10C': 0, '+0x534': 1, '+0x6E4': 1}
     # ★§171：`+0xAC=18` 已证实**跨建筑类型通用**（GAPOWR 与 ATESLA/光棱塔 同档实测都播一遍）。
     #   留在表里只为将来万一遇到特例时覆盖；默认不查表，直接 18。
     BLD_ANIM_AC_BUILDUP = {'GAPOWR': 18, 'ATESLA': 18}
@@ -12910,7 +12919,7 @@ class SaveDoc(object):
                 return v
         return 0
 
-    def add_building_anim(self, base, cell=None, z=None, donor=None, register=False):
+    def add_building_anim(self, base, cell=None, z=None, donor=None, register=False, force=False):
         """给一栋楼补上**建筑动画对象**（476B）—— §194。
 
         · 已经有就什么都不做（返回 `created=False`）；
@@ -12937,7 +12946,7 @@ class SaveDoc(object):
             raise RuntimeError('楼记录偏移已过期（本方法会插字节）—— '
                                '请重新取 `buildings()` 里的 base 再调用')
         have = self.building_anim_key(rec)
-        if have:
+        if have and not force:
             return {'key': have, 'created': False, 'slot': 0, 'lists': 0,
                     'total': len(self.anim_records(pl)),
                     'note': '该楼已有动画对象 0x%08X' % have}
@@ -14918,10 +14927,94 @@ class SaveDoc(object):
         (0x618, 0x19), (0x6E4, 0x19), (0x6B8, 0x18), (0x42C, 0x01010000),
     )
 
+    def _native_anim_slot_count(self, type_name):
+        """本档同类型健康楼（非本次注入）在 ANIM_SLOTS 中挂有有效动画对象的槽位数（众数/最大）。
+
+        实测（2026-12-30）：ATESLA 光棱塔原生挂 1 个槽，GAAIRC/AMRADR 空指部原生挂 3 个槽
+        （槽 0/1/2）。本档没有同类型原生实例时，已知多槽类型给 3，普通楼给 1。
+        """
+        tn = str(type_name or '').upper()
+        amap = {k for _g, k in self.anim_records(self.plain)}
+        counts = []
+        try:
+            for b in (self.buildings() or []):
+                if str(b.get('type') or '').upper() != tn or b.get('x', -1) is None or b.get('x', -1) < 0:
+                    continue
+                rec = int(b['base']) - 72
+                n = 0
+                for off in self.ANIM_SLOTS:
+                    v = struct.unpack_from('<I', self.plain, rec + off)[0]
+                    if v and v in amap:
+                        n += 1
+                if n > 0:
+                    counts.append(n)
+        except Exception:
+            counts = []
+        if counts:
+            # 取众数（平手取较大值，宁可多挂不漏部件）
+            from collections import Counter
+            c = Counter(counts)
+            return max(c.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        return 3 if tn in ('GAAIRC', 'AMRADR') else 1
+
+    def finalize_placed_building(self, new_key, type_name):
+        """新放建筑落成后的「原生完成态 + 原生数量动画对象」收口（在全部登表完成后调用）。
+
+        每次补挂动画对象都会插字节 ⇒ 偏移漂移，循环内必须按 new_key 现场重查新楼 base。
+        返回 {'state', 'slots_target', 'slots_filled'}，不抛异常（失败写状态字段兜底）。
+        """
+        plan_info = {'state': '?', 'slots_target': 0, 'slots_filled': 0}
+
+        def _find_base():
+            for b in (self.buildings() or []):
+                if struct.unpack_from('<I', self.plain, b['base'] - 72 + 16)[0] == new_key:
+                    return int(b['base'])
+            return None
+
+        want = self._native_anim_slot_count(type_name)
+        want = max(1, min(4, int(want)))
+        plan_info['slots_target'] = want
+        # 先按原生目标槽数补挂 476B 动画对象（从 +0x57C 起依次填空槽）
+        tries = 0
+        while tries < want + 2:
+            tries += 1
+            nb_base = _find_base()
+            if nb_base is None:
+                break
+            rec = nb_base - 72
+            _ak = {k for _g, k in self.anim_records(self.plain)}
+            have = sum(1 for off in self.ANIM_SLOTS
+                       if struct.unpack_from('<I', self.plain, rec + off)[0] in _ak)
+            plan_info['slots_filled'] = have
+            if have >= want:
+                break
+            try:
+                r = self.add_building_anim(nb_base, force=True)
+                if not r.get('created'):
+                    break
+            except Exception:
+                break
+        nb_base_chk = _find_base()
+        if nb_base_chk is not None:
+            rec = nb_base_chk - 72
+            _ak = {k for _g, k in self.anim_records(self.plain)}
+            plan_info['slots_filled'] = sum(
+                1 for off in self.ANIM_SLOTS
+                if struct.unpack_from('<I', self.plain, rec + off)[0] in _ak)
+        # 再写健康 done 状态（补挂动画可能触发重算，重新定位 base）
+        nb_base = _find_base()
+        if nb_base is not None:
+            try:
+                self._apply_anim_plan(nb_base, self.BLD_ANIM_DONE_PLACE)
+                plan_info['state'] = self.building_anim_state(nb_base).get('state', '?')
+            except Exception as e:
+                plan_info['state'] = 'err:%s' % e
+        return plan_info
+
     def add_placed_building(self, type_name, cx, cy, z=0, sig_mode='full',
                             comp_mode='zero', grow_mode='insert', ref_mode='keep',
                             house=None, require_free=False, new_state=False,
-                            buildup='fresh', cross_clean=False, anim=False):
+                            buildup='complete', cross_clean=False, anim=False):
         """（sig_mode: full=套类型签名 / safe=跳过镜像指针 / none=完全不套，诊断用）
            （comp_mode: **zero=不建伴随对象 + 把 4 个伴随指针清 0【默认，2026-10-21 游戏内验收】
                         / none=不建伴随对象，但同类型模板会**保留模板的 4 个指针**
@@ -15044,6 +15137,9 @@ class SaveDoc(object):
                 struct.pack_into('<I', rec, o + off, info['hp'])
             for off_s, v in info['sig'].items():
                 off = int(off_s)
+                # 动画槽位由清槽 + finalize_placed_building 补挂统一管理，不被签名快照写脏
+                if off in self.ANIM_SLOTS:
+                    continue
                 if off in self._SIG_HANDLED or 0x01000000 <= v <= 0x20000000:
                     continue
                 if sig_mode == 'none':
@@ -15471,7 +15567,8 @@ class SaveDoc(object):
         #   `buildup='fresh'` 写刚放下态；`buildup=True` 走老"正在播"配方；
         #   `buildup=False` 完全不碰建造态（保留模板原样）。
         anim_note = ''
-        if buildup:
+        _is_complete = isinstance(buildup, str) and buildup.lower() == 'complete'
+        if buildup and not _is_complete:
             try:
                 nb_base = None
                 for g2 in self._bld_group()[0]:
@@ -15509,6 +15606,17 @@ class SaveDoc(object):
                     extra += '；%s' % ra['note']
             except Exception as e:
                 extra += '；⚠ 补动画失败：%s' % e
+        placed_state = None
+        slots_filled = None
+        if _is_complete:
+            try:
+                _fi = self.finalize_placed_building(new_key, type_name)
+                placed_state = _fi.get('state')
+                slots_filled = _fi.get('slots_filled')
+                anim_note = ('；完整成品态（AC=5/C8=-1/534=1/6E4=1，状态 %s）+ 动画对象槽位补挂 %d/%d 个'
+                             % (_fi.get('state'), _fi.get('slots_filled'), _fi.get('slots_target')))
+            except Exception as e:
+                extra += '；⚠ 成品态/动画补齐失败：%s' % e
         if cross_clean_note:
             extra += cross_clean_note
         if anim_note:
@@ -15519,7 +15627,8 @@ class SaveDoc(object):
                 'cells_note': cell_note, 'house': owner_key,
                 'house_idx': owner_idx, 'house_name': owner_name,
                 'buildup': bool(buildup), 'buildup_note': anim_note,
-                'anim': bool(anim), 'anim_key': anim_key, 'anim_created': anim_created,
+                'placed_state': placed_state, 'anim_slots_filled': slots_filled,
+                'anim': bool(anim) or _is_complete, 'anim_key': anim_key, 'anim_created': anim_created,
                 'note': '(%d,%d) 应出现一栋 %s（%s%s）' % (
                     cx, cy, type_name, cell_note, extra)}
 
