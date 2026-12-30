@@ -1113,6 +1113,7 @@ class SaveDoc(object):
         return plain, ranges, 'decode'
 
     def load(self):
+        self._last_cleaned_bad_anims = 0
         # ★★2026-12-04：VERA20K 存档走另一条路。
         #   它是 Rust 引擎的自有格式（`VERA20K\0` + bincode 1 值流），没有 CFB / LZO /
         #   SWIZZLE 指针表 —— 硬按西木档解析会在 `CFB()` 里炸出 `KEYERROR`/`struct.error`，
@@ -1158,6 +1159,12 @@ class SaveDoc(object):
         self.pending_events = {}         # 事件偏移 -> (类型, 参数)
         self.pending_actions = {}        # 行为偏移 -> (类型, 参数)
         self.pending_attach = []         # 挂接操作 [(字段偏移, 旧值)]
+        # ★2026-12-30：载入时自动清理 Type 键为 0/非法的坏动画对象（防 Post_Load_Game 空指针崩溃）
+        try:
+            self._last_cleaned_bad_anims = self._clean_invalid_anims()
+        except Exception:
+            self._last_cleaned_bad_anims = 0
+            _swallow()
 
     def _reset_caches(self):
         """把「按明文现算」的各路缓存清空（载入时两套格式都要走这一遍）。"""
@@ -12919,7 +12926,19 @@ class SaveDoc(object):
                 return v
         return 0
 
-    def add_building_anim(self, base, cell=None, z=None, donor=None, register=False, force=False):
+    BLD_BANIM_COUNT = 21
+    # Anims[21] 相对记录 GUID 起点（g = base - 72，自键在 g+16）的字节起点 0x570：
+    #   源码 BuildingClass::Load 在 Overpowerers/Occupants 两个变长 vector 之后连续
+    #   Swizzle_Pointer(&Anims[index])（BANIM_COUNT=21）；原生数十栋楼实测 g+0x570..0x5C0
+    #   槽 3(ACTIVE_ONE)/4/5 非零值 100% 为全局 Anims 组内动画对象自键。
+    BLD_ANIMS_ALL = tuple(0x570 + 4 * i for i in range(21))
+    ANIM_TYPE_KEY_OFF = 0xDC        # AnimClass::Type 自键在 476B 记录（GUID 起点 g）内的偏移（esi+0xC8 ↔ g+0xDC）
+    ANIM_IS_BUILDING_OFF = 0x12C    # IsBuildingAnim bool 字节（PlayAnim movb $1,0x118(%ebp) → +0x14 = 0x12C）
+    ANIM_ZADJUST_OFF = 0x114        # ZAdjust（0x100 + 0x14）
+    ANIM_YSORT_OFF = 0x118          # YSortAdjust（0x104 + 0x14）
+
+    def add_building_anim(self, base, cell=None, z=None, donor=None, register=False, force=False,
+                          slot_index=None, anim_type_key=None, z_adjust=None, ysort=None):
         """给一栋楼补上**建筑动画对象**（476B）—— §194。
 
         · 已经有就什么都不做（返回 `created=False`）；
@@ -12966,14 +12985,18 @@ class SaveDoc(object):
         if z is None:
             z = 0
         slot = 0
-        for off in self.ANIM_SLOTS:
-            if struct.unpack_from('<I', pl, rec + off)[0] == 0:
-                slot = off
-                break
+        if slot_index is not None:
+            si = int(slot_index)
+            if not (0 <= si < self.BLD_BANIM_COUNT):
+                raise ValueError('BAnimType 槽索引越界：%d' % si)
+            slot = self.BLD_ANIMS_ALL[si]
+        else:
+            for off in self.BLD_ANIMS_ALL:
+                if struct.unpack_from('<I', pl, rec + off)[0] == 0:
+                    slot = off
+                    break
         if not slot:
-            raise RuntimeError('这栋楼的 %d 个动画槽都被占了（%s）—— 请先清掉旧动画'
-                               % (len(self.ANIM_SLOTS),
-                                  '/'.join('+0x%X' % o for o in self.ANIM_SLOTS)))
+            raise RuntimeError('这栋楼的 %d 个 Anims 动画槽都被占了' % self.BLD_BANIM_COUNT)
         # ---- 分配键：整组（K 及 K+偏移）都要在明文里没出现过 ----
         used = {k for _g, k in recs}
         used |= {struct.unpack_from('<I', pl, b['base'] - 72 + 16)[0]
@@ -13001,6 +13024,30 @@ class SaveDoc(object):
         struct.pack_into('<I', body, self.ANIM_CELLZ_OFF, z & 0xFFFFFFFF)
         struct.pack_into('<I', body, self.ANIM_ID_OFF,
                          self._next_inst_id(pl, self._bld_group()[0]))
+        # ★2026-12-30 源码硬约束（崩溃实证 EIP 0x004261F2 = AnimClass::Post_Load_Game）：
+        #   `if (anim->Type->IsAnimatedTiberium)` 不判空 ⇒ `Type` 为 NULL 读档必崩。
+        #   anim_proto() 按「全档众数」会把逐类型不同的 Type 键清成 0 ⇒ 必须显式写有效 Type 键，
+        #   且 IsBuildingAnim=1（源码 PlayAnim 新建建筑动画时写 true），绝不允许补出 Type=0 的对象。
+        tk = int(anim_type_key or 0)
+        if not tk:
+            tk = struct.unpack_from('<I', body, self.ANIM_TYPE_KEY_OFF)[0]
+        if not tk:
+            # 兜底：从本档任一有效原生动画对象借一个非 0 Type 键（保证指向存在的 AnimTypeClass）
+            for _g0, _k0 in recs:
+                v0 = struct.unpack_from('<I', pl, _g0 + self.ANIM_TYPE_KEY_OFF)[0]
+                if v0:
+                    tk = v0
+                    break
+        type_keys = set((self.building_types() or {}).values())
+        if not tk or tk not in type_keys:
+            raise RuntimeError('拒绝写入动画对象：AnimClass::Type 键 0x%X 无效或不存在于存档类型表中'
+                               '（防 Post_Load_Game 空指针崩溃）' % tk)
+        struct.pack_into('<I', body, self.ANIM_TYPE_KEY_OFF, tk)
+        body[self.ANIM_IS_BUILDING_OFF] = 1
+        if z_adjust is not None:
+            struct.pack_into('<i', body, self.ANIM_ZADJUST_OFF, int(z_adjust))
+        if ysort is not None:
+            struct.pack_into('<i', body, self.ANIM_YSORT_OFF, int(ysort))
         # ---- ① 找「含动画键的对象册」（阵营建筑清单里没有动画键 ⇒ 自动排除）----
         akeys = {kk for _g, kk in recs}
         tabs = []
@@ -14957,13 +15004,151 @@ class SaveDoc(object):
             return max(c.items(), key=lambda kv: (kv[1], kv[0]))[0]
         return 3 if tn in ('GAAIRC', 'AMRADR') else 1
 
-    def finalize_placed_building(self, new_key, type_name):
-        """新放建筑落成后的「原生完成态 + 原生数量动画对象」收口（在全部登表完成后调用）。
+    def _clean_invalid_anims(self):
+        """从全局 Anims 序列化组里移除 Type 键（g+0xDC）为 0 或非本档 TypeClass 键的坏记录，
+        并把楼 Anims[21] 槽里引用这些坏对象自键的槽位置 0（防 Swizzle 指针悬空除零）。
 
-        每次补挂动画对象都会插字节 ⇒ 偏移漂移，循环内必须按 new_key 现场重查新楼 base。
-        返回 {'state', 'slots_target', 'slots_filled'}，不抛异常（失败写状态字段兜底）。
+        返回清理条数。只动明确坏掉的记录（正常原生档检出为 0，逐字节不动）。
         """
-        plan_info = {'state': '?', 'slots_target': 0, 'slots_filled': 0}
+        tkeys = set((self.building_types() or {}).values())
+        if not tkeys:
+            return 0
+        removed = 0
+        skipped = set()
+        for _iter in range(600):
+            pl = self.plain
+            recs = self.anim_records(pl)
+            if not recs:
+                break
+            gs = [g for g, _ in recs]
+            first_g = gs[0]
+            bad = None
+            for g, bk in recs:
+                if g in skipped:
+                    continue
+                vt = struct.unpack_from('<I', pl, g + self.ANIM_TYPE_KEY_OFF)[0]
+                if vt not in tkeys:
+                    # 安全条件：必须落在 first_g 起的 476B 连续块里
+                    if g >= first_g and (g - first_g) % self.ANIM_SIZE == 0:
+                        bad = (g, bk)
+                        break
+                    skipped.add(g)
+            if bad is None:
+                break
+            g_bad, bad_k = bad
+            # ① 先清所有楼 Anims[21] 槽里指向坏键的引用（楼偏移在本轮插删前还有效）
+            for b in (self.buildings() or []):
+                rec = int(b['base']) - 72
+                if rec < 0 or rec + 0x5C4 > len(pl):
+                    continue
+                for off in self.BLD_ANIMS_ALL:
+                    p = rec + off
+                    if struct.unpack_from('<I', pl, p)[0] == bad_k:
+                        struct.pack_into('<I', pl, p, 0)
+            # ② 更新组头 count（first_g - 4），再删后面的 476B 记录体
+            hdr = first_g - 4
+            cnt = struct.unpack_from('<I', pl, hdr)[0]
+            if cnt == 0:
+                skipped.add(g_bad)
+                continue
+            struct.pack_into('<I', pl, hdr, cnt - 1)
+            del pl[g_bad:g_bad + self.ANIM_SIZE]
+            removed += 1
+            self._blds = None
+            self.invalidate_caches(rescan=True)
+        return removed
+
+    BLD_ANIM_LAYER_MAP = (
+        (3, 'activeanim', False), (4, 'activeanimtwo', False),
+        (5, 'activeanimthree', False), (6, 'activeanimfour', False),
+        (10, 'specialanim', False), (11, 'specialanimtwo', False),
+        (12, 'specialanimthree', False), (13, 'specialanimfour', False),
+        (18, 'idleanim', False), (9, 'turretanim', True),
+    )
+
+    def _bld_art_anim_layers(self, type_name):
+        """按源码 builtype.cpp 的 READ_ANIM 映射，读 art 段得到 [(BAnim槽索引, art键, 动画名, ZAdjust, YSort)]。"""
+        _rp, ap = self._resolve_rule_files()
+        if not ap or not os.path.exists(ap):
+            return []
+        key_cache = '_art_full_secs_%s' % ap
+        secs = getattr(self, key_cache, None)
+        if secs is None:
+            raw = open(ap, 'rb').read()
+            txt = None
+            for enc in ('utf-16', 'utf-8', 'gbk', 'latin-1'):
+                try:
+                    txt = raw.decode(enc)
+                    if '[' in txt:
+                        break
+                except Exception:
+                    continue
+            import re as _re
+            secs = {}
+            for m in _re.finditer(r'(?m)^\[([^\]]+)\][ \t]*\r?\n(.*?)(?=^\[|\Z)', txt, _re.S | _re.M):
+                body = {}
+                for ln in m.group(2).splitlines():
+                    ln = ln.split(';')[0].strip()
+                    if '=' in ln:
+                        k, v = ln.split('=', 1)
+                        body.setdefault(k.strip().lower(), v.strip())
+                secs.setdefault(m.group(1).strip().lower(), body)
+            setattr(self, key_cache, secs)
+        asec = secs.get(str(type_name).lower(), {}) or {}
+        # Image 映射优先取 rules 类型段的 Image=（如 ATESLA 在 art 无同名段，Image=GAPRIS 在 rules）
+        r_img = None
+        try:
+            _ri = (getattr(self, '_rules_image', None) or {}).get(str(type_name).upper())
+            if _ri:
+                r_img = str(_ri).strip()
+        except Exception:
+            r_img = None
+        if not r_img:
+            try:
+                rp = self._resolve_rule_files()[0]
+                if rp and os.path.exists(rp):
+                    _rsec = open(rp, 'rb').read().decode('latin-1', 'replace')
+                    import re as _re
+                    _m = _re.search(r'(?im)^\[%s\]\s*\r?\n(.*?)(?=^\[|\Z)'
+                                    % _re.escape(str(type_name)), _rsec, _re.S | _re.M)
+                    if _m:
+                        _mi = _re.search(r'(?im)^Image\s*=\s*([^;\r\n]+)', _m.group(1))
+                        if _mi:
+                            r_img = _mi.group(1).strip()
+            except Exception:
+                r_img = None
+        img = r_img or (asec.get('image') or str(type_name)).strip()
+        isec = dict(secs.get(img.lower(), {}) or {})
+        for k, v in asec.items():       # image 段为主，类型段独有键补上
+            isec.setdefault(k, v)
+        is_vxl_tur = str(isec.get('turretanimisvoxel') or '').strip().lower() in ('yes', 'true', '1')
+        out = []
+        for si, akey, is_tur in self.BLD_ANIM_LAYER_MAP:
+            if is_tur and is_vxl_tur:
+                continue
+            nm = str(isec.get(akey) or '').strip()
+            if not nm or nm == '-1':
+                continue
+            def _toi(v):
+                try:
+                    return int(str(v).strip())
+                except Exception:
+                    return None
+            zadj = _toi(isec.get(akey + 'zadjust'))
+            ysort = _toi(isec.get(akey + 'ysort'))
+            out.append((si, akey, nm, zadj, ysort))
+        return out
+
+    def finalize_placed_building(self, new_key, type_name):
+        """按源码 BuildingClass 结构收口新楼的 21 个 Anims 槽与完成态：
+
+        1) 清空 Anims[21] 全部槽（杜绝克隆模板残留的动画键指向模板楼的对象）；
+        2) 按目标类型 art 配置（ActiveAnim→槽3、ActiveAnimTwo→槽4、SpecialAnim→槽10…），
+           在存档类型表中找到该层对应的 AnimTypeClass 自键，补挂 Type 非 0 且 IsBuildingAnim=1
+           的 476B 动画对象并挂到**对应的 BAnimType 槽**（找不到该 AnimTypeClass 键的层不挂）；
+        3) 写健康 done 完成态字段。
+        """
+        info = {'state': '?', 'slots_target': 0, 'slots_filled': 0, 'layers': []}
 
         def _find_base():
             for b in (self.buildings() or []):
@@ -14971,45 +15156,50 @@ class SaveDoc(object):
                     return int(b['base'])
             return None
 
-        want = self._native_anim_slot_count(type_name)
-        want = max(1, min(4, int(want)))
-        plan_info['slots_target'] = want
-        # 先按原生目标槽数补挂 476B 动画对象（从 +0x57C 起依次填空槽）
-        tries = 0
-        while tries < want + 2:
-            tries += 1
+        btypes = self.building_types() or {}
+        tkeys = set(btypes.values())
+        bt_low = {k.lower(): k for k in btypes.keys()}
+
+        # 第 1 步：清零全部 21 个槽
+        nb_base = _find_base()
+        if nb_base is None:
+            return info
+        rec = nb_base - 72
+        for off in self.BLD_ANIMS_ALL:
+            struct.pack_into('<I', self.plain, rec + off, 0)
+
+        # 第 2 步：按 art 配置逐层挂到对应槽（每次插字节后按 new_key 重查 base）
+        layers = self._bld_art_anim_layers(type_name)
+        info['slots_target'] = len(layers)
+        for si, akey, nm, zadj, ysort in layers:
+            tk = btypes.get(nm) or btypes.get(nm.upper()) or btypes.get(bt_low.get(nm.lower(), ''))
+            if not tk:
+                continue            # 档内没有该动画类型的 AnimTypeClass 对象 ⇒ 不挂，留 NULL 安全
             nb_base = _find_base()
             if nb_base is None:
                 break
-            rec = nb_base - 72
-            _ak = {k for _g, k in self.anim_records(self.plain)}
-            have = sum(1 for off in self.ANIM_SLOTS
-                       if struct.unpack_from('<I', self.plain, rec + off)[0] in _ak)
-            plan_info['slots_filled'] = have
-            if have >= want:
-                break
             try:
-                r = self.add_building_anim(nb_base, force=True)
-                if not r.get('created'):
-                    break
-            except Exception:
-                break
-        nb_base_chk = _find_base()
-        if nb_base_chk is not None:
-            rec = nb_base_chk - 72
-            _ak = {k for _g, k in self.anim_records(self.plain)}
-            plan_info['slots_filled'] = sum(
-                1 for off in self.ANIM_SLOTS
-                if struct.unpack_from('<I', self.plain, rec + off)[0] in _ak)
-        # 再写健康 done 状态（补挂动画可能触发重算，重新定位 base）
+                r = self.add_building_anim(nb_base, slot_index=si, anim_type_key=tk,
+                                           z_adjust=zadj, ysort=ysort, force=True)
+                if r.get('created'):
+                    info['layers'].append('%s=%s@slot%d' % (akey, nm, si))
+            except Exception as e:
+                info.setdefault('errors', []).append('%s:%s' % (nm, e))
+
+        # 统计有效挂接槽数并写 done 状态
         nb_base = _find_base()
         if nb_base is not None:
+            rec = nb_base - 72
+            akeys = {k for _g, k in self.anim_records(self.plain)}
+            info['slots_filled'] = sum(
+                1 for off in self.BLD_ANIMS_ALL
+                if struct.unpack_from('<I', self.plain, rec + off)[0] in akeys)
             try:
                 self._apply_anim_plan(nb_base, self.BLD_ANIM_DONE_PLACE)
-                plan_info['state'] = self.building_anim_state(nb_base).get('state', '?')
+                info['state'] = self.building_anim_state(nb_base).get('state', '?')
             except Exception as e:
-                plan_info['state'] = 'err:%s' % e
-        return plan_info
+                info['state'] = 'err:%s' % e
+        return info
 
     def add_placed_building(self, type_name, cx, cy, z=0, sig_mode='full',
                             comp_mode='zero', grow_mode='insert', ref_mode='keep',
@@ -15127,8 +15317,9 @@ class SaveDoc(object):
         #   克隆模板会把 `+0x57C/+0x580/+0x584/+0x590` 一起搬过来 ⇒ 新楼指向**模板那栋的**
         #   动画对象（两栋共用一个 anim）—— 这正是历史上"克隆伴随必弹框/显示错乱"的味道。
         #   清 0 之后由 `add_building_anim()` 现场造一个新的挂上去。
-        for _off in self.ANIM_SLOTS:
-            struct.pack_into('<I', rec, o + _off, 0)
+        # 清 BuildingClass::Anims[21] 全部 21 槽（rec 下标基准 = GUID 起点 g，不加 o）
+        for _off in self.BLD_ANIMS_ALL:
+            struct.pack_into('<I', rec, _off, 0)
         if cross:
             struct.pack_into('<I', rec, o + 1316, tkey)
             struct.pack_into('<I', rec, o + 1608, info['art_x'])
@@ -15137,8 +15328,8 @@ class SaveDoc(object):
                 struct.pack_into('<I', rec, o + off, info['hp'])
             for off_s, v in info['sig'].items():
                 off = int(off_s)
-                # 动画槽位由清槽 + finalize_placed_building 补挂统一管理，不被签名快照写脏
-                if off in self.ANIM_SLOTS:
+                # Anims[21] 相对 o 的区间是 [0x560, 0x5B4)，由 finalize 统一管理
+                if 0x560 <= off < 0x5B4:
                     continue
                 if off in self._SIG_HANDLED or 0x01000000 <= v <= 0x20000000:
                     continue
@@ -15608,11 +15799,13 @@ class SaveDoc(object):
                 extra += '；⚠ 补动画失败：%s' % e
         placed_state = None
         slots_filled = None
+        placed_layers = None
         if _is_complete:
             try:
                 _fi = self.finalize_placed_building(new_key, type_name)
                 placed_state = _fi.get('state')
                 slots_filled = _fi.get('slots_filled')
+                placed_layers = _fi.get('layers')
                 anim_note = ('；完整成品态（AC=5/C8=-1/534=1/6E4=1，状态 %s）+ 动画对象槽位补挂 %d/%d 个'
                              % (_fi.get('state'), _fi.get('slots_filled'), _fi.get('slots_target')))
             except Exception as e:
@@ -15628,6 +15821,7 @@ class SaveDoc(object):
                 'house_idx': owner_idx, 'house_name': owner_name,
                 'buildup': bool(buildup), 'buildup_note': anim_note,
                 'placed_state': placed_state, 'anim_slots_filled': slots_filled,
+                'layers': placed_layers,
                 'anim': bool(anim) or _is_complete, 'anim_key': anim_key, 'anim_created': anim_created,
                 'note': '(%d,%d) 应出现一栋 %s（%s%s）' % (
                     cx, cy, type_name, cell_note, extra)}
@@ -19077,6 +19271,10 @@ class SaveDoc(object):
                 '原文件未做任何改动。')
         if _low.endswith(('.map', '.mmx', '.yrm', '.mpr')):
             raise MapWriteForbidden(MAP_WRITE_REFUSED + '（目标路径 %s 是地图文件）' % out_path)
+        try:
+            self._clean_invalid_anims()      # 保存前兜底：绝不把 Type=NULL 的坏动画对象写进盘
+        except Exception:
+            _swallow()
         # ★§288：上一次编辑留下了"清不掉的键引用" ⇒ 这份档进游戏必弹框，不许写盘
         _left = getattr(self, '_unsafe_leftover', None)
         if _left:

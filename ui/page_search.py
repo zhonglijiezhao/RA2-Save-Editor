@@ -668,6 +668,13 @@ class SearchPage(object):
         for _n, fn in self._doc_steps():
             fn()
         self._wpn_refresh_if_visible()
+        _nb = int(getattr(doc, '_last_cleaned_bad_anims', 0) or 0)
+        if _nb > 0:
+            try:
+                self.status.set((self.status.get() + ' ｜ ' if self.status.get() else '') +
+                                '已自动移除内存中 %d 个损坏动画对象（旧版 Type 为空会致读档崩溃），保存后新档即修复' % _nb)
+            except Exception:
+                _swallow()
 
     def _set_doc_async(self, doc):
         """★★§272：分步刷新 + 读条。
