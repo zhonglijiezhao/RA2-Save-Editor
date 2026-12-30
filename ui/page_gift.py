@@ -1256,15 +1256,10 @@ class GiftPage(object):
                 '这份存档里没有空闲状态的同类单位（正常档一般都有）。建议换一份存档，'
                 '或先在游戏里让那个单位解除部署/结束任务，再存一次档。'
                 % (info.get('scaffold_type') or info.get('template_type') or '?'))
-        base = os.path.splitext(os.path.basename(self.doc.path))[0]
-        p = filedialog.asksaveasfilename(
-            title='放置结果另存为', defaultextension='.SAV',
-            initialfile=(base[:8] + '_兵' + tname)[:16] + '.SAV',
-            initialdir=os.path.dirname(self.doc.path))
-        if p:
-            self._finish_save(p)
-        else:
-            self.status.set('单位已写入（未保存到磁盘）')
+        # ★2026-12-30 玩家要求「把每次放置单位后弹出保存框去掉」：
+        #   不再弹另存为对话框（便于像地编一样连续放置）；修改保留在当前内存存档里，
+        #   由玩家最后统一按左上角「原地保存」或「另存为…」落盘。
+        self.status.set('单位已写入当前内存（未落盘）——可继续放置，完成后点左上角「原地保存」或「另存为…」')
 
     def mv_place(self):
         """地图页：在点选的格子里放一栋建筑。
@@ -1370,15 +1365,7 @@ class GiftPage(object):
                    ('｜' + '；'.join(_wd)) if _wd else ''))
             self._gift_log('[触发法] %s @(%d,%d) 路径点 %s：%s'
                            % (tname, sel[0], sel[1], info.get('waypoint'), info))
-            base = os.path.splitext(os.path.basename(self.doc.path))[0]
-            p = filedialog.asksaveasfilename(
-                title='放置结果另存为', defaultextension='.SAV',
-                initialfile=(base[:8] + '_触' + tname)[:16] + '.SAV',
-                initialdir=os.path.dirname(self.doc.path))
-            if p:
-                self._finish_save(p)
-            else:
-                self.status.set('触发已写入（未保存到磁盘）')
+            self.status.set('触发已写入当前内存（未落盘）——可继续操作，完成后点「原地保存」或「另存为…」')
             return
         st['blds'] = self.doc.buildings()
         st['gdata'] = None                 # 建筑变了 ⇒ 网格缓存作废
@@ -1413,18 +1400,10 @@ class GiftPage(object):
                          % (len(_pb), '、'.join(n for _s, n in _pb[:4])))
         if '未写它的建筑清单' in (info.get('note') or ''):
             _tips.append('该阵营本档还没建筑 ⇒ 它的建筑清单没写，引擎可能把耗电算到玩家头上')
-        self.mv_info.config(text='✅ 已放置 %s @(%d,%d)（登记表 %d 张）——请另存后进游戏验证；%s'
+        self.mv_info.config(text='✅ 已放置 %s @(%d,%d)（登记表 %d 张）——可继续放置，完成后点左上角「原地保存」或「另存为…」再进游戏；%s'
                             % (tname, sel[0], sel[1], info['lists'], '；'.join(_tips)))
         self._gift_log('[直接放好] %s @(%d,%d)：%s' % (tname, sel[0], sel[1], info))
-        base = os.path.splitext(os.path.basename(self.doc.path))[0]
-        p = filedialog.asksaveasfilename(
-            title='放置结果另存为', defaultextension='.SAV',
-            initialfile=(base[:8] + '_放' + tname)[:16] + '.SAV',
-            initialdir=os.path.dirname(self.doc.path))
-        if p:
-            self._finish_save(p)
-        else:
-            self.status.set('放置完成（未保存到磁盘）')
+        self.status.set('放置完成（已写入当前内存，未落盘）——可继续放置，完成后点「原地保存」或「另存为…」')
 
     def _mv_sel_bld(self):
         """选中格上的建筑 dict + 它在建筑组里的序号；失败返回 (None, None, 原因)。"""
@@ -2020,19 +1999,11 @@ class GiftPage(object):
         else:
             msg = ('✅ 已赠送「%s」到侧栏（就绪未落地）—— 进游戏点右侧就绪图标选位置放置即可。' % tname)
         try:
-            self.mv_info.config(text=msg + '（请确认无误后另存为新文件）')
+            self.mv_info.config(text=msg + '（已写入当前内存，完成后点左上角「原地保存」或「另存为…」落盘）')
         except Exception:
             _swallow()
-        base = os.path.splitext(os.path.basename(self.doc.path))[0]
-        sug = (base[:8] + '_送' + tname)[:16]
-        p = filedialog.asksaveasfilename(
-            title='赠送结果另存为', defaultextension='.SAV',
-            initialfile=sug + '.SAV', initialdir=os.path.dirname(self.doc.path))
-        if p:
-            self._finish_save(p)
-        else:
-            self._gift_log('（未选保存路径——修改仍在本档内存里，可用「另存」继续保存）')
-            self.status.set('赠送完成（未保存到磁盘）')
+        self.status.set('赠送已写入当前内存（未落盘）——可继续操作，完成后点「原地保存」或「另存为…」')
+        self._gift_log('（修改已留在本档内存里，不弹保存框；点「原地保存」或「另存为…」写盘）')
 
     # ---------------- 武器 · 弹头（★2026-10-28 新增）----------------
     # 背景：玩家确认「改 rulesmd.ini 不影响已存盘存档里的武器效果」⇒ 读档时引擎用的是
