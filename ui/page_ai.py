@@ -674,6 +674,22 @@ class AiPage(object):
         win.grab_set()
         return win
 
+    @staticmethod
+    def _fit_modal(win, w, h):
+        """弹窗收尾：默认尺寸取 max(给定值, 内容需求)，并限制在屏幕可用范围内。
+
+        必须配合「固定行 side='bottom' 先 pack、可伸缩 body 最后 pack」使用：
+        默认打开就完整露出所有按钮；即使玩家手动拉小，也只缩中间列表不裁按钮。
+        """
+        win.update_idletasks()
+        sw = max(640, win.winfo_screenwidth() - 40)
+        sh = max(480, win.winfo_screenheight() - 90)
+        rw = min(win.winfo_reqwidth(), sw)
+        rh = min(win.winfo_reqheight(), sh)
+        fw, fh = min(max(w, rw), sw), min(max(h, rh), sh)
+        win.geometry('%dx%d' % (fw, fh))
+        win.minsize(min(fw, 400), min(fh, 240))
+
     # ★2026-10-28 删：这里原有一个 5 行的 `_unit_type_names`（返回裸 ID），
     #   它在同一个类里**覆盖**了前面 4874 行那个 33 行的正式版本 ⇒ 地图页全部单位下拉
     #   都退化成 `ADOG` 这种裸 ID，丢了「ADOG（警犬）」的中文名与 rules 建造栏排序。
@@ -687,7 +703,7 @@ class AiPage(object):
           不给 = 新建。`units` 格式 `[(数量, 型号), ...]`。
         """
         units = [list(u) for u in (units or [])]
-        win = self._mk_modal(('编辑特遣部队 %s' % ident) if ident else '特遣部队', 560, 430)
+        win = self._mk_modal(('编辑特遣部队 %s' % ident) if ident else '特遣部队', 620, 500)
         top = ttk.Frame(win, padding=8)
         top.pack(fill='x')
         ttk.Label(top, text='名称').pack(side='left')
@@ -695,8 +711,8 @@ class AiPage(object):
         ttk.Entry(top, textvariable=v_name, width=40).pack(side='left', padx=6)
         ttk.Label(top, text='分组 -1（与地编一致）',
                   foreground=ui_theme.T['muted']).pack(side='left', padx=6)
+        # body 的 pack 延后到 row/bar 之后（见本函数末尾），避免先吃掉底部按钮的空间
         body = ttk.Frame(win, padding=(8, 0))
-        body.pack(fill='both', expand=True)
         tv = ttk.Treeview(body, columns=('i', 'cnt', 'type'), show='headings', height=10)
         for c, t, w, a in (('i', '#', 40, 'e'), ('cnt', '数目', 70, 'e'),
                            ('type', '类型', 160, 'w')):
@@ -713,14 +729,13 @@ class AiPage(object):
 
         refill()
         row = ttk.Frame(win, padding=8)
-        row.pack(fill='x')
         ttk.Label(row, text='数目').pack(side='left')
         v_cnt = tk.StringVar(value='1')
         ttk.Spinbox(row, from_=0, to=999, width=5, textvariable=v_cnt).pack(side='left', padx=(2, 8))
         ttk.Label(row, text='类型').pack(side='left')
         v_ty = tk.StringVar(value=(self._unit_type_names() or [''])[0])
         ttk.Combobox(row, textvariable=v_ty, values=self._unit_type_names(),
-                     width=16).pack(side='left', padx=2)
+                     width=26).pack(side='left', padx=2)
 
         def add():
             try:
@@ -754,7 +769,6 @@ class AiPage(object):
         ttk.Button(row, text='添加', command=add).pack(side='left', padx=(7, 2))
         ttk.Button(row, text='删除', command=rm).pack(side='left', padx=2)
         bar = ttk.Frame(win, padding=8)
-        bar.pack(fill='x')
         res = {}
 
         def ok():
@@ -768,6 +782,11 @@ class AiPage(object):
 
         ttk.Button(bar, text='确定', command=ok).pack(side='right', padx=4)
         ttk.Button(bar, text='取消', command=win.destroy).pack(side='right')
+        # ★底部固定栏先 pack（bar 贴最底、row 在其上），body 最后吃剩余空间：不裁按钮
+        bar.pack(side='bottom', fill='x')
+        row.pack(side='bottom', fill='x')
+        body.pack(fill='both', expand=True)
+        self._fit_modal(win, 620, 500)
         self.wait_window(win)
         return res or None
 
@@ -797,8 +816,8 @@ class AiPage(object):
         ttk.Label(top, text='（空脚本 = 小队原地待命）',
                   foreground=ui_theme.T['muted']).pack(side='left', padx=6)
 
+        # body 的 pack 延后到 cl/bar2 之后（见本函数末尾），避免挤占底部按钮空间
         body = ttk.Frame(win, padding=(8, 0))
-        body.pack(fill='both', expand=True)
         left = ttk.Frame(body)
         left.pack(side='left', fill='both', expand=True)
         tv = ttk.Treeview(left, columns=('i', 'nm', 'arg'), show='headings', height=13)
@@ -832,7 +851,6 @@ class AiPage(object):
         tv.bind('<<TreeviewSelect>>', show_desc)
 
         cl = ttk.Frame(win, padding=8)
-        cl.pack(fill='x')
         ttk.Label(cl, text='行为类型').pack(side='left')
         labels = (['%d - %s' % (i, _ft.script_action_name(i))
                    for i in sorted(_ft.SCRIPT_ACTIONS)] if _ft else [])
@@ -843,8 +861,7 @@ class AiPage(object):
         v_arg = tk.StringVar(value='0')
         ttk.Entry(cl, textvariable=v_arg, width=10).pack(side='left', padx=4)
 
-        bar2 = ttk.Frame(win, padding=(8, 0))
-        bar2.pack(fill='x')
+        bar2 = ttk.Frame(win, padding=8)
 
         def act_id():
             txt = v_act.get().strip()
@@ -910,7 +927,12 @@ class AiPage(object):
 
         ttk.Button(bar2, text='确定', command=ok).pack(side='right', padx=4)
         ttk.Button(bar2, text='取消', command=win.destroy).pack(side='right')
+        # 底部固定栏先 pack（bar2 贴最底、cl 在其上），body 最后吃剩余空间
+        bar2.pack(side='bottom', fill='x')
+        cl.pack(side='bottom', fill='x')
+        body.pack(fill='both', expand=True)
         refill(0)
+        self._fit_modal(win, 820, 560)
         self.wait_window(win)
         return res or None
 
@@ -979,8 +1001,8 @@ class AiPage(object):
         ttk.Label(rowt, text='当前小队').pack(side='left')
         cb_cur.pack(side='left', padx=6)
 
+        # g 的 pack 延后到 box/bar 之后（见本函数末尾），避免挤占底部按钮空间
         g = ttk.Frame(win, padding=(8, 0))
-        g.pack(fill='both', expand=True)
 
         def lab(i, j, text, w=None):
             ttk.Label(g, text=text).grid(row=i, column=j * 2, sticky='w', pady=3)
@@ -1048,7 +1070,6 @@ class AiPage(object):
 
         # ---- 复选框（只放带 * 的）----
         box = ttk.Labelframe(win, text='小队标志（地编里带 * 的才有用）', padding=8)
-        box.pack(fill='x', padx=8, pady=(8, 0))
         fgrid = ttk.Frame(box)
         fgrid.pack()
         for i, (nm, txt, ok) in enumerate(self.TEAM_FLAG_UI):
@@ -1062,7 +1083,6 @@ class AiPage(object):
                   foreground=ui_theme.T['muted_soft']).pack(anchor='w', pady=(4, 0))
 
         bar = ttk.Frame(win, padding=8)
-        bar.pack(fill='x')
 
         # ---- 数据装载 ----
         def load(key):
@@ -1232,6 +1252,11 @@ class AiPage(object):
                 load(init)
             except Exception as e:
                 self.status.set('装载失败：%s' % e)
+        # 底部固定栏先 pack（bar 贴最底、box 在其上），g 最后吃剩余空间
+        bar.pack(side='bottom', fill='x')
+        box.pack(side='bottom', fill='x', padx=8, pady=(8, 0))
+        g.pack(fill='both', expand=True)
+        self._fit_modal(win, 700, 700)
         self.wait_window(win)
         if res.get('saved'):
             self._fill_ai_all()
