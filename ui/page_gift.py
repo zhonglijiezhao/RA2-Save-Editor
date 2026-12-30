@@ -969,16 +969,16 @@ class GiftPage(object):
                 warns += [w for w in (info.get('warnings') or [])]
             except Exception as e:
                 fail.append('%s：%s' % (u['type'], e))
-        self.mv_state['gdata'] = None
-        self.mv_state['udata'] = None
-        self.mv_render()
-        msg = '✅ 已粘贴 %d/%d 台单位到格 (%d,%d)' % (done, len(clip['units']), sel[0], sel[1])
+        self._mv_invalidate_entities_cache(bld=False)
+        msg = '粘贴成功 %d/%d 台单位到格 (%d,%d)' % (done, len(clip['units']), sel[0], sel[1])
         if warns:
             msg += '\n⚠ ' + '；'.join(warns[:3])
         if fail:
             msg += '\n❌ ' + '；'.join(fail[:3])
-        self.mv_info.config(text=msg)
-        self.status.set('粘贴完成：%d 台（失败 %d）' % (done, len(fail)))
+        self._mv_announce_place(
+            int(sel[0]), int(sel[1]), msg,
+            detail='已在地图上实时标出（绿圈处）。修改在内存中（未落盘），完成后点「原地保存」或「另存为…」。',
+            label=('×%d' % done) if done else '粘贴', kind='unit')
         if fail:
             messagebox.showwarning('部分没粘上', '\n'.join(fail[:8]))
 
@@ -1191,15 +1191,21 @@ class GiftPage(object):
             self.status.set('放置单位失败')
             messagebox.showerror('放置单位失败', str(e))
             return
-        st['gdata'] = None
-        self.mv_render()
+        self._mv_invalidate_entities_cache(bld=False)
+        # 实际落点：发生自动挪位时以挪后的坐标为准（地图标记/选中框/居中都要落在真位置上）
+        _cell = info.get('cell')
+        _ax, _ay = int(sel[0]), int(sel[1])
+        if isinstance(_cell, (tuple, list)) and len(_cell) >= 2:
+            _ax, _ay = int(_cell[0]), int(_cell[1])
+        if info.get('cell_nudge') and info['cell_nudge'].get('to'):
+            _ax, _ay = int(info['cell_nudge']['to'][0]), int(info['cell_nudge']['to'][1])
         _w = info.get('warnings') or []
         _h = info.get('house') or '?'
         _hc = '（改主人：%s → %s）' % (info.get('template_house'), _h) \
             if info.get('house_changed') else '（所属方 %s）' % _h
         # ★§210：把目标格的地形读数也报出来（水/悬崖是放置失败的头号盲区）
         try:
-            _t = self.doc.cell_terrain(sel[0], sel[1]) if self.doc else None
+            _t = self.doc.cell_terrain(_ax, _ay) if self.doc else None
         except Exception:
             _t = None
         if _t:
@@ -1210,16 +1216,25 @@ class GiftPage(object):
             _how_lbl = '已按源码直写放置单位（零骨架）'
         else:
             _how_lbl = '已按类型参数直写放置单位' if info.get('method') == 'rules_direct' else '已克隆放置单位'
-        self.mv_info.config(
-            text='✅ %s %s @(%d,%d) %s（自键 %#x，等级 %s，移动方式 %s，骨架 %s%s，地形 %s，'
-                 '指针表 %d 张，明文 +%d B）%s'
-                 % (_how_lbl, tname, sel[0], sel[1], _hc, info['key'],
-                    info.get('veterancy_name') or '未定义', info.get('loco') or '未定',
-                    info.get('scaffold_type') or info.get('template_type') or '?',
-                    '（空闲）' if info.get('scaffold_idle') else '（⚠状态非空闲）',
-                    _terr, info['tables'], info['delta'],
-                    ('｜' + '；'.join(_w)) if _w else ''))
-        self._gift_log('[放单位] %s @(%d,%d)：%s' % (tname, sel[0], sel[1], info))
+        self._gift_log('[放单位] %s @(%d,%d)：%s' % (tname, _ax, _ay, info))
+        # ★2026-12-30 玩家反馈「放置单位时没有实时出来图像，也没有提示放置成功，不能让玩家盲操」：
+        #   不再走全量 TMP 重渲（慢且旧代码漏清 udata），直接在地图上画出实时绿圈标记牌 + 闪圈，
+        #   并把「✅ 放置成功：型号 @ (x,y)」写到信息栏与底部状态栏。
+        _pos_txt = '(%d,%d)' % (_ax, _ay)
+        if (_ax, _ay) != (int(sel[0]), int(sel[1])):
+            _pos_txt += '（原选 (%d,%d) 已自动挪此）' % (int(sel[0]), int(sel[1]))
+        _detail = ('已在地图上实时标出（绿色闪圈处），可继续放置。修改在内存中（未落盘），'
+                   '完成后点左上角「原地保存」或「另存为…」落盘。\n'
+                   '方式：%s%s｜等级 %s｜移动 %s｜地形 %s｜要看完整贴图可点「重绘」'
+                   % (_how_lbl, _hc, info.get('veterancy_name') or '默认',
+                      info.get('loco') or '未定', _terr))
+        if _w:
+            _detail += '\n⚠ ' + '；'.join(_w[:3])
+        self._mv_announce_place(
+            _ax, _ay,
+            '放置成功：%s @ %s（所属方 %s）' % (tname, _pos_txt, _h),
+            detail=_detail, label=tname, kind='unit')
+        self.update_idletasks()
         # ★★§251：落点不是平地时**必须明确告警** —— 实测在斜坡/悬崖/引桥格上放单位，
         #   打掉它会弹框崩溃，而且它还会"有目标"到处飞（引擎认为站位不合法、一直想挪走）。
         #   这个坑藏了 6 轮测试，因为斜坡格是"可通行"的，老的地形校验一路绿灯。
@@ -1235,6 +1250,7 @@ class GiftPage(object):
                    _nudge['to'][0], _nudge['to'][1]))
         # ★★§252：默认**不再自动挪位**（玩家原话「我指定是平地，你选的地方反而更危险」）。
         #   所以"不是平地"这件事必须在这里明确弹出来，否则用户以为一切正常。
+        #   （下方原结尾的通用 status.set 会覆盖「放置成功」提示，已移除，统一由 _mv_announce_place 显示。）
         elif any('不是平地' in _x for _x in _w):
             messagebox.showwarning(
                 '落点不是平地（已按你的指定原样落位）',
@@ -1259,7 +1275,7 @@ class GiftPage(object):
         # ★2026-12-30 玩家要求「把每次放置单位后弹出保存框去掉」：
         #   不再弹另存为对话框（便于像地编一样连续放置）；修改保留在当前内存存档里，
         #   由玩家最后统一按左上角「原地保存」或「另存为…」落盘。
-        self.status.set('单位已写入当前内存（未落盘）——可继续放置，完成后点左上角「原地保存」或「另存为…」')
+        #   状态栏与信息栏的「✅ 放置成功」已由上方 _mv_announce_place 设置，不再覆盖。
 
     def mv_place(self):
         """地图页：在点选的格子里放一栋建筑。
@@ -1357,19 +1373,21 @@ class GiftPage(object):
             _evname = {'(13, 1)': '流逝时间 1 秒', '(13, 5)': '流逝时间 5 秒',
                        '(8, 0)': '任何事件'}.get(str((info.get('ev_type'), info.get('ev_arg'))),
                                                 '流逝时间')
-            self.mv_info.config(
-                text='✅ 已写触发：%s @(%d,%d)（路径点 %s，事件「%s」→ 行为 125）'
-                     '——请另存后进游戏：读档约 1 秒后由引擎自己造，有建造动画；'
-                     '悬崖/水面这类不可建地形会被引擎拒绝。%s'
-                % (tname, sel[0], sel[1], info.get('waypoint'), _evname,
-                   ('｜' + '；'.join(_wd)) if _wd else ''))
             self._gift_log('[触发法] %s @(%d,%d) 路径点 %s：%s'
                            % (tname, sel[0], sel[1], info.get('waypoint'), info))
-            self.status.set('触发已写入当前内存（未落盘）——可继续操作，完成后点「原地保存」或「另存为…」')
+            self._mv_invalidate_entities_cache(bld=False)
+            self._mv_announce_place(
+                int(sel[0]), int(sel[1]),
+                '已写入放置触发：%s @ (%d,%d)（读档后约 1 秒生成）' % (tname, int(sel[0]), int(sel[1])),
+                detail=('触发法要进游戏读档后由引擎自己造楼，所以**现在地图上看不到建筑是正常的**，'
+                        '已用橙色「待生成」标记标出落点。请点左上角「原地保存」或「另存为…」后进游戏查看；'
+                        '悬崖/水面等不可建地形会被引擎拒绝。（路径点 %s，事件「%s」）%s'
+                        % (info.get('waypoint'), _evname,
+                           ('\n⚠ ' + '；'.join(_wd)) if _wd else '')),
+                label=tname, kind='pending')
             return
-        st['blds'] = self.doc.buildings()
-        st['gdata'] = None                 # 建筑变了 ⇒ 网格缓存作废
-        self.mv_render()
+        # ★修复：原来只清了 gdata，漏清 bdata（_mv_blds 缓存）⇒ 真图下新建筑贴图不刷新
+        self._mv_invalidate_entities_cache(bld=True)
         _tips = []
         if info.get('house_name'):
             _tips.append('所属方 %s' % info['house_name'])
@@ -1400,10 +1418,15 @@ class GiftPage(object):
                          % (len(_pb), '、'.join(n for _s, n in _pb[:4])))
         if '未写它的建筑清单' in (info.get('note') or ''):
             _tips.append('该阵营本档还没建筑 ⇒ 它的建筑清单没写，引擎可能把耗电算到玩家头上')
-        self.mv_info.config(text='✅ 已放置 %s @(%d,%d)（登记表 %d 张）——可继续放置，完成后点左上角「原地保存」或「另存为…」再进游戏；%s'
-                            % (tname, sel[0], sel[1], info['lists'], '；'.join(_tips)))
         self._gift_log('[直接放好] %s @(%d,%d)：%s' % (tname, sel[0], sel[1], info))
-        self.status.set('放置完成（已写入当前内存，未落盘）——可继续放置，完成后点「原地保存」或「另存为…」')
+        self._mv_announce_place(
+            int(sel[0]), int(sel[1]),
+            '放置成功：建筑 %s @ (%d,%d)（所属方 %s）'
+            % (tname, int(sel[0]), int(sel[1]), info.get('house_name') or house or '?'),
+            detail='已在地图上实时标出（绿圈处），可继续放置。修改在内存中（未落盘），'
+                   '完成后点左上角「原地保存」或「另存为…」落盘。\n'
+                   + '\n'.join('· ' + _t for _t in _tips[:4]),
+            label=tname, kind='bld')
 
     def _mv_sel_bld(self):
         """选中格上的建筑 dict + 它在建筑组里的序号；失败返回 (None, None, 原因)。"""

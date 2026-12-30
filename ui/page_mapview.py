@@ -397,6 +397,8 @@ class MapViewPage(object):
         _m.add_command(label='📚 学习模板（从本档学）', command=self.mv_learn_sig)
         _m.add_command(label='模板库…', command=self.mv_show_sig)
         _m.add_command(label='规则目录…', command=self.mv_pick_rules)
+        _m.add_command(label='🧹 清除地图上的放置标记',
+                       command=self._mv_clear_placed_marks)
         # ★2026-12-26（玩家「全屏下菜单向右排列」）：低频菜单按钮靠行尾
         _mb['menu'] = _m
         _mb.pack(side='right', padx=(5, 0))
@@ -2487,6 +2489,7 @@ class MapViewPage(object):
             self._mv_fill_wp_combo()
         except Exception:
             _swallow()
+        self._mv_redraw_placed_marks()
 
     def _ovl_colors(self):
         """覆盖物索引 → 颜色（按类别，一次算好给整张图用）。
@@ -2716,6 +2719,209 @@ class MapViewPage(object):
 
     def _mv_tm_geom(self):
         return (getattr(self, 'mv_state', None) or {}).get('tm') or {}
+
+    # ------------------------------------------------------------------ #
+    #  放置后「实时可见 + 明确提示」层（2026-12-30）
+    #  ★为什么不用放置后全量 mv_render()：
+    #    真图模式 render_true_map 每次纯 Python 重拼整张 TMP 底图，大图要数秒，
+    #    且旧代码漏清 udata / bdata 缓存 ⇒ 玩家点完「放单位」又卡又看不到新东西。
+    #    现在改为：立即失效数据缓存 + 在画布上以图元毫秒级画出「刚放置」标记牌
+    #    （绿色闪烁圈 + 深绿底白字型号标签），并给出明确的「✅ 放置成功」提示。
+    #    标记存入 st['placed_marks']，缩放/平移/后续重绘后由 _mv_redraw_placed_marks
+    #    自动重画在最上层；想看完整烘焙贴图时手动点「重绘」即可（缓存已失效）。
+    # ------------------------------------------------------------------ #
+    def _mv_invalidate_entities_cache(self, bld=False):
+        """单位/建筑/网格缓存一并作废（修复放单位漏清 udata、放建筑漏清 bdata）。"""
+        st = getattr(self, 'mv_state', None) or {}
+        if not st:
+            return
+        st['udata'] = None
+        st['gdata'] = None
+        if bld:
+            st['bdata'] = None
+            if self.doc:
+                try:
+                    st['blds'] = self.doc.buildings()
+                except Exception:
+                    _swallow()
+            try:
+                import map_render as mr
+                st['occ'] = mr.occupancy(st.get('blds') or [])
+            except Exception:
+                _swallow()
+
+    def _mv_placed_px(self, x, y):
+        """存档格 (x,y) → 画布像素中心（真图 / 普通色块 / 网格三模式通用）。"""
+        st = getattr(self, 'mv_state', None) or {}
+        if self._mv_tm_on() and st.get('tm'):
+            return self._mv_tm_c(x, y)
+        s = self._mv_scale_now()
+        ux, uy = self._mv_cell(x, y)
+        sx = s * self._mv_xscale()
+        return ((ux + 0.5) * sx, (uy + 0.5) * s)
+
+    def _mv_redraw_placed_marks(self):
+        """把 st['placed_marks'] 全部画到画布最上层（纯图元，毫秒级）。"""
+        c = getattr(self, 'mv_canvas', None)
+        st = getattr(self, 'mv_state', None) or {}
+        if c is None:
+            return
+        try:
+            c.delete('placed_mark')
+        except Exception:
+            _swallow()
+        marks = st.get('placed_marks') or []
+        for m in marks[-30:]:
+            try:
+                x, y = m['x'], m['y']
+                kind = m.get('kind') or 'unit'
+                label = (m.get('label') or '').strip()
+                px, py = self._mv_placed_px(x, y)
+                if kind == 'pending':
+                    body_fill, edge, ring = '#FFB300', '#5D3A00', '#FFB300'
+                elif kind == 'bld':
+                    body_fill, edge, ring = '#2EE59D', '#0B3D24', '#00E676'
+                else:
+                    body_fill, edge, ring = '#22C55E', '#083B22', '#00E676'
+                # 外圈定位环 + 落点主体块/点
+                r = 11 if kind != 'bld' else 12
+                c.create_oval(px - r - 4, py - r - 4, px + r + 4, py + r + 4,
+                              outline=ring, width=2, tags=('placed_mark',))
+                if kind == 'bld':
+                    c.create_rectangle(px - 9, py - 9, px + 9, py + 9,
+                                       fill=body_fill, outline=edge, width=2,
+                                       tags=('placed_mark',))
+                else:
+                    c.create_oval(px - 8, py - 8, px + 8, py + 8,
+                                  fill=body_fill, outline=edge, width=2,
+                                  tags=('placed_mark',))
+                txt = ('%s' % label) if label else ('%d,%d' % (x, y))
+                if kind == 'pending':
+                    txt = '待生成 ' + txt
+                tid = c.create_text(px, py - 24, text=txt, fill='#FFFFFF',
+                                    font=('Microsoft YaHei', 9, 'bold'),
+                                    tags=('placed_mark',))
+                bb = c.bbox(tid)
+                if bb:
+                    rid = c.create_rectangle(bb[0] - 5, bb[1] - 2, bb[2] + 5, bb[3] + 2,
+                                             fill=('#8A5300' if kind == 'pending' else '#146C43'),
+                                             outline='#FFFFFF', width=1,
+                                             tags=('placed_mark',))
+                    c.tag_lower(rid, tid)
+            except Exception:
+                _swallow()
+
+    def _mv_clear_placed_marks(self):
+        st = getattr(self, 'mv_state', None) or {}
+        st['placed_marks'] = []
+        self._mv_flash_token = getattr(self, '_mv_flash_token', 0) + 1
+        try:
+            self.mv_canvas.delete('placed_mark')
+            self.mv_canvas.delete('placed_flash')
+        except Exception:
+            _swallow()
+        self.status.set('已清除地图上的放置标记（不影响已放进存档的对象）')
+
+    def _mv_center_canvas_px(self, px, py):
+        """不改缩放倍率，把画布像素点 (px,py) 滚到视口中央。"""
+        c = self.mv_canvas
+        try:
+            c.update_idletasks()
+        except Exception:
+            _swallow()
+        try:
+            sr = c.cget('scrollregion')
+            parts = [float(v) for v in str(sr).replace(',', ' ').split()]
+            if len(parts) == 4:
+                x0, y0, x1, y1 = parts
+            else:
+                x0, y0, x1, y1 = 0.0, 0.0, px * 2, py * 2
+            tw, th = max(1.0, x1 - x0), max(1.0, y1 - y0)
+            vw, vh = max(1, c.winfo_width()), max(1, c.winfo_height())
+            left = 0.0 if tw <= vw else max(x0, min(x1 - vw, px - vw / 2.0))
+            top = 0.0 if th <= vh else max(y0, min(y1 - vh, py - vh / 2.0))
+            c.xview_moveto(0.0 if tw <= vw else left / tw)
+            c.yview_moveto(0.0 if th <= vh else top / th)
+        except Exception:
+            _swallow()
+
+    def _mv_announce_place(self, x, y, title, detail='', label='', kind='unit'):
+        """放置成功后统一收口：实时标记 + 闪烁提示 + 视口跟随 + 状态栏/信息栏/日志三处明示。"""
+        x, y = int(x), int(y)
+        st = self.mv_state
+        marks = st.setdefault('placed_marks', [])
+        marks.append({'x': x, 'y': y, 'label': label, 'kind': kind})
+        if len(marks) > 30:
+            del marks[:-30]
+        st['sel'] = (x, y)
+        st['last_disp'] = None
+        # 无地图网格模式渲染极快（纯线条），直接重绘让格上色块也实时更新；
+        # 有地图时只做图元叠加，避免全量 TMP 重渲卡界面。
+        if not (st.get('ok') and st.get('mp')):
+            try:
+                self._mv_render_grid()
+            except Exception:
+                _swallow()
+        try:
+            self._mv_draw_sel()
+        except Exception:
+            _swallow()
+        self._mv_redraw_placed_marks()
+        try:
+            self.mv_gx.set(str(x))
+            self.mv_gy.set(str(y))
+        except Exception:
+            _swallow()
+        # 标记不在当前视口内 ⇒ 自动居中过去，保证玩家一定看得见
+        px, py = self._mv_placed_px(x, y)
+        c = self.mv_canvas
+        try:
+            vx0, vy0 = c.canvasx(0), c.canvasy(0)
+            vw, vh = max(1, c.winfo_width()), max(1, c.winfo_height())
+            if not (vx0 + 30 <= px <= vx0 + vw - 30 and vy0 + 30 <= py <= vy0 + vh - 30):
+                self._mv_center_canvas_px(px, py)
+        except Exception:
+            _swallow()
+        # 绿色脉冲闪圈（闪 5 次 ≈ 1 秒；期间连放新单位则旧闪圈自动让位）
+        tok = getattr(self, '_mv_flash_token', 0) + 1
+        self._mv_flash_token = tok
+        _ring_col = '#FFB300' if kind == 'pending' else '#00E676'
+
+        def _pulse(step):
+            if getattr(self, '_mv_flash_token', 0) != tok:
+                return
+            try:
+                if not c.winfo_exists():
+                    return
+                c.delete('placed_flash')
+                if step < 5:
+                    rr = 20 + (step % 2) * 7
+                    cx, cy = self._mv_placed_px(x, y)
+                    c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr,
+                                  outline='#FFFF66' if step % 2 else _ring_col,
+                                  width=4 if step % 2 == 0 else 3, tags=('placed_flash',))
+                    c.tag_raise('placed_flash')
+                    self.after(170, lambda: _pulse(step + 1))
+            except Exception:
+                _swallow()
+
+        _pulse(0)
+        msg = '✅ %s' % title
+        if detail:
+            msg += '\n%s' % detail
+        try:
+            self.mv_info.config(text=msg, foreground=ui_theme.T['ok'])
+        except Exception:
+            _swallow()
+        try:
+            self.status.set('✅ %s' % title)
+        except Exception:
+            _swallow()
+        try:
+            self._gift_log('[放置反馈] %s%s' % (title, (' ｜ ' + detail.replace('\n', ' ')) if detail else ''))
+        except Exception:
+            _swallow()
+
 
     def _mv_tm_c(self, x, y):
         """真图模式：存档 (x,y) → 画布像素（该格 tile 菱形的中心，已含 zoom/偏移）。"""
@@ -2982,6 +3188,8 @@ class MapViewPage(object):
             self._mv_fill_wp_combo()
         except Exception:
             _swallow()
+        self._mv_redraw_placed_marks()
+        self._mv_redraw_placed_marks()
         if center:
             self._mv_tm_view_center_default()
 
@@ -3476,6 +3684,8 @@ class MapViewPage(object):
         try:
             c.delete('selbox')
             c.delete('goto')          # 选中格变了，上一次跳转准星一并清掉（避免残留盖住路径点编号）
+            if hasattr(self, 'mv_info'):
+                self.mv_info.config(foreground=ui_theme.T['ink'])
         except Exception:
             _swallow()
         sel = st.get('sel')
