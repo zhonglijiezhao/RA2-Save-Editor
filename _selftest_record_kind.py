@@ -13,6 +13,14 @@
   E 新建触发的 ID 落在 01xxxxxx 段、且不会被判成 AI
   F GUI：默认只显示 82 行触发；勾「显示标签/AI」后行数 = 全部记录
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import io, os, sys, importlib.util
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,6 +44,7 @@ def chk(c, msg):
 SAV = next((p for p in (r'E:\YURI\SAVE0029.SAV',
                         r'C:\Users\zhao5\Desktop\工程师\SAVE48DB.SAV')
             if os.path.exists(p)), r'C:\Users\zhao5\Desktop\工程师\SAVE48DB.SAV')
+SAV = _require_sample(SAV)
 MAP = next((p for p in (r'C://Users//zhao5//Desktop//工程师//all01umd.map',
                         r'E://YURI//all01umd.map') if os.path.exists(p)),
            r'E://YURI//all01umd.map')

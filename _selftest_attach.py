@@ -2,6 +2,14 @@
 """挂接管理自检：概览解析 + 挂上/解除往返（不落盘）。
 用法: python _selftest_attach.py [存档] [地图]
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import sys, os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -9,7 +17,7 @@ sys.path.insert(0, os.path.join(HERE, 'core'))
 
 from editor_core import SaveDoc
 
-SAV = sys.argv[1] if len(sys.argv) > 1 else r'E:\YURI\ALL01UMD.sav'
+SAV = _require_sample(sys.argv[1] if len(sys.argv) > 1 else r'E:\YURI\ALL01UMD.sav')
 MAP = sys.argv[2] if len(sys.argv) > 2 else r'E:\YURI\all01umd.map'
 
 ok = True

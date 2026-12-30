@@ -47,11 +47,28 @@ def find_sav(name, roots=ROOTS, depth=3, newest=True):
         return uniq[0]
 
 
+def require_sample(path, what=None):
+    """★P2-5：缺样本就打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）。
+
+    给硬编码样本路径的自检用：`SRC = require_sample(r'E:\\YURI\\SAVE2CD6.SAV')`；
+    传 `sys.argv[1] if ... else 默认值` 也行 —— 只要最终路径不存在就 SKIP。
+    """
+    if path and os.path.exists(path):
+        return path
+    print('SKIP 样本不存在：%s%s' % (what or '', path))
+    raise SystemExit(0)
+
+
 def need_sav(name):
-    """找不到就抛 —— 自检里宁可红，也不要静默跳过。"""
+    """按文件名找样本；找不到 ⇒ **SKIP（退出码 0）**，不 FAIL。
+
+    ★P2-5：以前这里 `raise SystemExit('样本不存在...')` 会以退出码 1 结束，
+      违反「依赖样本的断言，缺样本时跳过不 FAIL」铁律，让自检一片红掩盖真问题。
+    """
     p = find_sav(name)
     if not p:
-        raise SystemExit('样本不存在：%s（E:/YURI 递归 %d 层也没找到）' % (name, 3))
+        print('SKIP 样本不存在：%s（E:/YURI 递归 %d 层也没找到）' % (name, 3))
+        raise SystemExit(0)
     return p
 
 

@@ -1110,7 +1110,7 @@ def t_trigger_rename():
 
 
 def t_trigger_vars():
-    """全局/局部变量（seq<u32>）的增删改。"""
+    """全局/局部变量（BTreeSet<u32> 已置位编号）的增删改 + 范围/去重校验（P2-1）。"""
     import vera_edit
     import vera_trigger as vt
     p = _official_save()
@@ -1122,16 +1122,41 @@ def t_trigger_vars():
         raise SkipTest('没收录官方 v0.4.4 类型表')
     g0 = vt.variables(sess, 'globals')
     l0 = vt.variables(sess, 'locals')
-    vt.add_variable(sess, 'globals', 7)
-    vt.add_variable(sess, 'locals', 3)
-    assert vt.variables(sess, 'globals') == g0 + [7], vt.variables(sess, 'globals')
-    assert vt.variables(sess, 'locals') == l0 + [3]
-    vt.set_variable(sess, 'globals', len(g0), 9)
-    assert vt.variables(sess, 'globals')[-1] == 9
-    vt.remove_variable(sess, 'globals', len(g0))
-    vt.remove_variable(sess, 'locals', len(l0))
-    assert vt.variables(sess, 'globals') == g0
-    assert vt.variables(sess, 'locals') == l0
+    g_new = next((i for i in range(50) if i not in g0), None)
+    l_new = next((i for i in range(100) if i not in l0), None)
+    if g_new is None or l_new is None:
+        raise SkipTest('样本里集合已满')
+    vt.add_variable(sess, 'globals', g_new)
+    vt.add_variable(sess, 'locals', l_new)
+    assert vt.variables(sess, 'globals') == sorted(g0 + [g_new]), vt.variables(sess, 'globals')
+    assert vt.variables(sess, 'locals') == sorted(l0 + [l_new])
+    # 范围 / 去重校验：越界编号与重复编号必须拒绝
+    for bad in (50, -1):
+        try:
+            vt.add_variable(sess, 'globals', bad)
+            raise AssertionError('越界编号 %d 应被拒绝' % bad)
+        except ValueError:
+            pass
+    try:
+        vt.add_variable(sess, 'globals', g_new)
+        raise AssertionError('重复编号应被拒绝')
+    except ValueError:
+        pass
+    # 改编号：换成另一个未占用的合法编号；撞已有编号要被拒
+    g_idx = vt.variables(sess, 'globals').index(g_new)
+    other = next(i for i in range(50) if i not in vt.variables(sess, 'globals'))
+    vt.set_variable(sess, 'globals', g_idx, other)
+    assert vt.variables(sess, 'globals') == sorted(g0 + [other])
+    if g0:
+        try:
+            vt.set_variable(sess, 'globals', g_idx, g0[0])
+            raise AssertionError('撞已有编号应被拒绝')
+        except ValueError:
+            pass
+    vt.remove_variable(sess, 'globals', vt.variables(sess, 'globals').index(other))
+    vt.remove_variable(sess, 'locals', vt.variables(sess, 'locals').index(l_new))
+    assert vt.variables(sess, 'globals') == sorted(g0)
+    assert vt.variables(sess, 'locals') == sorted(l0)
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 
@@ -2333,7 +2358,7 @@ def t_trigger_rename():
 
 
 def t_trigger_vars():
-    """全局/局部变量（seq<u32>）的增删改。"""
+    """全局/局部变量（BTreeSet<u32> 已置位编号）的增删改 + 范围/去重校验（P2-1）。"""
     import vera_edit
     import vera_trigger as vt
     p = _official_save()
@@ -2345,16 +2370,41 @@ def t_trigger_vars():
         raise SkipTest('没收录官方 v0.4.4 类型表')
     g0 = vt.variables(sess, 'globals')
     l0 = vt.variables(sess, 'locals')
-    vt.add_variable(sess, 'globals', 7)
-    vt.add_variable(sess, 'locals', 3)
-    assert vt.variables(sess, 'globals') == g0 + [7], vt.variables(sess, 'globals')
-    assert vt.variables(sess, 'locals') == l0 + [3]
-    vt.set_variable(sess, 'globals', len(g0), 9)
-    assert vt.variables(sess, 'globals')[-1] == 9
-    vt.remove_variable(sess, 'globals', len(g0))
-    vt.remove_variable(sess, 'locals', len(l0))
-    assert vt.variables(sess, 'globals') == g0
-    assert vt.variables(sess, 'locals') == l0
+    g_new = next((i for i in range(50) if i not in g0), None)
+    l_new = next((i for i in range(100) if i not in l0), None)
+    if g_new is None or l_new is None:
+        raise SkipTest('样本里集合已满')
+    vt.add_variable(sess, 'globals', g_new)
+    vt.add_variable(sess, 'locals', l_new)
+    assert vt.variables(sess, 'globals') == sorted(g0 + [g_new]), vt.variables(sess, 'globals')
+    assert vt.variables(sess, 'locals') == sorted(l0 + [l_new])
+    # 范围 / 去重校验：越界编号与重复编号必须拒绝
+    for bad in (50, -1):
+        try:
+            vt.add_variable(sess, 'globals', bad)
+            raise AssertionError('越界编号 %d 应被拒绝' % bad)
+        except ValueError:
+            pass
+    try:
+        vt.add_variable(sess, 'globals', g_new)
+        raise AssertionError('重复编号应被拒绝')
+    except ValueError:
+        pass
+    # 改编号：换成另一个未占用的合法编号；撞已有编号要被拒
+    g_idx = vt.variables(sess, 'globals').index(g_new)
+    other = next(i for i in range(50) if i not in vt.variables(sess, 'globals'))
+    vt.set_variable(sess, 'globals', g_idx, other)
+    assert vt.variables(sess, 'globals') == sorted(g0 + [other])
+    if g0:
+        try:
+            vt.set_variable(sess, 'globals', g_idx, g0[0])
+            raise AssertionError('撞已有编号应被拒绝')
+        except ValueError:
+            pass
+    vt.remove_variable(sess, 'globals', vt.variables(sess, 'globals').index(other))
+    vt.remove_variable(sess, 'locals', vt.variables(sess, 'locals').index(l_new))
+    assert vt.variables(sess, 'globals') == sorted(g0)
+    assert vt.variables(sess, 'locals') == sorted(l0)
     assert vera_edit.verify(sess.schema, sess.buf) == len(sess.buf)
 
 

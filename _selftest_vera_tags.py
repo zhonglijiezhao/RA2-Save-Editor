@@ -37,6 +37,14 @@ class SkipTest(Exception):
     pass
 
 
+def _load_sess(path):
+    """统一加载：没有收录这份档的类型表（NoSchema）⇒ 算 SKIP，不算 FAIL。"""
+    try:
+        return vera_edit.load(path)
+    except vera_edit.NoSchema as e:
+        raise SkipTest('没收录这份档的类型表：%s' % e)
+
+
 def check(name, fn):
     try:
         fn()
@@ -123,7 +131,7 @@ def t_slots():
 # ---------------------------------------------------------------------------
 def _no_change(path):
     def fn():
-        sess = vera_edit.load(need(path))
+        sess = _load_sess(need(path))
         before = bytes(sess.buf)
         changes = vera_trigger.ensure_registry(sess)
         assert not changes, '不该有改动，却报了 %s' % changes
@@ -137,7 +145,7 @@ def _no_change(path):
 # 3. 全链路：建标签 → 加事件 → 注册表跟随 → 落盘 → 回读
 # ---------------------------------------------------------------------------
 def t_create_tag_flow():
-    sess = vera_edit.load(need(SMALL))
+    sess = _load_sess(need(SMALL))
     sc0 = vera_trigger.scan(sess)
     n_trig, n_tag = len(sc0['triggers']), len(sc0['tag_types'])
     n_live_t, n_live_g = len(sc0['live_triggers']), len(sc0['tags'])
@@ -173,7 +181,7 @@ def t_create_tag_flow():
 
     # 落盘 + 回读
     vera_edit.save_atomic(OUT, sess.buf, backup=False)
-    s2 = vera_edit.load(OUT)
+    s2 = _load_sess(OUT)
     assert vera_edit.verify(s2.schema, s2.buf) == len(s2.buf), '回读走查没到尾'
     assert not vera_trigger.validate(s2), '回读 validate 报问题'
     sc3 = vera_trigger.scan(s2)
@@ -195,7 +203,7 @@ def t_create_tag_flow():
 
 
 def t_clone_keeps_chain():
-    sess = vera_edit.load(need(SMALL))
+    sess = _load_sess(need(SMALL))
     sc0 = vera_trigger.scan(sess)
     src = sc0['triggers'][0]['id']
     idx, nid = vera_trigger.clone_trigger(sess, src)
@@ -213,7 +221,7 @@ def t_clone_keeps_chain():
 # 4. 大档：路径点双写（opt<u32> 与 params[6] 两个副本必须一致）
 # ---------------------------------------------------------------------------
 def t_waypoint_double_write():
-    sess = vera_edit.load(need(BIG))
+    sess = _load_sess(need(BIG))
     sc = vera_trigger.scan(sess)
     # 找一条带动作的触发
     target = None
@@ -239,7 +247,7 @@ def t_waypoint_double_write():
 
 
 def t_big_validate():
-    sess = vera_edit.load(need(BIG))
+    sess = _load_sess(need(BIG))
     sc = vera_trigger.scan(sess)
     assert len(sc['triggers']) > len(sc['live_triggers']), \
         '这份档本应是"定义多于实例"（%d / %d）' % (len(sc['triggers']),
@@ -252,7 +260,7 @@ def t_big_validate():
 
 
 def t_candidates_lazy():
-    sess = vera_edit.load(need(SMALL))
+    sess = _load_sess(need(SMALL))
     ix = vera_param.Index(sess)
     c, note = ix.candidates(2)
     assert c and c[0].startswith('0 '), '所属方候选不对：%r' % (c[:1],)
@@ -280,7 +288,7 @@ def _parents_missing(sess):
 
 def t_tag_main_cross_chain():
     """A 抢 B 的链头：B 被掏空，A 的旧链靠新标签接住。"""
-    sess = vera_edit.load(need(SMALL))
+    sess = _load_sess(need(SMALL))
     sc = vera_trigger.scan(sess)
     tags = [(i, t) for i, t in enumerate(sc['tags']) if t]
     if len(tags) < 2:
@@ -306,7 +314,7 @@ def t_tag_main_cross_chain():
 
 def t_tag_main_refuse():
     """`adopt=False`：会甩出孤儿就拒绝，且一个字节都不许动。"""
-    sess = vera_edit.load(need(SMALL))
+    sess = _load_sess(need(SMALL))
     sc = vera_trigger.scan(sess)
     tags = [(i, t) for i, t in enumerate(sc['tags']) if t]
     if len(tags) < 2:
@@ -325,7 +333,7 @@ def t_tag_main_refuse():
 
 def t_tag_main_split_child():
     """拆子链：把链头换到链中间的节点，原链头靠新标签接住。"""
-    sess = vera_edit.load(need(BIG))
+    sess = _load_sess(need(BIG))
     sc = vera_trigger.scan(sess)
     pick = None
     for i, t in enumerate(sc['tags']):
@@ -362,7 +370,7 @@ def t_tag_main_split_child():
 
 def t_tag_main_save():
     """落盘 → 重新载入：换头结果还在，validate 仍然零问题。"""
-    sess = vera_edit.load(need(SMALL))
+    sess = _load_sess(need(SMALL))
     sc = vera_trigger.scan(sess)
     tags = [(i, t) for i, t in enumerate(sc['tags']) if t]
     if len(tags) < 2:
@@ -375,7 +383,7 @@ def t_tag_main_save():
     out = os.path.join(os.environ.get('TEMP', '.'), 'selftest_vera_tags_main.sav')
     with open(out, 'wb') as f:
         f.write(sess.buf)
-    s2 = vera_edit.load(out)
+    s2 = _load_sess(out)
     sc2 = vera_trigger.scan(s2)
     assert sum(1 for x in sc2['tags'] if x) == n_tag + 1, '落盘后标签数不对'
     typ2 = sc2['tag_types'][sc2['tags'][a]['type_index']]

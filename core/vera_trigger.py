@@ -1263,18 +1263,42 @@ def set_trigger_owner(sess, trig, owner):
 
 
 # ---------------- 全局 / 局部变量（TriggerRuntime.globals_set / locals_set） ----------------
+# ★★2026-12-30（P2-1 修复，源码依据）：
+#   Rust 端类型是 **`BTreeSet<u32>`**（有序无重复集合），语义是「**被置位的变量编号**」
+#   （不是变量的值！玩家点「置位」就是把编号插进这个集合）。
+#   `sim/trigger_runtime/lifecycle.rs:73-76` 读档硬校验：
+#     `globals_set` 每个元素必须 < 50、`locals_set` 每个元素必须 < 100，
+#     否则直接拒载（`Scenario variable index is outside its native owner`）。
+#   ⇒ 写入前必须做范围校验 + 去重，并按升序写回（BTreeSet 规范）。
 _VAR_FIELD = {'globals': 'globals_set', 'locals': 'locals_set'}
+_VAR_LIMIT = {'globals': 50, 'locals': 100}
+_VAR_LABEL = {'globals': '全局', 'locals': '局部'}
 
 
 def _var_seq(sess, which):
     """→ (计数偏移, 元素数)。元素是 u32，紧跟 8 字节计数之后。"""
+    if which not in _VAR_FIELD:
+        raise ValueError('变量域只能是 globals / locals，收到 %r' % (which,))
     path = ['sim', 'trigger_runtime', _VAR_FIELD[which]]
     off, _e, _t = sess.walker.resolve(path)
     return off, _u64(sess.buf, off)
 
 
+def _var_check(which, value):
+    """范围校验：全局 0..49 / 局部 0..99，越界引擎直接拒载。"""
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        raise ValueError('变量编号必须是整数，收到 %r' % (value,))
+    lim = _VAR_LIMIT[which]
+    if not (0 <= v < lim):
+        raise ValueError('%s变量编号 %d 越界：引擎只认 0..%d，越界会被拒载'
+                         % (_VAR_LABEL[which], v, lim - 1))
+    return v
+
+
 def variables(sess, which):
-    """→ [u32, ...]，`which` = 'globals' | 'locals'。"""
+    """→ [u32, ...]（**已置位的变量编号**，不是变量值）；`which` = 'globals' | 'locals'。"""
     off, n = _var_seq(sess, which)
     if not n:
         return []
@@ -1282,24 +1306,46 @@ def variables(sess, which):
 
 
 def add_variable(sess, which, value):
+    """把变量编号 `value` 置位（插进集合）；超范围或已存在直接拒绝。返回插入前元素数。"""
+    v = _var_check(which, value)
     off, n = _var_seq(sess, which)
-    _edit_many(sess, [(off, off + 8 + 4 * n, 0, struct.pack('<I', int(value)), n + 1)])
+    cur = variables(sess, which)
+    if v in cur:
+        raise ValueError('%s变量编号 %d 已在集合里（BTreeSet 不允许重复编号）'
+                         % (_VAR_LABEL[which], v))
+    new = sorted(cur + [v])
+    _edit_many(sess, [(off, off + 8, 4 * n,
+                       b''.join(struct.pack('<I', x) for x in new), n + 1)])
     verify_all(sess, '加变量')
     return n
 
 
 def set_variable(sess, which, i, value):
+    """把第 i 个已置位编号改成 `value`（范围校验 + 不许撞其它编号），整表升序写回。"""
+    v = _var_check(which, value)
     off, n = _var_seq(sess, which)
     if not (0 <= i < n):
         raise ValueError('变量下标 %d 越界（共 %d 个）' % (i, n))
-    _poke(sess, [(off + 8 + 4 * i, struct.pack('<I', int(value)))])
+    cur = variables(sess, which)
+    if cur[i] == v:
+        return v
+    others = [x for j, x in enumerate(cur) if j != i]
+    if v in others:
+        raise ValueError('%s变量编号 %d 已被另一个元素占用（BTreeSet 不允许重复）'
+                         % (_VAR_LABEL[which], v))
+    new = sorted(others + [v])
+    _poke(sess, [(off + 8 + 4 * k, struct.pack('<I', x)) for k, x in enumerate(new)])
+    return v
 
 
 def remove_variable(sess, which, i):
     off, n = _var_seq(sess, which)
     if not (0 <= i < n):
         raise ValueError('变量下标 %d 越界（共 %d 个）' % (i, n))
-    _edit_many(sess, [(off, off + 8 + 4 * i, 4, b'', n - 1)])
+    cur = variables(sess, which)
+    new = cur[:i] + cur[i + 1:]
+    _edit_many(sess, [(off, off + 8, 4 * n,
+                       b''.join(struct.pack('<I', x) for x in new), n - 1)])
     verify_all(sess, '删变量')
 
 
@@ -1614,110 +1660,6 @@ def delete_tag(sess, live_index, adopt_into=None, drop_empty_orphans=True):
     verify_all(sess, '删标签')
     return {'deleted_tag': live_index, 'adopted': adopt_into,
             'orphans_fixed': len(orphan_defs) - len(orphans)}
-
-# ---------------- 触发器：改 id / 所属方（变长字符串） ----------------
-def _tt_count_offset(sess):
-    off, _e, _t = sess.walker.resolve(
-        ['sim', 'trigger_runtime', 'definitions', 'trigger_types'])
-    return off
-
-
-def _replace_trigger_element(sess, idx, new_raw, what='改触发定义'):
-    """把第 idx 条 TriggerType 的字节整段换掉（长度可变），只拼接一次。"""
-    sc = scan(sess)
-    t = sc['triggers'][idx]
-    _edit_many(sess, [(_tt_count_offset(sess), t['start'], t['end'] - t['start'],
-                       new_raw, len(sc['triggers']))])
-    verify_all(sess, what)
-
-
-def _trigger_bytes_and_fields(sess, idx):
-    sc = scan(sess)
-    t = sc['triggers'][idx]
-    f, _e = sess.walker.struct_fields('TriggerType', t['start'])
-    return t, {n: (a, b, tt) for n, a, b, tt in f}
-
-
-def set_trigger_id(sess, trig, new_id):
-    """改触发 ID（`TriggerType.id: str`，长度可变）。"""
-    if not new_id:
-        raise ValueError('触发 ID 不能空')
-    taken = {t for _i, t in trigger_ids(sess)}
-    if new_id in taken and new_id != trig['id']:
-        raise ValueError('触发 ID %r 已存在' % new_id)
-    idx = trig['index']
-    t, m = _trigger_bytes_and_fields(sess, idx)
-    raw = bytes(sess.buf[t['start']:t['end']])
-    ra, rb = m['id'][0] - t['start'], m['id'][1] - t['start']
-    new_raw = raw[:ra] + _str_blob(new_id) + raw[rb:]
-    _replace_trigger_element(sess, idx, new_raw, '改触发 ID')
-    trig['id'] = new_id
-    return new_id
-
-
-def set_trigger_owner(sess, trig, owner):
-    """改触发的所属方（`TriggerType.owner: opt<str>`；None = 地图/无归属）。"""
-    idx = trig['index']
-    t, m = _trigger_bytes_and_fields(sess, idx)
-    off = m['owner'][0]
-    rel = off - t['start']
-    present = bool(sess.buf[off])
-    if present:
-        ln = _u64(sess.buf, off + 1)
-        old_len = 1 + 8 + ln
-    else:
-        old_len = 1
-    blob = b'\x00' if owner is None else b'\x01' + _str_blob(owner)
-    raw = bytes(sess.buf[t['start']:t['end']])
-    new_raw = raw[:rel] + blob + raw[rel + old_len:]
-    _replace_trigger_element(sess, idx, new_raw, '改触发所属方')
-    trig['owner'] = owner
-    return owner
-
-
-# ---------------- 全局 / 局部变量（TriggerRuntime.globals_set / locals_set） ----------------
-_VAR_FIELD = {'globals': 'globals_set', 'locals': 'locals_set'}
-
-
-def _var_seq(sess, which):
-    """→ (计数偏移, 元素数)。元素是 u32，紧跟 8 字节计数之后。"""
-    path = ['sim', 'trigger_runtime', _VAR_FIELD[which]]
-    off, _e, _t = sess.walker.resolve(path)
-    return off, _u64(sess.buf, off)
-
-
-def variables(sess, which):
-    """→ [u32, ...]，`which` = 'globals' | 'locals'。"""
-    off, n = _var_seq(sess, which)
-    if not n:
-        return []
-    return list(struct.unpack_from('<%dI' % n, sess.buf, off + 8))
-
-
-def add_variable(sess, which, value):
-    off, n = _var_seq(sess, which)
-    _edit_many(sess, [(off, off + 8 + 4 * n, 0, struct.pack('<I', int(value)), n + 1)])
-    verify_all(sess, '加变量')
-    return n
-
-
-def set_variable(sess, which, i, value):
-    off, n = _var_seq(sess, which)
-    if not (0 <= i < n):
-        raise ValueError('变量下标 %d 越界（共 %d 个）' % (i, n))
-    _poke(sess, [(off + 8 + 4 * i, struct.pack('<I', int(value)))])
-
-
-def remove_variable(sess, which, i):
-    off, n = _var_seq(sess, which)
-    if not (0 <= i < n):
-        raise ValueError('变量下标 %d 越界（共 %d 个）' % (i, n))
-    _edit_many(sess, [(off, off + 8 + 4 * i, 4, b'', n - 1)])
-    verify_all(sess, '删变量')
-
-
-# ---------------- 标签属性（名字 / repeat / 主触发） ----------------
-
 
 # ---------------- 关联链：查看与拆链 ----------------
 def chain_of(sess, trigger_def, sc=None):

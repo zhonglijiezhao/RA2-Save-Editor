@@ -1,4 +1,12 @@
 """§159 自检：trigger_runtime_state() 在四档上的判定（进入事件 BUG 取证）"""
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import sys
 sys.path.insert(0, 'core')
 import editor_core as ec
@@ -16,10 +24,10 @@ def chk(cond, msg, extra=''):
         print('  FAIL  %s   %s' % (msg, extra))
 
 
-BUG_A = ec.SaveDoc(r'E:\YURI\触发未开始.SAV')
-BUG_B = ec.SaveDoc(r'E:\YURI\触发开始未执行.SAV')
-VAR_A = ec.SaveDoc(r'E:\YURI\局部变量法未开始.SAV')
-VAR_B = ec.SaveDoc(r'E:\YURI\局部变量法执行成功.SAV')
+BUG_A = ec.SaveDoc(_require_sample(r'E:\YURI\触发未开始.SAV'))
+BUG_B = ec.SaveDoc(_require_sample(r'E:\YURI\触发开始未执行.SAV'))
+VAR_A = ec.SaveDoc(_require_sample(r'E:\YURI\局部变量法未开始.SAV'))
+VAR_B = ec.SaveDoc(_require_sample(r'E:\YURI\局部变量法执行成功.SAV'))
 
 print('[1] BUG 档：持久 1 + 进入事件挂 3 栋')
 s = BUG_A.trigger_runtime_state('01000000')

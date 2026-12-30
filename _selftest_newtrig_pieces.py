@@ -10,13 +10,21 @@
   C 编辑器里把事件从 8 改成 13 → **自动补组件**（等价于修复缺组件）
   D 克隆骨架**不继承**模板的运行期指针数组（+0x48..+0x70）
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import io, os, sys, struct, tempfile
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, 'core'))
 from editor_core import SaveDoc
 
-SAV = r'C:\Users\zhao5\Desktop\工程师\SAVE48DB.SAV'
+SAV = _require_sample(r'C:\Users\zhao5\Desktop\工程师\SAVE48DB.SAV')
 ALT = os.path.join(HERE, '_exp', 'sample_AB_已执行与等待.SAV')
 OK = FAIL = 0
 

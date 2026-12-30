@@ -6,6 +6,14 @@
   ② 帧差校验 `tag_obj_off()` 必须能挡住"帧差假设失效"的情况；
   ③ 非法值 / 找不到标签必须报错而不是乱写。
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import os
 import struct
 import sys
@@ -15,7 +23,7 @@ sys.path.insert(0, os.path.join(HERE, 'core'))
 
 from editor_core import SaveDoc, TAG_GUID_TAIL      # noqa: E402
 
-BIG = 'C:/Users/zhao5/Desktop/工程师/SAVE48DB.SAV'
+BIG = _require_sample('C:/Users/zhao5/Desktop/工程师/SAVE48DB.SAV')
 BIGMAP = 'C:/Users/zhao5/Desktop/工程师/all01umd.map'
 AB = os.path.join(HERE, '_exp', 'sample_AB_已执行与等待.SAV')
 
@@ -94,7 +102,7 @@ def main():
 
     print('\n=== 2b) SAVE18BE 真值（玩家给过 0/1/2；文件不在则 SKIP） ===')
     if os.path.exists('E:/YURI/SAVE18BE.SAV'):
-        d2b = SaveDoc('E:/YURI/SAVE18BE.SAV')
+        d2b = SaveDoc(_require_sample('E:/YURI/SAVE18BE.SAV'))
         d2b.load()
         for trig, want in (('01000000', '0'), ('01000005', '1'), ('01000007', '2')):
             check('初始 %s = %s' % (trig, want), d2b.trigger_repeat_type(trig) == want,

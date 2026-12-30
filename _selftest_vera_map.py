@@ -36,6 +36,14 @@ class SkipTest(Exception):
     pass
 
 
+def _load_sess(path):
+    """统一加载：没有收录这份档的类型表（NoSchema）⇒ 算 SKIP，不算 FAIL。"""
+    try:
+        return vera_edit.load(path)
+    except vera_edit.NoSchema as e:
+        raise SkipTest('没收录这份档的类型表：%s' % e)
+
+
 def check(name, fn):
     try:
         fn()
@@ -51,7 +59,7 @@ def check(name, fn):
 def _sess(path):
     if not os.path.exists(path):
         raise SkipTest('缺素材 %s' % path)
-    return vera_edit.load(path)
+    return _load_sess(path)
 
 
 # ---------------------------------------------------------------- 坐标换算

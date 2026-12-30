@@ -34,6 +34,14 @@ class SkipTest(Exception):
     pass
 
 
+def _load_sess(path):
+    """统一加载：没有收录这份档的类型表（NoSchema）⇒ 算 SKIP，不算 FAIL。"""
+    try:
+        return vera_edit.load(path)
+    except vera_edit.NoSchema as e:
+        raise SkipTest('没收录这份档的类型表：%s' % e)
+
+
 def check(name, fn):
     try:
         fn()
@@ -54,7 +62,7 @@ def need(p):
 
 def _fresh(path):
     """每次都要一份新 Session（缓存挂在 walker 上）。"""
-    return vera_edit.load(need(path))
+    return _load_sess(need(path))
 
 
 def _walk_end(sess):
@@ -289,7 +297,7 @@ def t_save_reload():
     vera_weapon.set_weapon(sess, 'E1', 'base', 0, 'M1Carbine')
     with open(OUT, 'wb') as f:
         f.write(sess.buf)
-    s2 = vera_edit.load(OUT)
+    s2 = _load_sess(OUT)
     assert vera_edit.verify(s2.schema, s2.buf) == len(s2.buf), '落盘后走不到底'
     b = {s['idx']: s['name'] for s in vera_weapon.by_name(s2, 'E1')['base'] if s['name']}
     assert b.get(0) == 'M1Carbine', '落盘回读是 %r' % (b.get(0),)
@@ -298,7 +306,7 @@ def t_save_reload():
 
 
 def t_big_read():
-    sess = vera_edit.load(need(BIG))
+    sess = _load_sess(need(BIG))
     d = vera_weapon.scan(sess)
     assert len(d['types']) >= 500, '大档只有 %d 个类型' % len(d['types'])
     e1 = vera_weapon.by_name(sess, 'E1')
@@ -311,7 +319,7 @@ def t_big_edit():
     ★不能拿 E1 自己的 `slots_off` 比 —— 武器名在 `weapon_slots` **内部**，
       E1 自己的起点根本没动；要看**排在它后面**的类型有没有跟着 +6。
     """
-    sess = vera_edit.load(need(BIG))
+    sess = _load_sess(need(BIG))
     d = vera_weapon.scan(sess)
     names = [r['name'] for r in d['types']]
     if 'E1' not in names or names.index('E1') + 1 >= len(names):

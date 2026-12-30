@@ -11,6 +11,14 @@
   ④ 源码静态扫描：任何 `open(...,'wb')` 附近不许出现地图路径变量（防止以后又手滑加回来）。
 跑法：python _selftest_map_readonly.py
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import hashlib
 import io
 import os
@@ -25,7 +33,7 @@ sys.path.insert(0, os.path.join(HERE, 'core'))
 
 from core import editor_core as ec                      # noqa: E402
 
-SAV = r'E:/YURI/SAVE4823.SAV'
+SAV = _require_sample(r'E:/YURI/SAVE4823.SAV')
 MAP_CANDIDATES = [r'C:/Users/zhao5/Desktop/all01umd.map',
                   r'E:/YURI/ALL01UMD.MAP',
                   r'E:/YURI/新建文件夹 (23)/all01umd.map']

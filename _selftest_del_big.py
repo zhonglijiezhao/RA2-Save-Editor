@@ -3,6 +3,14 @@
 用法: python _selftest_del_big.py [基档] [x] [y]
 默认：C:\\Users\\zhao5\\Desktop\\未卖电厂.SAV 删 (215,291)
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import os
 import shutil
 import struct
@@ -38,7 +46,7 @@ def cells_of(pl, k):
 
 
 def main():
-    src = sys.argv[1] if len(sys.argv) > 1 else r'C:\Users\zhao5\Desktop\未卖电厂.SAV'
+    src = _require_sample(sys.argv[1] if len(sys.argv) > 1 else r'C:\Users\zhao5\Desktop\未卖电厂.SAV')
     x = int(sys.argv[2]) if len(sys.argv) > 2 else 215
     y = int(sys.argv[3]) if len(sys.argv) > 3 else 291
 
@@ -75,7 +83,7 @@ def main():
     for c in cks:
         print('伴随键 %#x 引用 %d → %d' % (c, len(refs(pl, c)), len(refs(pe, c))))
     # 引擎档对照
-    eng = r'C:\Users\zhao5\Desktop\卖掉电厂.SAV'
+    eng = _require_sample(r'C:\Users\zhao5\Desktop\卖掉电厂.SAV')
     if os.path.exists(eng):
         pb = _bare.bare(eng).plain
         pb = bytes(pb)

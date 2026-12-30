@@ -11,6 +11,14 @@
 本脚本用**旧实现的复刻**（逐像素 / 全图遍历）当参照，逐字节比对：
   地形、悬崖描边、建筑足迹、网格、选中格 全都覆盖（grid=True/False、sel 有/无）。
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import io
 import os
 import sys
@@ -24,7 +32,7 @@ sys.path.insert(0, os.path.join(HERE, 'core'))
 import map_render as mr                                             # noqa: E402
 from editor_core import SaveDoc                                     # noqa: E402
 
-SAV = r'E:\YURI\ALL01UMD.sav'
+SAV = _require_sample(r'E:\YURI\ALL01UMD.sav')
 MAP = r'E:\YURI\ALL01UMD.MAP'
 OK = FAIL = 0
 

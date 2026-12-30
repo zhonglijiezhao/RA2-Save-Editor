@@ -3,6 +3,14 @@
 四档（同一张图、同一条触发：持久 1、挂 3 栋电厂、事件「流逝时间 30 秒」and「被任何事物摧毁」）：
   开局未操作档 / 等待30秒后 / 等待30秒后 摧毁电厂结果执行 / 先摧毁三栋电厂 等待30秒后结果不执行
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import sys
 sys.path.insert(0, 'core')
 import editor_core as ec
@@ -20,12 +28,12 @@ def chk(cond, msg, extra=''):
         print('  FAIL  %s   %s' % (msg, extra))
 
 
-A = ec.SaveDoc(r'E:\YURI\开局未操作档.SAV')
-B = ec.SaveDoc(r'E:\YURI\等待30秒后.SAV')
-C = ec.SaveDoc(r'E:\YURI\等待30秒后 摧毁电厂结果执行.SAV')
-D = ec.SaveDoc(r'E:\YURI\先摧毁三栋电厂 等待30秒后结果不执行.SAV')
-S1 = ec.SaveDoc(r'E:\YURI\摧毁一栋.SAV')
-S2 = ec.SaveDoc(r'E:\YURI\卖掉一栋.SAV')
+A = ec.SaveDoc(_require_sample(r'E:\YURI\开局未操作档.SAV'))
+B = ec.SaveDoc(_require_sample(r'E:\YURI\等待30秒后.SAV'))
+C = ec.SaveDoc(_require_sample(r'E:\YURI\等待30秒后 摧毁电厂结果执行.SAV'))
+D = ec.SaveDoc(_require_sample(r'E:\YURI\先摧毁三栋电厂 等待30秒后结果不执行.SAV'))
+S1 = ec.SaveDoc(_require_sample(r'E:\YURI\摧毁一栋.SAV'))
+S2 = ec.SaveDoc(_require_sample(r'E:\YURI\卖掉一栋.SAV'))
 SID = '01000000'
 
 print('[1] 两事件档的事件链顺序（链头 = GUI 列表最后一条）')
@@ -64,8 +72,8 @@ for nm, d in (('炸 1 栋', S1), ('卖 1 栋', S2)):
     chk(st['leak'] == 0, '%s：无漏账' % nm, st['leak'])
 
 print('\n[5b] §164 事件 7 不认变卖 ⇒ 卖也不记账（与事件 48 对照，只改事件类型）')
-S7A = ec.SaveDoc(r'E:\YURI\卖一栋.SAV')
-S7B = ec.SaveDoc(r'E:\YURI\卖三栋.SAV')
+S7A = ec.SaveDoc(_require_sample(r'E:\YURI\卖一栋.SAV'))
+S7B = ec.SaveDoc(_require_sample(r'E:\YURI\卖三栋.SAV'))
 chk([e['type'] for e in S7A.trigger_event_list(SID)] == [7],
     '卖一栋：事件链只有 7', [e['type'] for e in S7A.trigger_event_list(SID)])
 st = S7A.trigger_runtime_state(SID)
@@ -79,8 +87,8 @@ chk(not st['executed'] and st['has_node'], '事件 7 + 卖光 3 栋：**不执�
 chk('没被记账' in st['text'], '状态文字报"没被记账"', st['text'][:30])
 
 print('\n[5c] §165 换链序照样丢账：13(60 秒) + 48，链头 = 48，60 秒前炸')
-S5 = ec.SaveDoc(r'E:\YURI\开局五秒 炸一栋.SAV')
-S40 = ec.SaveDoc(r'E:\YURI\40秒炸两栋.SAV')
+S5 = ec.SaveDoc(_require_sample(r'E:\YURI\开局五秒 炸一栋.SAV'))
+S40 = ec.SaveDoc(_require_sample(r'E:\YURI\40秒炸两栋.SAV'))
 chk([e['type'] for e in S5.trigger_event_list(SID)] == [48, 13],
     '5s 档：链序 [48, 13]（48 在链头，与 §163 那批相反）',
     [e['type'] for e in S5.trigger_event_list(SID)])
@@ -94,15 +102,15 @@ chk(st['remain'] == 3 and st['live'] == 1 and st['leak'] == 2,
 chk(not st['executed'], '40 秒档：未执行', st['executed'])
 
 print('\n[5d] §166 窗口打开后只补记"当下"那一次：等过 60 秒再炸最后 1 栋')
-S60 = ec.SaveDoc(r'E:\YURI\60秒后炸三栋 不执行.SAV')
+S60 = ec.SaveDoc(_require_sample(r'E:\YURI\60秒后炸三栋 不执行.SAV'))
 st = S60.trigger_runtime_state(SID)
 chk(st['remain'] == 2, '60 秒档：计数 **3 → 2**（只有最后那一次被记账）', st['remain'])
 chk(st['live'] == 0 and st['leak'] == 2, '60 秒档：存活 0、仍漏 2 次', (st['live'], st['leak']))
 chk(not st['executed'] and st['has_node'], '60 秒档：**不执行**（前面 2 次永久丢了）', st)
 
 print('\n[5e] §167 第二条事件也是摧毁类（10 该阵营建筑全毁），一样挡账')
-K1 = ec.SaveDoc(r'E:\YURI\先摧毁韩国建筑 后摧毁三栋电厂 结果执行.SAV')
-K2 = ec.SaveDoc(r'E:\YURI\先摧毁三个电厂 后摧毁韩国建筑不执行.SAV')
+K1 = ec.SaveDoc(_require_sample(r'E:\YURI\先摧毁韩国建筑 后摧毁三栋电厂 结果执行.SAV'))
+K2 = ec.SaveDoc(_require_sample(r'E:\YURI\先摧毁三个电厂 后摧毁韩国建筑不执行.SAV'))
 chk([e['type'] for e in K1.trigger_event_list(SID)] == [10, 48],
     '链序 [10, 48]（10 在链头）', [e['type'] for e in K1.trigger_event_list(SID)])
 st = K1.trigger_runtime_state(SID)

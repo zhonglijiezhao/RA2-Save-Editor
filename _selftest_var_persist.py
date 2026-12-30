@@ -9,12 +9,20 @@
   3. 无局部变量的触发不误报
   4. set_trigger_repeat_type 写 1 时把 warn 带回来（不拦，但要提醒）
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import sys, os
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'core'))
 import editor_core as ec
 
-SAV = sys.argv[1] if len(sys.argv) > 1 else r'E:\YURI\SAVE4AE1.SAV'
+SAV = _require_sample(sys.argv[1] if len(sys.argv) > 1 else r'E:\YURI\SAVE4AE1.SAV')
 TID = '01000470'          # 3×事件36 + 1×行为1(胜利)
 PLAIN_TID = '01000029'    # 事件 7（单位进入），非局部变量
 

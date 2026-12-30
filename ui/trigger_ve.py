@@ -826,30 +826,37 @@ class _NewTagDialog(tk.Toplevel):
 
 
 class _VarsDialog(tk.Toplevel):
-    """全局 / 局部变量（`TriggerRuntime.globals_set / locals_set`，都是 seq<u32>）。
+    """全局 / 局部变量（`TriggerRuntime.globals_set / locals_set`，都是 `BTreeSet<u32>`）。
 
-    这两个表是触发事件「局部变量被设置 / 被清除」判定的依据；原版编辑器里叫
-    「全局变量」「局部变量」。这里只给最朴素的"看/加/改/删"。
+    ★★语义（P2-1）：集合里的数字是「**已置位的变量编号**」，**不是变量值**；
+      触发事件「局部变量被设置 / 被清除」判定的就是这个集合。
+      引擎读档硬校验：全局编号必须 < 50、局部必须 < 100（越界拒载），
+      集合有序且无重复 ⇒ 这里只让加/改编号本身，写回时自动按升序排列。
     """
 
     def __init__(self, master, sess):
         tk.Toplevel.__init__(self, master)
         self.sess = sess
         self.changed = False
-        self.title('全局 / 局部变量')
+        self.title('全局 / 局部变量（已置位的变量编号）')
         self.configure(bg='#ffffff')
         self.transient(master)
-        self.minsize(420, 420)
+        self.minsize(460, 440)
         self._build()
         self._reload()
 
     def _build(self):
+        tk.Label(self, bg='#ffffff', fg='#6b7280', font=(FONT_UI, 9), anchor='w',
+                 justify='left', wraplength=430,
+                 text='表里每一行是一个「已置位的变量编号」（不是变量值）。\n'
+                      '全局编号范围 0–49，局部 0–99；越界或重复编号会被引擎拒载。'
+                 ).pack(fill='x', padx=12, pady=(10, 2))
         wrap = tk.Frame(self, bg='#e5e7eb')
-        wrap.pack(fill='both', expand=True, padx=12, pady=(12, 6))
+        wrap.pack(fill='both', expand=True, padx=12, pady=(4, 6))
         self.tree = ttk.Treeview(wrap, columns=('domain', 'idx', 'value'), show='headings',
                                  height=12)
-        for c, t, w, a in (('domain', '域', 80, 'w'), ('idx', '下标', 70, 'e'),
-                           ('value', '值', 100, 'e')):
+        for c, t, w, a in (('domain', '域', 70, 'w'), ('idx', '第几个', 70, 'e'),
+                           ('value', '置位变量编号', 130, 'e')):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor=a)
         self.tree.pack(fill='both', expand=True, side='left')
@@ -860,7 +867,7 @@ class _VarsDialog(tk.Toplevel):
 
         bar = tk.Frame(self, bg='#ffffff')
         bar.pack(fill='x', padx=12, pady=(0, 6))
-        tk.Label(bar, text='新值', bg='#ffffff', fg='#374151',
+        tk.Label(bar, text='变量编号', bg='#ffffff', fg='#374151',
                  font=(FONT_UI, 9)).pack(side='left')
         self.var_val = tk.StringVar(value='0')
         tk.Entry(bar, textvariable=self.var_val, width=10,
@@ -890,7 +897,7 @@ class _VarsDialog(tk.Toplevel):
             for i, v in enumerate(vera_trigger.variables(self.sess, dom)):
                 self.tree.insert('', 'end', iid='%s-%d' % (dom, i),
                                  values=(label, i, v))
-        self.lbl.config(text='全局 %d 个 / 局部 %d 个'
+        self.lbl.config(text='全局已置位 %d 个（0–49）/ 局部已置位 %d 个（0–99）；按升序保存'
                         % (len(vera_trigger.variables(self.sess, 'globals')),
                            len(vera_trigger.variables(self.sess, 'locals'))))
 
@@ -901,7 +908,13 @@ class _VarsDialog(tk.Toplevel):
             self.var_dom.set('全局' if sel[0].startswith('globals') else '局部')
 
     def _value(self):
-        return int(self.var_val.get().strip() or '0')
+        txt = self.var_val.get().strip()
+        if not txt:
+            raise ValueError('请填变量编号（整数）')
+        try:
+            return int(txt)
+        except ValueError:
+            raise ValueError('变量编号必须是整数（全局 0–49 / 局部 0–99）')
 
     def _add(self):
         try:

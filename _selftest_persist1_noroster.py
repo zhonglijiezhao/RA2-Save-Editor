@@ -20,6 +20,14 @@
   D 事件 8 的写法本身正确：TagNode 帧数 15，且 CellTag 键进了「定时触发器挂接表」
   E 对照：同一份档里 repeat=0 的触发不会被误判成 dead
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import io
 import os
 import shutil
@@ -44,7 +52,7 @@ def chk(c, msg, extra=None):
         print('  [FAIL] ' + msg + ('   → %r' % (extra,) if extra is not None else ''))
 
 
-SAV = r'E:\YURI\SAVE4AE1_修改_2.SAV'
+SAV = _require_sample(r'E:\YURI\SAVE4AE1_修改_2.SAV')
 TMP = tempfile.mkdtemp(prefix='_p1_')
 try:
     print('== A: 真档里「新触发1 + 任何事件 + 持久 1 + 挂 0 个」==')

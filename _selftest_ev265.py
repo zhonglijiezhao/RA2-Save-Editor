@@ -14,6 +14,14 @@
 3. 六支逐一改成"下一个值"（轮转）→ 落盘重读全对 ⇒ 6 个档位都能写；
 4. 越界值 6 被拒。
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import io
 import os
 import sys
@@ -26,7 +34,7 @@ from editor_core import SaveDoc                                        # noqa: E
 import ai_objects as aio                                               # noqa: E402
 from collections import Counter                                        # noqa: E402
 
-SAV = r'E:\YURI\SAVE26E9.SAV'
+SAV = _require_sample(r'E:\YURI\SAVE26E9.SAV')
 OK = FAIL = 0
 
 # 玩家做的六支：队名 → 期望值

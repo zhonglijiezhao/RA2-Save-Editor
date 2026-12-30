@@ -13,7 +13,9 @@
         offsets: WeaponOffsets            ← 炮口几何，只读
 
     引擎 `ruleset/loading.rs` 载入时直接 `object.weapon_list = slots.base()`
-    ⇒ **改这里就等于改规则**，不用碰 rulesmd，也不用改 `rules_hash`。
+    ⇒ **改这里就等于改规则**，不用碰 rulesmd。★改完必须把信封 `rules_hash` 置 0
+    （`set_many` 默认 `relax_rules=True` 会自动做；`rules_hash==0` 是引擎认可的
+    "转换过的存档"，跳过摘要比对 —— 详见 `vera_edit.set_rules_hash` 注释）。
 
 ★★ 为什么槽 0/1 有时是空的
     `pass_techno.rs` 的 ReadINI 分两支：`TurretCount>0` 读 `Weapon1..N`，
@@ -295,10 +297,11 @@ def set_many(sess, changes, relax_rules=True):
         slot['name'] = name
         slot['len'] = 1 if name is None else 9 + len(name.encode('utf-8'))
     if relax_rules:
-        try:
+        # ★P2-4：不再静默吞错 —— 只有「老信封根本没有 rules_hash 偏移（rules_off 缺失）」时
+        #   才跳过（那种档没有摘要可比对）；其余失败（偏移越界/写入异常）直接抛错，
+        #   调用方不得保存这份没置 0 的档（否则精英槽变化会触发 RulesMismatch 拒载）。
+        if sess.env.get('rules_off') is not None:
             vera_edit.set_rules_hash(sess, 0)
-        except Exception:                             # noqa: BLE001
-            _swallow()                                      # 老信封没 rules_off 就别挡着改值
     return len(edits)
 
 

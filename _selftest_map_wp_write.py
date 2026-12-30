@@ -10,6 +10,14 @@
   6. 写入后路径点层立刻重画（不靠整图重渲染）
 跑：D:/py/python.exe _selftest_map_wp_write.py
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import hashlib
 import importlib.util
 import io
@@ -28,7 +36,7 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 from editor_core import SaveDoc                                      # noqa: E402
 
-SRC = r'E:\YURI\SAVE6784.SAV'
+SRC = _require_sample(r'E:\YURI\SAVE6784.SAV')
 MAP = r'E:\YURI\sov01umd.map'
 TMP = os.path.join(tempfile.gettempdir(), '_sov13_wp_write.SAV')
 shutil.copy2(SRC, TMP)

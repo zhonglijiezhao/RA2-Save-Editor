@@ -1097,13 +1097,17 @@ class SaveDoc(object):
                         f.write(struct.pack('<IIII', *r))
                     f.write(plain)
                 # 只保留最近 4 份（大任务档一份 39MB）
-                fs = sorted((os.path.join(cdir, x) for x in os.listdir(cdir)
-                             if x.endswith('.bin')), key=os.path.getmtime)
-                for old in fs[:-4]:
-                    try:
-                        os.remove(old)
-                    except Exception:
-                        _swallow()
+                # ★P2-5：自检批量开档时每份新档都会删旧缓存，沙箱安全钩子会把这串
+                #   `os.remove` 当成批量删除拦掉（SAFE_DELETE_BULK_CONFIRM_REQUIRED）。
+                #   `RA2SED_NO_CACHE_PRUNE=1` 时跳过淘汰（只增不删，测试/CI 用；默认行为不变）。
+                if not os.environ.get('RA2SED_NO_CACHE_PRUNE'):
+                    fs = sorted((os.path.join(cdir, x) for x in os.listdir(cdir)
+                                 if x.endswith('.bin')), key=os.path.getmtime)
+                    for old in fs[:-4]:
+                        try:
+                            os.remove(old)
+                        except Exception:
+                            _swallow()
             except Exception:
                 _swallow()
         return plain, ranges, 'decode'
@@ -6531,6 +6535,9 @@ class SaveDoc(object):
         #   FA2 的星级取值 1=新兵 / 2=老兵 / 3=精英；允许 0（=引擎默认）。
         struct.pack_into('<I', pl, pos + 0xB4, int(veteran))
         struct.pack_into('<I', pl, pos + 0xF8, tf_key)          # 特遣部队键
+        # ★P2-3：模板小队的关联标签指针（this+208 / 帧 pos+0xE4 = TagClass* 实例）必须清 0。
+        #   那是**标签实例**（不是 TagType 定义）；克隆时照抄会让新小队挂到模板小队的旧标签实例上。
+        struct.pack_into('<I', pl, pos + 0xE4, 0)
         if country_key:
             struct.pack_into('<I', pl, pos + 0xD8, country_key)
         # 脚本：`None` = 不传（沿用模板队的值）；**传 0 = 显式写"空脚本"**（§217 待验）
@@ -7963,6 +7970,15 @@ class SaveDoc(object):
     CELL_OCC_OFF = 248
     CELL_OCC_FLAG_OFF = 308
     CELL_OCC_KIND_OFF = 312
+    # ★★2026-12-30（P2-3 修复，YRpp 展开表 CellClass + include/cell.h:83,88）：
+    #   格对象里还有两个「占用者」指针槽，以及桥面层的占用位掩码（帧偏移 = 内存 this + 20）：
+    #     co+244 (= this+224) Jumpjet            —— 浮空单位（JumpjetLocomotion）占的格
+    #     co+252 (= this+232) BridgeOccupierPtr  —— 桥面占用者（YRpp 名 AltObject）
+    #     co+316 (= this+296) AltOccupationFlags —— 桥面层的占用位掩码（YRpp 名）
+    #   只认 +248 会把「站在桥上的单位 / 浮空单位」的格引用当 other ⇒ 安全地拒绝删除删不掉。
+    CELL_JUMPJET_OFF = 244
+    CELL_BRIDGE_OCC_OFF = 252
+    CELL_ALT_OCC_KIND_OFF = 316
     # ★§275：`+0x138`（=312）的取值语义（实测：载具 574/574 = 0x20、建筑 1088/1113 = 0x80、
     #   单步兵格 604/604 是单个 bit）。引擎读档靠它判断"这格能不能过"⇒ 删/搬单位必须同步。
     CELL_KIND_INF_MASK = 0x0F          # ★§281：步兵只占低 4 位（0x1/0x2/0x4/0x8）
@@ -8992,7 +9008,11 @@ class SaveDoc(object):
         `kind` 取值：
           · `self`        —— **它自己记录里**（主体 + 伴随段）。AMCV 实测有 4 处：主体 `+0x3C0`、
                              伴随段 `+0x1C/+0x20` —— 是自我引用，随记录一起消失，不用管。
-          · `cell+248`    —— 格对象占用者（正常 1 处；可能更多：它还被别的格记着）
+          · `cell+248`    —— 格对象占用者（正常 1 处；可能更多：它还被别的格记着）；
+                              `slot='occ'`
+          · `cell+252`    —— 格对象的**桥面**占用者（`BridgeOccupierPtr`，`slot='bridge'`）
+          · `cell+244`    —— 格对象的**浮空**占用（`Jumpjet`，`slot='jumpjet'`）
+                             ★P2-3：这三种都是「清除 +248/+252/+244 字段即可」的安全引用
           · `ptr_tab`     —— 两张全局指针表（各 1 处）
           · `roster`      —— 阵营对象表条目（**任务图里通常没有**）
           · `foreign_bld` —— ⚠ **某栋建筑记录里存了这个键**（实测是光棱塔的"当前目标"；
@@ -9010,7 +9030,12 @@ class SaveDoc(object):
                 break
             pos.append(j)
             i = j + 1
-        cell_occ = dict((v + self.CELL_OCC_OFF, xy) for xy, v in self.cell_offsets().items())
+        # ★P2-3：三种格占用槽都收：普通 +248 / 桥面 +252 / 浮空 +244
+        cell_occ = {}
+        for xy, v in self.cell_offsets().items():
+            cell_occ[v + self.CELL_OCC_OFF] = (xy, 'occ')
+            cell_occ[v + self.CELL_BRIDGE_OCC_OFF] = (xy, 'bridge')
+            cell_occ[v + self.CELL_JUMPJET_OFF] = (xy, 'jumpjet')
         roster = {}
         try:
             for u in (self.house_placements(skip_special=False) or []):
@@ -9046,8 +9071,11 @@ class SaveDoc(object):
             if lo <= p < hi:
                 d2['kind'] = 'self'
             elif p in cell_occ:
-                d2['kind'] = 'cell+248'
-                d2['cell'] = cell_occ[p]
+                _xy, _slot = cell_occ[p]
+                d2['kind'] = {'occ': 'cell+248', 'bridge': 'cell+252',
+                              'jumpjet': 'cell+244'}[_slot]
+                d2['cell'] = _xy
+                d2['slot'] = _slot
             elif p in tab_pos:
                 d2['kind'] = 'ptr_tab'
             elif p in roster:
@@ -9074,7 +9102,8 @@ class SaveDoc(object):
         四步（★全部按"从大偏移到小"排序后执行：删字节会让后面的偏移前移）：
           ① 两张指针表各删掉该单位自键的 4 字节条目（`[u32 n][key×n]`），计数 −1；
           ② 阵营对象表删掉 `(类型键, y, x)` 那条（**任务图里通常本来就没有**，没有就跳过）；
-          ③ 清格占用（格对象 `+248` 写 0 **并且清 `+0x138` 占用掩码**）—— 不涉及长度；
+          ③ 清格占用（格对象三个占用槽：`+248` 普通 / `+252` 桥面 / `+244` 浮空 写 0，
+             并清对应的占用掩码 `+0x138` OccupationFlags 与桥面层 AltOccupationFlags）—— 不涉及长度；
              ★§275 玩家实测：只清 `+248` 会让那格变成"看不见的墙"（删掉的车照样挡路）；
           ④ 删记录 `[off, comp + comp_size)`，组计数 −1。
 
@@ -9127,21 +9156,42 @@ class SaveDoc(object):
         ops = []      # (pos, kind, data, 说明)
 
         # ---- ① 指针表：删条目 + 计数 −1 ----
+        # ★P2-3：`_key_tables` 是「连续合法键段 + 段前计数」启发式；若某张"表"与**自身记录区间**
+        #   [off, comp+csize) 重叠（误扩张/自身内嵌数组），删它的条目会打坏对象字节 ⇒ 直接跳过。
+        lo_self, hi_self = off, comp + csize
         tabs = self._key_tables(key)
         hit_tabs = 0
         for tb in tabs:
+            t_first = tb['first']
+            t_end = t_first + 4 * tb['n']
+            cpos_tb = tb['count_pos']
+            if (lo_self <= cpos_tb < hi_self) or (t_first < hi_self and t_end > lo_self):
+                continue
+            if t_first < 4 or t_end > len(pl) or cpos_tb < 0:
+                continue
             for i2 in range(tb['n']):
-                p = tb['first'] + 4 * i2
+                p = t_first + 4 * i2
+                if lo_self <= p < hi_self:
+                    continue
                 if struct.unpack_from('<I', pl, p)[0] == key:
                     ops.append((p, 'del', 4, '指针表条目'))
-                    ops.append((tb['count_pos'], 'dec', None, '指针表计数'))
+                    ops.append((cpos_tb, 'dec', None, '指针表计数'))
                     hit_tabs += 1
                     break
         if not hit_tabs:
             raise RuntimeError('指针表里找不到该单位的键 %#010x ⇒ 拒绝删除' % key)
 
         # ---- ② 阵营对象表（有就删，没有不强求） ----
+        # ★2026-12-30（P2-3 复核，实测推翻了审核建议的「改用 +1388」）：
+        #   在 SAVE4CA2 455 台单位上核对：`+1392/+1394` 与「格 +248 == 本键」的占用格
+        #   115/115 吻合、与 unit_records 坐标 114/115 吻合；`+1388` 却是 318/455 台为 0、
+        #   只对上 14/115。⇒ **主用 +1392**（帧偏移 whoever 叫什么名字，实践以数据为准），
+        #   全 0 时再退 +1388 与 rec 坐标。
         gx, gy = struct.unpack_from('<HH', pl, off + 1392)
+        if (gx, gy) == (0, 0):
+            gx, gy = struct.unpack_from('<HH', pl, off + 1388)
+        if (gx, gy) == (0, 0) and rec.get('x') is not None and rec.get('y') is not None:
+            gx, gy = int(rec['x']), int(rec['y'])
         roster_removed = 0
         try:
             hp = self.house_placements(skip_special=False) or []
@@ -9160,42 +9210,61 @@ class SaveDoc(object):
         except Exception:
             roster_removed = 0
 
-        # ---- ③ 清格占用（`+248` 键 + `+0x138` 掩码；不涉及长度，位置固定）----
+        # ---- ③ 清格占用（+248 普通 / +252 桥面 / +244 浮空 三个占用槽 + 两层掩码）----
+        # ★P2-3：桥上单位的占用挂在 BridgeOccupierPtr(+252)、浮空单位挂在 Jumpjet(+244)；
+        #   两层各有自己的掩码：OccupierPtr ↔ OccupationFlags(+312)，
+        #   BridgeOccupierPtr ↔ AltOccupationFlags(+316)。只清 +248/+312 会留一个「看不见的占用」。
         cell_cleared = 0
         kind_cleared = []
         if clear_cell:
             cofs = self.cell_offsets()
-            cells_to_clear = set([(gx, gy)])
+            cells_to_clear = {(gx, gy)}
             for r in refs:
                 if r.get('cell'):
                     cells_to_clear.add(tuple(r['cell']))
-            hit_cells = set()
-            for (cx, cy) in cells_to_clear:
+            clear_layers = {}                    # (cx,cy) -> {'occ' / 'bridge'}
+            for (cx, cy) in sorted(cells_to_clear):
                 co = cofs.get((cx, cy))
                 if co is None:
                     continue
-                if struct.unpack_from('<I', pl, co + self.CELL_OCC_OFF)[0] == key:
-                    struct.pack_into('<I', pl, co + self.CELL_OCC_OFF, 0)
-                    cell_cleared += 1
-                hit_cells.add((cx, cy))
+                for lname, poff in (('occ', self.CELL_OCC_OFF),
+                                    ('bridge', self.CELL_BRIDGE_OCC_OFF),
+                                    ('jumpjet', self.CELL_JUMPJET_OFF)):
+                    if co + poff + 4 > len(pl):
+                        continue
+                    if struct.unpack_from('<I', pl, co + poff)[0] == key:
+                        struct.pack_into('<I', pl, co + poff, 0)
+                        cell_cleared += 1
+                        if lname != 'jumpjet':
+                            clear_layers.setdefault((cx, cy), set()).add(lname)
             # ★★§275：**占用种类掩码（+0x138）必须一起清**。玩家实测：只清 +248 的话，
             #   删掉的车格子照样"占着"，别的单位开不过去（一辆看不见的车）。
             #   载具位固定 0x20；步兵位只有在"该格只置了这一位"时才敢认（多步兵不猜）。
-            for (cx, cy) in sorted(hit_cells):
+            #   ★P2-3：只清「确实清过该层占用指针」的格/层（避免误清相邻单位/别的层的位）。
+            for (cx, cy) in sorted(clear_layers):
                 co = cofs.get((cx, cy))
                 if co is None:
                     continue
-                p = co + self.CELL_OCC_KIND_OFF
-                kb = struct.unpack_from('<I', pl, p)[0]
-                bit, note = self._kind_bit_of(rec, kb)
-                if bit and (kb & bit):
-                    after = kb & ~bit & 0xFFFFFFFF
-                    struct.pack_into('<I', pl, p, after)
-                    kind_cleared.append({'cell': (cx, cy), 'before': kb, 'after': after})
-                elif bit is None and note:
-                    kind_cleared.append({'cell': (cx, cy), 'before': kb, 'after': kb,
-                                         'skipped': note
-                                         if (kb & self.CELL_KIND_INF_MASK) else '该格没有对应位'})
+                for lname, koff in (('occ', self.CELL_OCC_KIND_OFF),
+                                    ('bridge', self.CELL_ALT_OCC_KIND_OFF)):
+                    if lname not in clear_layers[(cx, cy)]:
+                        continue
+                    p = co + koff
+                    if p + 4 > len(pl):
+                        continue
+                    kb = struct.unpack_from('<I', pl, p)[0]
+                    bit, note = self._kind_bit_of(rec, kb)
+                    if bit and (kb & bit):
+                        after = kb & ~bit & 0xFFFFFFFF
+                        struct.pack_into('<I', pl, p, after)
+                        kind_cleared.append({'cell': (cx, cy), 'layer': lname,
+                                             'before': kb, 'after': after})
+                    elif bit is None and note:
+                        kind_cleared.append({'cell': (cx, cy), 'layer': lname,
+                                             'before': kb, 'after': kb,
+                                             'skipped': note
+                                             if (kb & self.CELL_KIND_INF_MASK)
+                                             else '该格没有对应位'})
 
         # ---- ④ 删记录（主体 + 伴随）+ 组计数 −1 ----
         if keep_companion:
@@ -15042,19 +15111,18 @@ class SaveDoc(object):
               除零触发 Internal Error。留孤儿能进是因为孤儿自己会报到；直接删对象则要求
               所有引用槽与列表项全部剔净。
 
-        ★★★★★ **2026-10-16 23:40 玩家实测定案（干净母本 `原存档.SAV`，单变量）**：
+        ★【历史考古 · 已被 2026-12-29 源码定案推翻，仅留作备查】2026-10-16 的实测记录
+          （当时的样本与归因有误，现行默认 = `drop_companion=True` 零孤儿彻底删，见上）：
           · `A1 删末位空指部(删伴随)` ❌弹框 ；`A2 删中间电厂(删伴随)` ❌弹框 ；
             **`A3 删中间电厂(留孤儿伴随)` ✅能进**，但原地留一个"显示不正常"的建筑图像；
           · **`D1 把孤儿伴随的格搬到 (300,300)` ✅ 建筑彻底消失，完美**；
             **`D2 搬到 (0,0)` ✅ 同样完美**；
-          · `C3 删伴随对象但**保留**它的登记表键` ❌**仍弹框** ⇒ 致命的是「**删对象本身**」，
-            不是"剔表键"。
-          ⇒ **结论：删伴随对象必然弹框（与被删建筑的位置无关，5 组数据点全中）；
-            但"保留孤儿 + 把它的格搬走"既安全又视觉正确 ⇒ 已定为默认行为。**
-          ⚠ 成因尚未完全解明：引擎自己卖建筑时**是删伴随的，但同时会新建 1 个 `c42d270e`
-            (0x0E272DC4) 类对象**（两次样本都有：键 `136a2808` / `0f352050`，头布局与建筑记录同构、
-            约 1909B、登记进表0/表1 + 12 个所属方记录）—— **疑为"替身对象"，少了它加载器不认**。
-            要改成"引擎原教旨"就必须先能合成它。详见 `docs/卖建筑_引擎配方_20261016.md`。
+          · `C3 删伴随对象但**保留**它的登记表键` ❌**仍弹框** ⇒ 当年误以为是「删对象本身」。
+          ⇒ 当时结论「留孤儿 + 搬格 = 默认」**已作废**；真因是旧 `_find_comp_obj` 错位删字节（见上）。
+          ⚠【历史误判，已推翻】当年样本里卖建筑后出现的 `c42d270e`(0x0E272DC4，键 `136a2808` /
+            `0f352050`) 曾被猜成"必须合成的替身对象"；2026-12-29 源码定案它其实是
+            `CLSID_InfantryClass`（卖楼时逃出的乘员步兵），与删除/读档无关，无需合成。
+            详见 `docs/卖建筑_引擎配方_20261016.md`（仅作历史记录）。
 
         ★难点：**删字节会让后面全部偏移前移** ⇒ 每步都重新定位；多张表**从偏移大的往小的删**，
           且同一张表内**按位置倒序删**（否则表头偏移会漂）。
@@ -20216,6 +20284,22 @@ class SaveDoc(object):
         ta = struct.unpack_from('<I', self.plain, a + OBJ_TYPE_OFF)[0]
         tb = struct.unpack_from('<I', self.plain, b + OBJ_TYPE_OFF)[0]
         self._swap_payload(a, b, size)
+        # ★★2026-12-30（P2-2 修复，源码 `trigger.cpp:181-215` `Should_Spring`）：
+        #   `TriggerClass::IsTripped`（node+84）的 bit 按**链序下标 index** 存
+        #   （`Is_Event_Tripped(index)`）。交换相邻两个事件的载荷 = 两个事件换了位置，
+        #   对应的两位也得互换；否则原来「已触发」的位会套到另一个事件上。
+        try:
+            _nd = self.trigger_objects(sid).get('node')
+        except Exception:
+            _nd = None
+        if _nd is not None and (_nd + NODE_TRIPPED_OFF + 4) <= len(self.plain):
+            _to = _nd + NODE_TRIPPED_OFF
+            _v = int.from_bytes(self.plain[_to:_to + 4], 'little')
+            _bi = (_v >> int(index)) & 1
+            _bj = (_v >> j) & 1
+            if _bi != _bj:
+                _v ^= (1 << int(index)) | (1 << j)
+                self.plain[_to:_to + 4] = _v.to_bytes(4, 'little')
         self.invalidate_caches(rescan=True)
         warn = ''
         if ta == 13 or tb == 13:
@@ -20249,6 +20333,14 @@ class SaveDoc(object):
         """删除某触发链序第 index 个事件（**最后一个不能删**，否则触发永不成立）。
 
         步骤：链重连（前驱 +0x3C 或链头 +192 → 被删者 next）→ 删字节 → 事件组计数 −1。
+
+        ★★2026-12-30（P2-2 修复，源码 `trigger.cpp:181-215` / `tevent.cpp`）：
+          ① `TriggerClass::IsTripped`（node+84）是**每事件 1 bit、按链序下标**的已触发掩码
+             （`Should_Spring` 里 `Is_Event_Tripped(index)`）。删掉第 index 个事件后链上
+             后面的事件全部前移一位 ⇒ 位掩码高位必须右移 1 位、第 index 位清 0，
+             否则「已触发」状态会套到另一个事件上（未触发被跳过 / 重复触发）。
+          ② 事件对象 `+56`（`HeapID` / 事件表内物理序号，见 `add_event` §219）删后全局
+             重编为 `0..N-1`（`_renumber_event_ordinals`），与 `remove_action` 对称。
         """
         inst, head_off, seq, next_off = self._chain_objs(sid, 'ev')
         # ★兼容两种调用（2026-10-24 实踩）：小整数 = **链序**（0 基，列表化编辑器用）；
@@ -20275,6 +20367,19 @@ class SaveDoc(object):
         else:
             prev = seq[index - 1][1]
             pl[prev + next_off:prev + next_off + 4] = struct.pack('<I', nxt)
+        # ①b ★P2-2：IsTripped 位掩码按链序下标移位（须在删字节前写，位置才有效）
+        tri_old = tri_new = None
+        try:
+            _nd = self.trigger_objects(sid).get('node')
+        except Exception:
+            _nd = None
+        if _nd is not None and (_nd + NODE_TRIPPED_OFF + 4) <= len(pl):
+            _to = _nd + NODE_TRIPPED_OFF
+            tri_old = int.from_bytes(pl[_to:_to + 4], 'little')
+            _low = tri_old & ((1 << index) - 1)
+            _high = tri_old >> (index + 1)
+            tri_new = (_low | (_high << index)) & 0xFFFFFFFF
+            pl[_to:_to + 4] = tri_new.to_bytes(4, 'little')
         # ② 组计数（在组首 obj−4，位置恒在 obj 之前 ⇒ 删字节不影响它）
         evs = self.events()
         cpos = evs[0]['obj'] - 4
@@ -20284,9 +20389,27 @@ class SaveDoc(object):
         self.invalidate_caches(rescan=True)
         pl = self.plain
         pl[cpos:cpos + 4] = struct.pack('<I', max(0, n - 1))
+        # ④ 事件物理序号 `+56` 全局重编（消除空洞，和 add_event 的 max+1 对称）
+        self._renumber_event_ordinals()
         self.invalidate_caches(rescan=True)
         return {'removed': index, 'size': size, 'left': len(seq) - 1,
-                'order': [k for k, _o in seq if k != seq[index][0]]}
+                'order': [k for k, _o in seq if k != seq[index][0]],
+                'tripped_before': tri_old, 'tripped_after': tri_new}
+
+    def _renumber_event_ordinals(self):
+        """把所有存活事件对象的 `+56` 按物理顺序重编为 `0..N-1`（原地写，不变长度）。
+
+        事件 `+56` 是**事件表内物理序号**（§219/`add_event`）；删事件后不留空洞，
+        保持「`+56` == 物理下标」不变式。执行顺序由 `Next` 链决定，不看这个字段。
+        """
+        pl = self.plain
+        evs = self.events()
+        for i, e in enumerate(evs):
+            o = e['obj'] + 56
+            if o + 4 <= len(pl):
+                struct.pack_into('<I', pl, o, i)
+        if evs:
+            self._events = None
 
     def _renumber_action_ordinals(self):
         """把所有存活行为对象的 `+0x38` 按物理顺序重编为 `0..N-1`（原地写，不变长度）。

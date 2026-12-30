@@ -10,6 +10,14 @@
 
 用法：python _selftest_ev206.py [存档]
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import os
 import sys
 
@@ -18,7 +26,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, 'core'))
 from editor_core import SaveDoc, LastAttachRefused                   # noqa: E402
 
-SAV = sys.argv[1] if len(sys.argv) > 1 else 'C:/Users/zhao5/Desktop/SAVE1D3F.SAV'
+SAV = _require_sample(sys.argv[1] if len(sys.argv) > 1 else 'C:/Users/zhao5/Desktop/SAVE1D3F.SAV')
 n_ok = n_bad = 0
 fails = []
 

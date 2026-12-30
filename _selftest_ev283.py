@@ -12,6 +12,14 @@
      所以这里只验"能不能判定挡路"，不验自动挪位。
 跑法：python _selftest_ev283.py
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import os
 import sys
 
@@ -23,9 +31,9 @@ from core import overlay_pack as op
 from core.editor_core import SaveDoc
 
 MAP_OK = r'E:/YURI/新建文件夹 (23)/all01umd.map'
-SAV_OK = r'E:/YURI/新建文件夹 (23)/ALL01UMD.sav'
+SAV_OK = _require_sample(r'E:/YURI/新建文件夹 (23)/ALL01UMD.sav')
 MAP2 = r'C:/Users/zhao5/Desktop/2.map'
-SAV2 = r'E:/YURI/SAVE4823.SAV'
+SAV2 = _require_sample(r'E:/YURI/SAVE4823.SAV')
 RULES = r'E:/YURI/rulesmd.ini'
 
 ok = fail = 0

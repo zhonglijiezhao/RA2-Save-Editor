@@ -9,6 +9,14 @@
   摧毁剩余两栋后结果执行 节点消失 已执行  ← 卖1+炸2
   卖掉三栋后结果执行   节点消失 已执行   ← 全程没炸，也执行
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import sys, os
 sys.path.insert(0, 'core')
 import editor_core as ec
@@ -81,7 +89,7 @@ for label in ('炸 1 栋 · 未执行', '卖 1 栋 · 未执行'):
         chk(d.repeat_pitfall(SID, 1) == '', '%s → 不报警' % label)
 
 print('\n[5] 持久 1 + 挂 0 个 ⇒ 报「永不执行」')
-d = ec.SaveDoc(r'E:\YURI\局部变量法执行成功.SAV')
+d = ec.SaveDoc(_require_sample(r'E:\YURI\局部变量法执行成功.SAV'))
 t = d.repeat_pitfall('01000006', 1, attached=0)
 chk(bool(t) and '永不执行' in t, 'D（3×事件36、地图级、挂 0）→ 报警「永不执行」',
     (t or '')[:40])

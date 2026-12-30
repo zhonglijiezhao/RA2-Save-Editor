@@ -10,6 +10,14 @@
 覆盖：判据表 / 读地编档 / 读写往返 / add_action / create_trigger 首条 / 非 164 类型不退化。
 跑：python _selftest_action_arg_164.py
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import os
 import shutil
 import struct
@@ -45,7 +53,7 @@ def argpair(d, act_off):
     return u32(d.plain, act_off + OBJ_ARG_OFF), u32(d.plain, act_off + ACT_VAR_OFF)
 
 
-DJ = r'E:\YURI\地编写触发.SAV'      # 地编写入、游戏内正常
+DJ = _require_sample(r'E:\YURI\地编写触发.SAV')  # 地编写入、游戏内正常
 TMP = os.path.join(tempfile.gettempdir(), '_sov19_arg164.SAV')
 
 print('== A. 判据表（默认 +164，只有 40/609 用 +72）==')
@@ -134,7 +142,7 @@ p72, p164 = argpair(d2, rr[0]['action_off'])
 chk(p72 == 0 and p164 == 600, '★首条行为 27： (+72=0, +164=600)', (p72, p164))
 
 print('\n== G. 108（奖励箱）不退化 ==')
-shutil.copy2(r'E:\YURI\SAVE2CD6.SAV', TMP + '.3')
+shutil.copy2(_require_sample(r'E:\YURI\SAVE2CD6.SAV'), TMP + '.3')
 d3 = SaveDoc(TMP + '.3')
 vals = [a['arg'] for a in d3.trigger_actions('01000005')]
 chk(len(vals) == 17 and sorted(vals) == sorted([0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]),

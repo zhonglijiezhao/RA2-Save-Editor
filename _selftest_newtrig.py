@@ -1,5 +1,13 @@
 # -*- coding: utf-8 -*-
 """新写触发产品化自检：创建 → 保存 → 重读全链路 + 独立性 + 老触发不受影响。"""
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import os
 import sys
 import tempfile
@@ -7,7 +15,7 @@ import tempfile
 sys.path.insert(0, r'C:\Users\zhao5\Desktop\RA2存档分析工具\RA2存档编辑器')
 from core.editor_core import SaveDoc
 
-SRC = r'C:\Users\zhao5\Desktop\RA2存档分析工具\RA2存档编辑器\_exp\ALL01UMD_2触发.sav'
+SRC = _require_sample(r'C:\Users\zhao5\Desktop\RA2存档分析工具\RA2存档编辑器\_exp\ALL01UMD_2触发.sav')
 ok = True
 def check(label, cond, extra=''):
     global ok

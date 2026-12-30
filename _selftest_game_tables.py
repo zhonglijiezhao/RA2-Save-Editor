@@ -11,6 +11,14 @@
 
 跑：python _selftest_game_tables.py
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import os
 import sys
 
@@ -92,7 +100,7 @@ except Exception:
     pass
 
 print('\n== D. SaveDoc._arg_text 接上表（ptype 25/26）==')
-d = SaveDoc(r'E:\YURI\SOV01UMD_修改_2.SAV')
+d = SaveDoc(_require_sample(r'E:\YURI\SOV01UMD_修改_2.SAV'))
 tbx = d.game_lists()
 chk(tbx is not None and tbx['dir'].lower().startswith(GAME.lower()),
     '存档 → 取到同目录的 rulesmd.ini', None if tbx is None else tbx['dir'])

@@ -12,6 +12,14 @@
   8. SAVE5739 交叉：只删 1 个 ⇒ 只少 1 个，同 CellTag 的其它标记都在
 跑：python _selftest_cell_markers_edit.py
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import os
 import struct
 import sys
@@ -19,8 +27,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'core'))
 from editor_core import SaveDoc, CELL_COUNT_OFF                        # noqa: E402
 
-SAV1 = r'E:\YURI\SAVE6784.SAV'
-SAV2 = r'E:\YURI\SAVE5739.SAV'
+SAV1 = _require_sample(r'E:\YURI\SAVE6784.SAV')
+SAV2 = _require_sample(r'E:\YURI\SAVE5739.SAV')
 OK = FAIL = 0
 
 

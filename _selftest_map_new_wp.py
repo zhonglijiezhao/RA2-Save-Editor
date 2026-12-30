@@ -7,6 +7,14 @@
   ③ 该格已经有路径点时不重复建；指定号被占用时改用空号并说明。
 顺手截一张图。
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import importlib.util
 import io
 import os
@@ -41,7 +49,7 @@ def chk(ok, msg, extra=None):
 for fn in ('showinfo', 'showwarning', 'showerror'):
     setattr(m.messagebox, fn, lambda *a, **k: None)
 
-SRC = r'E:/YURI/ALL01UMD.sav'
+SRC = _require_sample(r'E:/YURI/ALL01UMD.sav')
 TMP = os.path.join(tempfile.gettempdir(), '_newwp.SAV')
 os.makedirs(os.path.dirname(TMP), exist_ok=True)
 shutil.copy(SRC, TMP)

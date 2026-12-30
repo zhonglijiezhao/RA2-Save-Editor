@@ -12,6 +12,14 @@
   6. `crate_name` 未知值兜底
 跑：python _selftest_action_108_crate.py
 """
+# ★P2-5：缺样本 ⇒ 打印 SKIP 并退出 0（项目铁律：缺样本跳过，不 FAIL）
+def _require_sample(_p):
+    import os as _os
+    if _p and not _os.path.exists(_p):
+        print('SKIP 样本不存在：%s' % _p)
+        raise SystemExit(0)
+    return _p
+
 import hashlib
 import os
 import shutil
@@ -23,7 +31,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cor
 from editor_core import SaveDoc, ACT_VAR_OFF, OBJ_ARG_OFF      # noqa: E402
 from fa2_tables import crate_name                              # noqa: E402
 
-SRC = r'E:\YURI\SAVE2CD6.SAV'
+SRC = _require_sample(r'E:\YURI\SAVE2CD6.SAV')
 OK = FAIL = 0
 
 

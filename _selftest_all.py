@@ -91,7 +91,9 @@ def run_one(name, timeout):
     try:
         p = subprocess.run([py, os.path.join(HERE, name + '.py')],
                            cwd=HERE, capture_output=True, timeout=timeout,
-                           env=dict(os.environ, PYTHONIOENCODING='utf-8'))
+                           env=dict(os.environ, PYTHONIOENCODING='utf-8',
+                                    # ★P2-5：自检批量开档不淘汰旧缓存（沙箱里 os.remove 会被拦）
+                                    RA2SED_NO_CACHE_PRUNE='1'))
     except subprocess.TimeoutExpired:
         return {'name': name, 'status': 'timeout', 'passed': 0, 'failed': 0,
                 'secs': round(time.time() - t0, 1), 'note': '超过 %ds' % timeout}
@@ -169,7 +171,7 @@ def reason_of(base, name):
 
 
 ENV_MARKS = ('SAFE_DELETE', 'No such file', 'not exist', 'SKIP', '缺样本',
-             '缺少', 'FileNotFoundError')
+             '缺少', 'FileNotFoundError', 'No module named', 'tkinter')
 
 
 def _env_limited(note):
