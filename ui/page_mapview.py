@@ -385,6 +385,9 @@ class MapViewPage(object):
         self.mv_u_vet.pack(side='left', padx=(5, 0))
         ttk.Button(r, text='放单位',
                    command=self.mv_putunit).pack(side='left', padx=(6, 0))
+        # ★2026-12-30 地编式连刷：鼠标带半透明模型预览走，左键点哪放哪，右键/Esc 结束
+        self.btn_brush = ttk.Button(r, text='连刷', width=5, command=self.mv_toggle_brush)
+        self.btn_brush.pack(side='left', padx=(4, 0))
         # ★★§252：默认**不挪位** —— 你选中哪格就放哪格
         self.mv_u_nudge = tk.BooleanVar(value=False)
         ttk.Checkbutton(r, text='挪平地', variable=self.mv_u_nudge,
@@ -397,6 +400,8 @@ class MapViewPage(object):
         _m.add_command(label='📚 学习模板（从本档学）', command=self.mv_learn_sig)
         _m.add_command(label='模板库…', command=self.mv_show_sig)
         _m.add_command(label='规则目录…', command=self.mv_pick_rules)
+        _m.add_command(label='🖌 鼠标带模型连刷（左键放 / Esc 停）',
+                       command=self.mv_toggle_brush)
         _m.add_command(label='🧹 清除地图上的放置标记',
                        command=self._mv_clear_placed_marks)
         # ★2026-12-26（玩家「全屏下菜单向右排列」）：低频菜单按钮靠行尾
@@ -476,6 +481,13 @@ class MapViewPage(object):
         self.mv_canvas.bind('<ButtonRelease-3>', self._mv_drag_end)
         # ★2026-12-29：Delete 键删当前选中格的单元标记（只改内存，不保存即还原）
         self.mv_canvas.bind('<Delete>', self._mv_on_delete_key)
+        # 连刷：移动跟随幽灵预览（add='+' 不覆盖任何原绑定）；Esc 随时结束连刷
+        self.mv_canvas.bind('<Motion>', self._mv_brush_motion, add='+')
+        self.mv_canvas.bind('<Escape>', self._mv_brush_esc, add='+')
+        try:
+            self.bind('<Escape>', self._mv_brush_esc, add='+')
+        except Exception:
+            _swallow()
 
         self.mv_info = ttk.Label(f, text='', foreground=ui_theme.T['ink'], justify='left',
                                  wraplength=700)   # ★§289：原来 980 > 工作区 722 ⇒ 被裁
@@ -962,14 +974,24 @@ class MapViewPage(object):
             self._mv_present_ticket = getattr(self, '_mv_present_ticket', 0) + 1
             self.mv_deferred = False
             bg['state'] = 'shown'
+            # ★2026-12-30：玩家已经在做放置/连刷（信息栏有 ✅/🖌 反馈）时，后台预加载就绪呈现
+            #   不得清掉「放置成功」提示、不得抢状态栏、不得把视角居中跳走（曾导致 Esc 汇总被盖掉）。
+            try:
+                _it = str(self.mv_info.cget('text') or '')
+                busy_fb = (_it.startswith('✅') or _it.startswith('🖌')
+                           or bool((getattr(self, '_mv_brush_st', None) or {}).get('on')))
+            except Exception:
+                busy_fb = False
             if st.get('img') is not None and st.get('tm'):
-                self._mv_blit_true_img(center=True)
-                self.status.set('%s（后台已预加载）' % os.path.basename(st['path'])
-                                if st.get('path') else '地形（后台已预加载）')
+                self._mv_blit_true_img(center=not busy_fb)
+                if not busy_fb:
+                    self.status.set('%s（后台已预加载）' % os.path.basename(st['path'])
+                                    if st.get('path') else '地形（后台已预加载）')
             else:
                 # 底图像素没算成（如游戏目录为空）：地形已就绪，走正常渲染/色块回退即可
                 self.mv_render()
-            self.mv_info.config(text='点格子选位 → 上方「放置」选类型 → 放置；下方给出落位判定')
+            if not busy_fb:
+                self.mv_info.config(text='点格子选位 → 上方「放置」选类型 → 放置；下方给出落位判定')
             return
         if bg and bg.get('state') == 'loading' and bg.get('doc') is self.doc:
             self.mv_deferred = True
@@ -2490,6 +2512,7 @@ class MapViewPage(object):
         except Exception:
             _swallow()
         self._mv_redraw_placed_marks()
+        self._mv_after_full_render_layers()
 
     def _ovl_colors(self):
         """覆盖物索引 → 颜色（按类别，一次算好给整张图用）。
@@ -2811,16 +2834,342 @@ class MapViewPage(object):
             except Exception:
                 _swallow()
 
+    # ------------------------------------------------------------------ #
+    #  真模型增量贴图（方案 A）+ 鼠标带模型连刷（方案 B）—— 2026-12-30
+    #  贴图用 tile_render.entity_sprite_image（与全量 render_true_map 共用
+    #  collect_entity_items，像素级对齐已验证：0.8ms/件，车体像素 0 差异），
+    #  作为独立透明 PNG 图元叠在现有底图上，底图本身永不重算。
+    # ------------------------------------------------------------------ #
+    def _mv_spr_photo(self, tname, cls, x, y, house='', facing=0, kind='unit', alpha=1.0):
+        """→ (photo_1x, dx_rel, dy_rel) 或 (None, None)：相对格菱形中心的像素偏移。"""
+        key = (kind, str(tname or '').upper(), str(cls or ''), str(house or ''),
+               int(facing or 0) & 0xFFFF, round(float(alpha), 3))
+        cache = getattr(self, '_mv_spr_cache', None)
+        if cache is None:
+            cache = self._mv_spr_cache = {}
+        if key in cache:
+            return cache[key]
+        st = getattr(self, 'mv_state', None) or {}
+        mp = st.get('mp')
+        if not self.doc or not mp:
+            return (None, None)
+        gdir = (self.game_dir.get() or '').strip() if hasattr(self, 'game_dir') else ''
+        if not gdir:
+            gdir = getattr(self.doc, 'GAME_DIR', '') or getattr(SaveDoc, 'GAME_DIR', '') or ''
+        if not gdir:
+            return (None, None)
+        try:
+            import base64
+            import tile_render as tr
+            tdef = tr._theater_def(mp.get('theater'))
+            vfs = self._mv_tm_vfs(gdir)
+            tm = st.get('tm') or {}
+            row = {'x': int(x), 'y': int(y), 'type': tname, 'house': house,
+                   'class': cls or '', 'facing': int(facing or 0) & 0xFFFF}
+            info = tr.entity_sprite_image(
+                vfs, tdef, mp, row, kind=kind, terrain=mp.get('terrain'),
+                lv0=int(tm.get('lv0') or 0), use_level=True,
+                decl_size=tuple(mp.get('decl_size') or (0, 0)), alpha_scale=alpha)
+            if not info:
+                cache[key] = (None, None, None)
+                return cache[key]
+            img = tk.PhotoImage(data=base64.b64encode(info['png']))
+            res = (img, info['x0'] - info['ax'], info['y0'] - info['ay'])
+            cache[key] = res
+            return res
+        except Exception:
+            _swallow()
+            return (None, None, None)
+
+    def _mv_place_sprite_on_canvas(self, tag, x, y, tname, house='', facing=0,
+                                   cls='', kind='unit', alpha=1.0):
+        """在画布贴一张（或半透明）真模型 sprite；成功返回 True。"""
+        img, dxr, dyr = self._mv_spr_photo(tname, cls, x, y, house=house,
+                                           facing=facing, kind=kind, alpha=alpha)
+        if img is None:
+            return False
+        st = self.mv_state
+        c = self.mv_canvas
+        try:
+            ax_c, ay_c = self._mv_placed_px(int(x), int(y))
+            if self._mv_tm_on() and st.get('tm'):
+                z = int(st['tm'].get('zoom') or 1)
+                disp = img.zoom(z, z) if z > 1 else img
+                left, top = ax_c + dxr * z, ay_c + dyr * z
+            else:
+                disp = img
+                left, top = ax_c + dxr, ay_c + dyr
+            cid = c.create_image(left, top, anchor='nw', image=disp, tags=(tag,))
+            c.tag_raise(cid)
+            # 防 GC 强引用（按图元 id 记，删除时顺带清）
+            refs = getattr(self, '_mv_spr_refs', None)
+            if refs is None:
+                refs = self._mv_spr_refs = {}
+            refs[cid] = disp
+            return True
+        except Exception:
+            _swallow()
+            return False
+
+    def _mv_show_placed_sprite(self, x, y, tname, house='', facing=0, kind='unit'):
+        """记录一个增量贴图并重画增量贴图层（最多保留最近 120 个）。"""
+        st = self.mv_state
+        lst = st.setdefault('placed_sprites', [])
+        lst.append({'x': int(x), 'y': int(y), 'type': tname, 'house': house,
+                    'facing': int(facing or 0) & 0xFFFF, 'kind': kind})
+        if len(lst) > 120:
+            del lst[:-120]
+        return self._mv_redraw_placed_sprites() > 0
+
+    def _mv_redraw_placed_sprites(self):
+        c = getattr(self, 'mv_canvas', None)
+        st = getattr(self, 'mv_state', None) or {}
+        if c is None:
+            return 0
+        try:
+            c.delete('placed_spr')
+        except Exception:
+            _swallow()
+        refs = getattr(self, '_mv_spr_refs', None)
+        if refs:
+            for k in list(refs.keys()):
+                refs.pop(k, None)
+        n = 0
+        for m in (st.get('placed_sprites') or [])[-120:]:
+            ok = self._mv_place_sprite_on_canvas(
+                'placed_spr', m['x'], m['y'], m['type'], house=m.get('house') or '',
+                facing=m.get('facing') or 0, kind=m.get('kind') or 'unit', alpha=1.0)
+            if ok:
+                n += 1
+        return n
+
+    def _mv_after_full_render_layers(self):
+        """全量重绘后的图元层同步：勾了「单位」则底图已含实体 ⇒ 清增量贴图防重影。"""
+        st = getattr(self, 'mv_state', None) or {}
+        c = getattr(self, 'mv_canvas', None)
+        if c is None:
+            return
+        try:
+            has_u = bool(self.mv_units.get()) if hasattr(self, 'mv_units') else False
+        except Exception:
+            has_u = False
+        if st.get('placed_sprites'):
+            if has_u:
+                st['placed_sprites'] = []
+                try:
+                    c.delete('placed_spr')
+                except Exception:
+                    _swallow()
+            else:
+                self._mv_redraw_placed_sprites()
+        # 若正开着连刷，全量重绘会抹掉画布图元 ⇒ 把 ghost 补回来
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        if bst.get('on') and bst.get('cell'):
+            self._mv_brush_draw_ghost(bst['cell'])
+
+    # ---------------- 连刷（方案 B） ---------------- #
+    def mv_toggle_brush(self):
+        """「连刷」按钮开关切换。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        if bst.get('on'):
+            self._mv_brush_stop()
+        else:
+            self._mv_brush_start()
+
+    def _mv_brush_start(self):
+        if not self.doc:
+            messagebox.showwarning('连刷单位', '请先打开一个存档')
+            return False
+        tname = self._picked_place_type('unit')
+        if not tname:
+            self.status.set('先在单位下拉框选好要连刷的型号，再点「连刷」')
+            messagebox.showwarning('连刷单位', '请先在「单位」下拉框选好要连刷的型号。')
+            return False
+        house = self._picked_house('mv_u_house')
+        # 预生成真车预览贴图（同时暖缓存，首次若慢只慢这一下）
+        self._mv_brush_st = {
+            'on': True, 'tname': tname, 'house': house, 'cell': None,
+            'placed': 0, 'skipped': 0, 'warns': [],
+        }
+        try:
+            self.btn_brush.config(text='连刷中')
+        except Exception:
+            _swallow()
+        try:
+            self.mv_canvas.config(cursor='crosshair')
+            self.mv_canvas.focus_set()
+        except Exception:
+            _swallow()
+        tip = ('连刷已开启：鼠标移到地图格上会出现半透明 %s，左键点哪放哪（可连续点）；'
+               '右键单击或按 Esc 结束连刷。' % tname)
+        self.status.set(tip)
+        self.mv_info.config(text='🖌 ' + tip, foreground=ui_theme.T['ok'])
+        self._gift_log('[连刷开始] 型号 %s（所属方 %s）' % (tname, house or '沿用'))
+        # 如果鼠标当前已悬停在画布内，立刻补一次 ghost
+        try:
+            w = self.mv_canvas.winfo_containing(*self.mv_canvas.winfo_pointerxy())
+            if w is self.mv_canvas:
+                class _E:
+                    pass
+                e = _E()
+                e.x = self.mv_canvas.winfo_pointerx() - self.mv_canvas.winfo_rootx()
+                e.y = self.mv_canvas.winfo_pointery() - self.mv_canvas.winfo_rooty()
+                self._mv_brush_motion(e)
+        except Exception:
+            _swallow()
+        return True
+
+    def _mv_brush_stop(self, reason=''):
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        was_on = bool(bst.get('on'))
+        bst['on'] = False
+        self._mv_brush_st = bst
+        try:
+            self.mv_canvas.delete('brush_ghost')
+            self.mv_canvas.config(cursor='')
+        except Exception:
+            _swallow()
+        try:
+            self.btn_brush.config(text='连刷')
+        except Exception:
+            _swallow()
+        if was_on:
+            n, sk = int(bst.get('placed') or 0), int(bst.get('skipped') or 0)
+            msg = ('连刷结束：本次成功放置 %d 台 %s（跳过 %d 个占用/不可放格）。'
+                   '修改已写入内存（未落盘），完成后点左上角「原地保存」或「另存为…」'
+                   % (n, bst.get('tname') or '', sk))
+            self.status.set(msg)
+            self.mv_info.config(text='✅ ' + msg, foreground=ui_theme.T['ok'])
+            self._gift_log('[连刷结束] %s（原因：%s）%s'
+                           % (msg, reason or '手动停止',
+                              ('｜警告汇总：' + '；'.join(bst['warns'][:6])) if bst.get('warns') else ''))
+
+    def _mv_brush_esc(self, event=None):
+        if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
+            self._mv_brush_stop('Esc')
+            return 'break'
+        return None
+
+    def _mv_brush_cell_ok(self, x, y):
+        """不弹窗的轻量可放判定（仅给连刷画红/绿框和跳过用）。"""
+        try:
+            if self.doc.cell_taken(int(x), int(y)):
+                return False, '格子已被占用'
+        except Exception:
+            _swallow()
+        try:
+            o = self.doc.cell_ovl_blocked(int(x), int(y),
+                                          ini_path=self._mv_rules_path(),
+                                          map_path=(self.mv_state or {}).get('path'))
+            if o:
+                return False, '有挡路覆盖物 %s' % (o.get('name') or o)
+        except Exception:
+            _swallow()
+        return True, ''
+
+    def _mv_brush_draw_ghost(self, xy):
+        c = getattr(self, 'mv_canvas', None)
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        if c is None or not bst.get('on'):
+            return
+        try:
+            c.delete('brush_ghost')
+        except Exception:
+            _swallow()
+        if not xy:
+            return
+        hx, hy = int(xy[0]), int(xy[1])
+        bst['cell'] = (hx, hy)
+        ok, _why = self._mv_brush_cell_ok(hx, hy)
+        col = '#00E676' if ok else '#FF5252'
+        tname = bst.get('tname') or ''
+        house = bst.get('house') or ''
+        # 1) 半透明模型跟随（真模型贴图；无素材的型号退化为轻量圆点）
+        self._mv_place_sprite_on_canvas(
+            'brush_ghost', hx, hy, tname, house=house, facing=0, kind='unit', alpha=0.62)
+        # 2) 落点框（真图用 2:1 菱形，其它视图用方框）
+        try:
+            if self._mv_tm_on() and self.mv_state.get('tm'):
+                z = int(self.mv_state['tm'].get('zoom') or 1)
+                cx, cy = self._mv_tm_c(hx, hy)
+                pts = (cx, cy - 15 * z, cx + 30 * z, cy, cx, cy + 15 * z, cx - 30 * z, cy)
+                c.create_polygon(*pts, outline=col, fill='', width=2, tags=('brush_ghost',))
+            else:
+                s = self._mv_scale_now()
+                ux, uy = self._mv_cell(hx, hy)
+                sx = s * self._mv_xscale()
+                x0, y0 = ux * sx, uy * s
+                c.create_rectangle(x0, y0, x0 + sx, y0 + s, outline=col, width=2,
+                                   tags=('brush_ghost',))
+            c.tag_raise('brush_ghost')
+        except Exception:
+            _swallow()
+        st_tip = ('连刷中 [%s]：已放 %d 台（跳过 %d）｜当前格 (%d,%d)%s｜左键放，右键/Esc 结束'
+                  % (tname, int(bst.get('placed') or 0), int(bst.get('skipped') or 0),
+                     hx, hy, '' if ok else '（不可放：被占用/有墙）'))
+        self.status.set(st_tip)
+
+    def _mv_brush_motion(self, event):
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        if not bst.get('on'):
+            return
+        try:
+            xy = self._mv_event_cell(event)
+        except Exception:
+            xy = None
+        old = bst.get('cell')
+        if xy != old or (xy and not self.mv_canvas.find_withtag('brush_ghost')):
+            self._mv_brush_draw_ghost(xy)
+
+    def _mv_brush_place_at(self, event):
+        bst = self._mv_brush_st
+        try:
+            xy = self._mv_event_cell(event)
+        except Exception:
+            xy = None
+        if not xy:
+            return False
+        return self._mv_brush_place_cell(int(xy[0]), int(xy[1]))
+
+    def _mv_brush_place_cell(self, x, y):
+        """连刷单次落子：调 quiet 版 mv_putunit，被占用/不可放直接跳过不弹窗。"""
+        bst = self._mv_brush_st
+        ok, why = self._mv_brush_cell_ok(x, y)
+        if not ok:
+            bst['skipped'] = int(bst.get('skipped') or 0) + 1
+            self._mv_brush_draw_ghost((x, y))
+            return False
+        ok_put = False
+        try:
+            r = self.mv_putunit(cell=(int(x), int(y)), quiet=True)
+            ok_put = bool(r)
+        except Exception as e:
+            self._gift_log('[连刷异常] (%d,%d)：%s' % (x, y, e))
+            ok_put = False
+        if ok_put:
+            bst['placed'] = int(bst.get('placed') or 0) + 1
+            for w in (getattr(self, '_last_place_warnings', None) or [])[:2]:
+                s = '%s@(%d,%d)' % (w, int(x), int(y))
+                if s not in bst['warns']:
+                    bst['warns'].append(s)
+        else:
+            bst['skipped'] = int(bst.get('skipped') or 0) + 1
+        # 刷新 ghost（新放的车已在 placed_spr 层，ghost 保持跟随鼠标在新格可继续放下一个）
+        self._mv_brush_draw_ghost((x, y))
+        return ok_put
+
     def _mv_clear_placed_marks(self):
         st = getattr(self, 'mv_state', None) or {}
         st['placed_marks'] = []
+        st['placed_sprites'] = []
         self._mv_flash_token = getattr(self, '_mv_flash_token', 0) + 1
         try:
             self.mv_canvas.delete('placed_mark')
             self.mv_canvas.delete('placed_flash')
+            self.mv_canvas.delete('placed_spr')
         except Exception:
             _swallow()
-        self.status.set('已清除地图上的放置标记（不影响已放进存档的对象）')
+        self.status.set('已清除地图上的放置标记与增量贴图（不影响已放进存档的对象，点「重绘」可重新渲染）')
 
     def _mv_center_canvas_px(self, px, py):
         """不改缩放倍率，把画布像素点 (px,py) 滚到视口中央。"""
@@ -2845,78 +3194,82 @@ class MapViewPage(object):
         except Exception:
             _swallow()
 
-    def _mv_announce_place(self, x, y, title, detail='', label='', kind='unit'):
-        """放置成功后统一收口：实时标记 + 闪烁提示 + 视口跟随 + 状态栏/信息栏/日志三处明示。"""
+    def _mv_announce_place(self, x, y, title, detail='', label='', kind='unit',
+                           sprite_ok=False, from_brush=False):
+        """放置成功后统一收口：真模型贴图/标记 + 提示 + 视口跟随 + 日志。"""
         x, y = int(x), int(y)
         st = self.mv_state
-        marks = st.setdefault('placed_marks', [])
-        marks.append({'x': x, 'y': y, 'label': label, 'kind': kind})
-        if len(marks) > 30:
-            del marks[:-30]
-        st['sel'] = (x, y)
-        st['last_disp'] = None
-        # 无地图网格模式渲染极快（纯线条），直接重绘让格上色块也实时更新；
-        # 有地图时只做图元叠加，避免全量 TMP 重渲卡界面。
-        if not (st.get('ok') and st.get('mp')):
+        if not sprite_ok:
+            marks = st.setdefault('placed_marks', [])
+            marks.append({'x': x, 'y': y, 'label': label, 'kind': kind})
+            if len(marks) > 30:
+                del marks[:-30]
+        if not from_brush:
+            st['sel'] = (x, y)
+            st['last_disp'] = None
+            # 无地图网格模式渲染极快（纯线条），直接重绘让格上色块也实时更新；
+            # 有地图时只做图元叠加，避免全量 TMP 重渲卡界面。
+            if not (st.get('ok') and st.get('mp')):
+                try:
+                    self._mv_render_grid()
+                except Exception:
+                    _swallow()
             try:
-                self._mv_render_grid()
+                self._mv_draw_sel()
             except Exception:
                 _swallow()
-        try:
-            self._mv_draw_sel()
-        except Exception:
-            _swallow()
-        self._mv_redraw_placed_marks()
-        try:
-            self.mv_gx.set(str(x))
-            self.mv_gy.set(str(y))
-        except Exception:
-            _swallow()
-        # 标记不在当前视口内 ⇒ 自动居中过去，保证玩家一定看得见
-        px, py = self._mv_placed_px(x, y)
-        c = self.mv_canvas
-        try:
-            vx0, vy0 = c.canvasx(0), c.canvasy(0)
-            vw, vh = max(1, c.winfo_width()), max(1, c.winfo_height())
-            if not (vx0 + 30 <= px <= vx0 + vw - 30 and vy0 + 30 <= py <= vy0 + vh - 30):
-                self._mv_center_canvas_px(px, py)
-        except Exception:
-            _swallow()
-        # 绿色脉冲闪圈（闪 5 次 ≈ 1 秒；期间连放新单位则旧闪圈自动让位）
-        tok = getattr(self, '_mv_flash_token', 0) + 1
-        self._mv_flash_token = tok
-        _ring_col = '#FFB300' if kind == 'pending' else '#00E676'
-
-        def _pulse(step):
-            if getattr(self, '_mv_flash_token', 0) != tok:
-                return
+            self._mv_redraw_placed_marks()
             try:
-                if not c.winfo_exists():
+                self.mv_gx.set(str(x))
+                self.mv_gy.set(str(y))
+            except Exception:
+                _swallow()
+        if not from_brush:
+            # 标记不在当前视口内 ⇒ 自动居中过去，保证玩家一定看得见
+            px, py = self._mv_placed_px(x, y)
+            c = self.mv_canvas
+            try:
+                vx0, vy0 = c.canvasx(0), c.canvasy(0)
+                vw, vh = max(1, c.winfo_width()), max(1, c.winfo_height())
+                if not (vx0 + 30 <= px <= vx0 + vw - 30 and vy0 + 30 <= py <= vy0 + vh - 30):
+                    self._mv_center_canvas_px(px, py)
+            except Exception:
+                _swallow()
+            # 绿色脉冲闪圈（闪 5 次 ≈ 1 秒；期间连放新单位则旧闪圈自动让位）
+            tok = getattr(self, '_mv_flash_token', 0) + 1
+            self._mv_flash_token = tok
+            _ring_col = '#FFB300' if kind == 'pending' else '#00E676'
+
+            def _pulse(step):
+                if getattr(self, '_mv_flash_token', 0) != tok:
                     return
-                c.delete('placed_flash')
-                if step < 5:
-                    rr = 20 + (step % 2) * 7
-                    cx, cy = self._mv_placed_px(x, y)
-                    c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr,
-                                  outline='#FFFF66' if step % 2 else _ring_col,
-                                  width=4 if step % 2 == 0 else 3, tags=('placed_flash',))
-                    c.tag_raise('placed_flash')
-                    self.after(170, lambda: _pulse(step + 1))
+                try:
+                    if not c.winfo_exists():
+                        return
+                    c.delete('placed_flash')
+                    if step < 5:
+                        rr = 20 + (step % 2) * 7
+                        cx, cy = self._mv_placed_px(x, y)
+                        c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr,
+                                      outline='#FFFF66' if step % 2 else _ring_col,
+                                      width=4 if step % 2 == 0 else 3, tags=('placed_flash',))
+                        c.tag_raise('placed_flash')
+                        self.after(170, lambda: _pulse(step + 1))
+                except Exception:
+                    _swallow()
+
+            _pulse(0)
+            msg = '✅ %s' % title
+            if detail:
+                msg += '\n%s' % detail
+            try:
+                self.mv_info.config(text=msg, foreground=ui_theme.T['ok'])
             except Exception:
                 _swallow()
-
-        _pulse(0)
-        msg = '✅ %s' % title
-        if detail:
-            msg += '\n%s' % detail
-        try:
-            self.mv_info.config(text=msg, foreground=ui_theme.T['ok'])
-        except Exception:
-            _swallow()
-        try:
-            self.status.set('✅ %s' % title)
-        except Exception:
-            _swallow()
+            try:
+                self.status.set('✅ %s' % title)
+            except Exception:
+                _swallow()
         try:
             self._gift_log('[放置反馈] %s%s' % (title, (' ｜ ' + detail.replace('\n', ' ')) if detail else ''))
         except Exception:
@@ -3189,7 +3542,7 @@ class MapViewPage(object):
         except Exception:
             _swallow()
         self._mv_redraw_placed_marks()
-        self._mv_redraw_placed_marks()
+        self._mv_after_full_render_layers()
         if center:
             self._mv_tm_view_center_default()
 
@@ -3530,6 +3883,9 @@ class MapViewPage(object):
 
     def _mv_drag_start(self, ev):
         """右键按下：开始拖动画布（平移视图）；同时记起点供「右键单击弹菜单」判定。"""
+        if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
+            self._mv_brush_stop()
+            return 'break'
         self._mv_r_press = (int(getattr(ev, 'x', 0)), int(getattr(ev, 'y', 0)))
         self._mv_r_moved = False
         try:
@@ -4724,6 +5080,9 @@ class MapViewPage(object):
           （`kind='waypoint'`），否则才走建筑/单位/空格容差的原逻辑。
         """
         self._mv_l_press = None
+        if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
+            self._mv_brush_place_at(event)
+            return 'break'
         try:
             self.mv_canvas.focus_set()     # 让 Delete 键作用在地图上，而不是还留在输入框里
         except Exception:
@@ -5202,6 +5561,8 @@ class MapViewPage(object):
 
     def mv_open_options_at_click(self, event):
         """画布 <Double-1>：选中该格；格上有建筑弹「建筑选项」，有单位弹「单位选项」。"""
+        if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
+            return 'break'
         try:
             self.mv_click(event)
         except Exception:

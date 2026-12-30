@@ -1105,35 +1105,48 @@ class GiftPage(object):
         if fail:
             messagebox.showwarning('部分没删掉', '\n'.join(fail[:8]))
 
-    def mv_putunit(self):
-        """地图页：把选中类型的单位**克隆放置**到点选的格子（同类型克隆，U2 已验收）。"""
+    def mv_putunit(self, cell=None, quiet=False):
+        """地图页：把选中类型的单位放置到格子（默认选中格；cell 指定落点，quiet 静默不弹窗并返回 bool）。"""
+        self._last_place_warnings = []
         if not self.doc:
-            messagebox.showwarning('提示', '请先打开一个存档')
-            return
+            if not quiet:
+                messagebox.showwarning('提示', '请先打开一个存档')
+            return False
         st = self.mv_state
-        sel = st.get('sel')
+        sel = (cell[0], cell[1]) if cell else st.get('sel')
         if not sel:
-            messagebox.showwarning('提示', '请先在地图/网格上点选一个格子')
-            return
+            if not quiet:
+                messagebox.showwarning('提示', '请先在地图/网格上点选一个格子')
+            return False
+        sel = (int(sel[0]), int(sel[1]))
         if not self._mv_check_visible(sel, '放置'):
-            return
-        if not self._mv_check_ovl(sel, '放置'):
-            return
-        tname = self._picked_place_type('unit')
+            return False
+        if quiet:
+            # 连刷静默模式：有挡路覆盖物直接跳过，绝不弹模态框打断连续操作
+            try:
+                _o = self.doc.cell_ovl_blocked(sel[0], sel[1],
+                                               ini_path=self._mv_rules_path(), map_path=st.get('path'))
+            except Exception:
+                _o = None
+            if _o:
+                return False
+        elif not self._mv_check_ovl(sel, '放置'):
+            return False
+        tname = self._picked_place_type('unit', quiet=quiet)
         if not tname:
-            return
+            return False
         house = self._picked_house('mv_u_house')
         _vl = self.mv_u_vet.get() if hasattr(self, 'mv_u_vet') else UNIT_VET_INHERIT
         vet = _VET_BY_LABEL.get(_vl)
         _nudge = bool(getattr(self, 'mv_u_nudge', None) and self.mv_u_nudge.get())
-        # ★2026-10-18 新增：目标格被建筑/单位占着 ⇒ 主动**挪到最近的空地**（玩家要求）
-        #   引擎的占用口径 = 建筑记录 + 地基（`cell_taken`），跟格表 +0xF8 不是一回事。
         _tree = None
         try:
             taken = self.doc.cell_taken(sel[0], sel[1])
             _tree = self.doc.terrain_at(sel[0], sel[1])
         except Exception:
             taken = False
+        if taken and quiet:
+            return False
         _why = ('格 (%d,%d) 上长着一棵 %s（地形对象，飞机/步兵都过不去）'
                 % (sel[0], sel[1], _tree['type'])) if _tree else \
                ('格 (%d,%d) 已被建筑/单位占用' % (sel[0], sel[1]))
@@ -1145,12 +1158,12 @@ class GiftPage(object):
                 near = None
             if not near:
                 messagebox.showwarning('放置单位', '%s，附近 8 格内也没找到空地。' % _why)
-                return
+                return False
             if not messagebox.askyesno(
                     '放置单位',
                     '%s（引擎会把它挤掉或直接销毁）。\n\n'
                     '改放到最近的空地 (%d,%d) 吗？' % (_why, near[0], near[1])):
-                return
+                return False
             sel = (near[0], near[1])
             st['sel'] = sel
             self.mv_render()
@@ -1166,8 +1179,6 @@ class GiftPage(object):
                 _has = True
             info = None
             # ★2026-12-30 源码级「纯直写」（零骨架克隆、零学习模板）优先：
-            #   玩家实测（DIRECT_SYNTH_V3 / HTK 上车 / 重载）全绿；彻底避开 SLAV 未挂层导致的
-            #   「0 张全局指针表拒绝写入」与非空闲骨架继承问题。结构特殊不支持时回退旧路径。
             if self.doc.can_synth_unit(tname):
                 try:
                     info = self.doc.add_unit_by_synth(tname, sel[0], sel[1], house=house,
@@ -1177,8 +1188,6 @@ class GiftPage(object):
                     info = None
                     self._gift_log('[源码直写回退] %s: %s（改用原路径）' % (tname, _se))
             if info is None and not _has:
-                # ★2026-12-27 源码级「类型参数直写」（替代原「模板库 → 参考存档 → 硬克隆」与弹窗）：
-                #   机体参数取自本档 UnitTypeClass，脚手架仍由 add_unit_by_clone 搭。
                 info = self.doc.add_unit_by_rules(tname, sel[0], sel[1], house=house,
                                                   veterancy=vet, auto_nudge=_nudge)
                 self.status.set('已用「类型参数直写」放置 %s @(%d,%d)（伴随类 %s）'
@@ -1188,9 +1197,12 @@ class GiftPage(object):
                                                   house=house, veterancy=vet,
                                                   auto_nudge=_nudge)
         except Exception as e:
+            if quiet:
+                self._gift_log('[放置单位失败(静默)] %s @%s: %s' % (tname, sel, e))
+                return False
             self.status.set('放置单位失败')
             messagebox.showerror('放置单位失败', str(e))
-            return
+            return False
         self._mv_invalidate_entities_cache(bld=False)
         # 实际落点：发生自动挪位时以挪后的坐标为准（地图标记/选中框/居中都要落在真位置上）
         _cell = info.get('cell')
@@ -1220,26 +1232,40 @@ class GiftPage(object):
         # ★2026-12-30 玩家反馈「放置单位时没有实时出来图像，也没有提示放置成功，不能让玩家盲操」：
         #   不再走全量 TMP 重渲（慢且旧代码漏清 udata），直接在地图上画出实时绿圈标记牌 + 闪圈，
         #   并把「✅ 放置成功：型号 @ (x,y)」写到信息栏与底部状态栏。
+        # ★2026-12-30 方案 A：优先在地图上直接贴出真模型贴图（VXL/SHP + 所属方换色 + 影子），
+        #   无素材的型号才退回大绿圈型号牌；连刷 quiet 模式不覆盖连刷状态栏。
+        _facing = int(info.get('facing') or 0) & 0xFFFF
+        _spr_ok = False
+        try:
+            _spr_ok = bool(self._mv_show_placed_sprite(
+                _ax, _ay, tname, house=info.get('house') or house or '',
+                facing=_facing, kind='unit'))
+        except Exception:
+            _spr_ok = False
+        self._last_place_warnings = list(_w)
         _pos_txt = '(%d,%d)' % (_ax, _ay)
         if (_ax, _ay) != (int(sel[0]), int(sel[1])):
             _pos_txt += '（原选 (%d,%d) 已自动挪此）' % (int(sel[0]), int(sel[1]))
-        _detail = ('已在地图上实时标出（绿色闪圈处），可继续放置。修改在内存中（未落盘），'
+        _vis_txt = ('已在地图上贴出真模型（绿闪圈处）' if _spr_ok
+                    else '已在地图上实时标出（绿色闪圈处）')
+        _detail = ('%s，可继续放置。修改在内存中（未落盘），'
                    '完成后点左上角「原地保存」或「另存为…」落盘。\n'
-                   '方式：%s%s｜等级 %s｜移动 %s｜地形 %s｜要看完整贴图可点「重绘」'
-                   % (_how_lbl, _hc, info.get('veterancy_name') or '默认',
+                   '方式：%s%s｜等级 %s｜移动 %s｜地形 %s'
+                   % (_vis_txt, _how_lbl, _hc, info.get('veterancy_name') or '默认',
                       info.get('loco') or '未定', _terr))
         if _w:
             _detail += '\n⚠ ' + '；'.join(_w[:3])
         self._mv_announce_place(
             _ax, _ay,
             '放置成功：%s @ %s（所属方 %s）' % (tname, _pos_txt, _h),
-            detail=_detail, label=tname, kind='unit')
+            detail=_detail, label=tname, kind='unit',
+            sprite_ok=_spr_ok, from_brush=quiet)
         self.update_idletasks()
         # ★★§251：落点不是平地时**必须明确告警** —— 实测在斜坡/悬崖/引桥格上放单位，
         #   打掉它会弹框崩溃，而且它还会"有目标"到处飞（引擎认为站位不合法、一直想挪走）。
         #   这个坑藏了 6 轮测试，因为斜坡格是"可通行"的，老的地形校验一路绿灯。
         _nudge = info.get('cell_nudge')
-        if _nudge:
+        if _nudge and not quiet:
             messagebox.showwarning(
                 '落点已自动挪到平地',
                 '你要放的是 (%d,%d)，但那格**不是平地**（%s）。\n\n'
@@ -1251,7 +1277,7 @@ class GiftPage(object):
         # ★★§252：默认**不再自动挪位**（玩家原话「我指定是平地，你选的地方反而更危险」）。
         #   所以"不是平地"这件事必须在这里明确弹出来，否则用户以为一切正常。
         #   （下方原结尾的通用 status.set 会覆盖「放置成功」提示，已移除，统一由 _mv_announce_place 显示。）
-        elif any('不是平地' in _x for _x in _w):
+        elif (not quiet) and any('不是平地' in _x for _x in _w):
             messagebox.showwarning(
                 '落点不是平地（已按你的指定原样落位）',
                 '你指定的 (%d,%d) **不是平地**：\n%s\n\n'
@@ -1263,7 +1289,7 @@ class GiftPage(object):
         # ★§215：骨架不是"空闲"状态时明确告警 —— 实测这种骨架会让新单位继承
         #   "已部署/任务中"（趴在地上，或空中却不能移动、空血不死）。打分已优先挑空闲的，
         #   这里只是兜底（万一整份档都没有空闲的同类）。
-        if info.get('scaffold_idle') is False:
+        if (not quiet) and info.get('scaffold_idle') is False:
             messagebox.showwarning(
                 '骨架状态不理想',
                 '这次用的骨架（%s）**不是空闲状态**（+0x10C/+0x11C/+0x120 有非 0 值）。\n\n'
@@ -1276,6 +1302,7 @@ class GiftPage(object):
         #   不再弹另存为对话框（便于像地编一样连续放置）；修改保留在当前内存存档里，
         #   由玩家最后统一按左上角「原地保存」或「另存为…」落盘。
         #   状态栏与信息栏的「✅ 放置成功」已由上方 _mv_announce_place 设置，不再覆盖。
+        return True
 
     def mv_place(self):
         """地图页：在点选的格子里放一栋建筑。
@@ -1419,14 +1446,22 @@ class GiftPage(object):
         if '未写它的建筑清单' in (info.get('note') or ''):
             _tips.append('该阵营本档还没建筑 ⇒ 它的建筑清单没写，引擎可能把耗电算到玩家头上')
         self._gift_log('[直接放好] %s @(%d,%d)：%s' % (tname, sel[0], sel[1], info))
+        _bspr = False
+        try:
+            _bspr = bool(self._mv_show_placed_sprite(
+                int(sel[0]), int(sel[1]), tname, house=house or '',
+                facing=0, kind='building'))
+        except Exception:
+            _bspr = False
         self._mv_announce_place(
             int(sel[0]), int(sel[1]),
             '放置成功：建筑 %s @ (%d,%d)（所属方 %s）'
             % (tname, int(sel[0]), int(sel[1]), info.get('house_name') or house or '?'),
-            detail='已在地图上实时标出（绿圈处），可继续放置。修改在内存中（未落盘），'
-                   '完成后点左上角「原地保存」或「另存为…」落盘。\n'
+            detail=('已在地图上贴出真建筑模型，可继续放置。' if _bspr else
+                    '已在地图上实时标出（绿圈处），可继续放置。')
+                   + '修改在内存中（未落盘），完成后点左上角「原地保存」或「另存为…」落盘。\n'
                    + '\n'.join('· ' + _t for _t in _tips[:4]),
-            label=tname, kind='bld')
+            label=tname, kind='bld', sprite_ok=_bspr)
 
     def _mv_sel_bld(self):
         """选中格上的建筑 dict + 它在建筑组里的序号；失败返回 (None, None, 原因)。"""

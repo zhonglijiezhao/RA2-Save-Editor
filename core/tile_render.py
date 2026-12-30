@@ -1447,6 +1447,326 @@ def _terrain_registry(vfs):
     return rules
 
 
+def collect_entity_items(vfs, tdef, mp, units=None, buildings=None, pal_unit=None,
+                         terrain=None, lv0=0, use_level=True, decl_size=(0, 0), tick=None):
+    """收集单位/建筑的绘制图层 → (ent_items, unit_fallback, bld_fallback, counters)。
+
+    从 render_true_map 原样提取（2026-12-30）：全量渲染与「放置后增量贴单件」共用
+    同一份锚点、朝向、附属层（BibShape/ActiveAnim/TurretAnim）与所属方调色板逻辑。
+    """
+    import time as _time
+    terrain = terrain if terrain is not None else (mp.get('terrain') or {})
+    W, H = decl_size or (0, 0)
+    if tick is None:
+        _yc = [0]
+
+        def _tick():
+            _yc[0] += 1
+            if _yc[0] >= 32:
+                _yc[0] = 0
+                _time.sleep(0)
+    else:
+        _tick = tick
+
+    def _cell_lv(rx, ry):
+        rec = terrain.get((rx, ry))
+        if rec is not None:
+            return int(rec[2] or 0) if use_level else 0
+        return lv0 if (W and H) else 0
+
+    ent_items = []
+    unit_fallback = []
+    bld_fallback = []
+    n_units = n_blds = n_baux = n_btur_vxl = 0
+    art_e = _vfs_ini(vfs, 'artmd.ini')
+    rules_e = _vfs_ini(vfs, 'rulesmd.ini')
+    pal_house_cache = {}
+
+    def _pal_of(house):
+        key = str(house or '').strip().lower()
+        if key in pal_house_cache:
+            return pal_house_cache[key]
+        ramp = house_color_ramp(rules_e, key)
+        p = remap_pal(pal_unit, ramp) if ramp else pal_unit
+        pal_house_cache[key] = p
+        return p
+
+    def _yn(v):
+        return str(v or '').strip().lower() in ('yes', 'true', '1')
+
+    plan_cache = {}
+
+    # 建筑附加 SHP 部件（2026-12-26 修「巨炮/防空炮只显示底座 + 好多建筑显示不全」）：
+    #   · `BibShape=`（art）：地基垫，画在主体之前（同画布，同锚点）
+    #   · `ActiveAnim` / `Two` / `Three` / `Four`（art）：常态运作层动画（如
+    #     GATECH_A 雷达、NARADR_A 旋转天线、GAREFNL1..4 灯、YAPOWR_A/B 电球）
+    #   · `IdleAnim`（art）：空闲层（未开工/空闲时的那一层，如 YAPOWR_C）
+    #   · `TurretAnim`（rules 段）：炮塔。`TurretAnimIsVoxel=yes` 是体素模型
+    #     （GTGCANTUR/FLAKTUR.vxl，不在 SHP 管线里 ⇒ 记 btur_vxl 跳过），
+    #     否则按 SHP 第 0 帧叠上（SHP 炮塔的多向帧从 0 起）
+    #   · 这批动画 SHP 与原版建筑主体**同一画布尺寸**（逐类型核过：GATECH
+    #     346×300、GAREFN 210×196、GAWEAP 266×224、YAPOWR 174×142…）⇒
+    #     直接同锚点叠画；`ActiveAnimZAdjust/YSort` 只影响 z 深度、不改 2D 位置
+    #     （全部 186 处非零偏移里 X/Y 没有一个非零）
+    #   · 找不到 SHP / 变体名不存在（如 ActiveAnimDamaged）静默跳过
+    _BANIM_KEYS = ('activeanim', 'activeanimtwo', 'activeanimthree', 'activeanimfour',
+                   'idleanim', 'turretanim')
+    # ★2026-12-26（玩家：坦克碉堡未显示）：`NATBNK.SHP` 6 帧全是空帧（138×126 无
+    #   任何像素）—— 碉堡的墙/带黄黑条纹的平台全写在 SpecialAnim 系列
+    #   （`SpecialAnim=NATBNK_A` 下沿 + `SpecialAnimTwo=NATBNK_B` 平台；A2/B2 无文件）。
+    #   ⇒ 主体全空帧的 building 用 SpecialAnim 层当静态外观（正常建筑不画，
+    #   免得把光棱塔充能态之类的 SpecialAnim 当成常态层）。
+    _BSPECIAL_KEYS = ('specialanim', 'specialanimtwo', 'specialanimthree',
+                      'specialanimfour')
+
+    def _building_parts(asec, rsec):
+        """建筑附加部件 → `{'bib','anims','specials','turret_vxl','barrel_vxl',...}`。"""
+        def _name(k):
+            return str(asec.get(k) or rsec.get(k) or '').strip()
+
+        # ★Ares 文档（Alternate Theater Art For BuildingTypes）：「BuildingTypes
+        #   whose artmd.ini entry has NewTheater=yes ⇒ 其 SHP 文件名第 2 字母按
+        #   剧场替换」—— 名下的动画 SHP 一并适用（回收站 YAGRND 带冰＝雪地版：
+        #   ActiveAnim 的 `YAGRND_D` 段 `Image=YAGRND_B`，而 `[YAGRND_B]` 段自身
+        #   没写 NewTheater ⇒ 之前没换字母，直接取了 `YAGRND_B.SHP`（雪地原版，
+        #   带冰柱）；按建筑段 NewTheater 强制替换 → YNGRND_B(无) → YGGRND_B（通用）✓）。
+        nt = _yn(asec.get('newtheater')) or _yn(rsec.get('newtheater'))
+
+        def _load(nm):
+            if not nm:
+                return None
+            asec_a = art_e.get(nm.lower()) or {}
+            sect = asec_a
+            if nt and not _yn(asec_a.get('newtheater')):
+                sect = dict(asec_a)
+                sect['newtheater'] = 'yes'
+            s = _sprite_of(vfs, tdef, asec_a.get('image') or nm, sect)
+            return s if (s and s.get('frames')) else None
+
+        out = {'bib': _load(_name('bibshape')), 'anims': [], 'specials': [],
+               'turret_vxl': '', 'barrel_vxl': '', 'turret_dx': 0, 'turret_dy': 0}
+        for k in _BANIM_KEYS:
+            nm = _name(k)
+            if not nm:
+                continue
+            if k == 'turretanim' and _yn(asec.get('turretanimisvoxel')
+                                         or rsec.get('turretanimisvoxel')):
+                # 体素炮塔：名 → VXL 管线；位置锚 = 同主体锚点 + rules/art 的
+                # `TurretAnimX/Y`（像素；GTGCAN = 3,28，地编 building.rs 同口径）
+                out['turret_vxl'] = nm
+                for dsrc in (rsec, asec):
+                    try:
+                        if dsrc.get('turretanimx') is not None and not out['turret_dx']:
+                            out['turret_dx'] = int(float(dsrc.get('turretanimx')))
+                        if dsrc.get('turretanimy') is not None and not out['turret_dy']:
+                            out['turret_dy'] = int(float(dsrc.get('turretanimy')))
+                    except (TypeError, ValueError):
+                        _swallow()
+                # ★体素炮管（GTGCANBARL，巨炮「无炮管」缺的这层）：vera20k
+                #   `building_voxel_pair_names`：TurretAnim 名第 4 位之后含 `TUR`
+                #   ⇒ 炮管名 = 该 `TUR` 前的串 + `BARL`（GTGCANTUR → GTGCANBARL）；
+                #   名字无 TUR 时用 `BarrelAnimIsVoxel` 的 `VoxelBarrelFile`/Image。
+                tn = nm.upper()
+                i_tur = tn.find('TUR', 4)
+                barl = (tn[:i_tur] + 'BARL') if i_tur >= 0 else ''
+                if not barl and _yn(rsec.get('barrelanimisvoxel')
+                                    or asec.get('barrelanimisvoxel')):
+                    barl = str(rsec.get('voxelbarrelfile') or asec.get('voxelbarrelfile')
+                               or asec.get('image') or rsec.get('image') or '').strip().upper()
+                if barl and vfs.read(barl.lower() + '.vxl') is not None:
+                    out['barrel_vxl'] = barl
+                continue
+            s = _load(nm)
+            if s:
+                out['anims'].append((k, s))
+        seen_special = set()
+        for k in _BSPECIAL_KEYS:
+            s = _load(_name(k))
+            if s and id(s) not in seen_special:
+                # natbnk_a2/b2 的 art 段 image 都指回 NATBNK_A/B（同一张 SHP）
+                # ⇒ 按 sprite 对象去重，免得同一层叠两遍虚增 baux
+                seen_special.add(id(s))
+                out['specials'].append((k, s))
+        return out
+
+    def _plan(tname, cls):
+        """→ `(shp, kind, layout)` 或 None（无 SHP / 体素单位）。按 (类型, 类) 缓存。"""
+        k = (str(tname or '').upper(), cls)
+        if k in plan_cache:
+            return plan_cache[k]
+        tl = str(tname or '').strip().lower()
+        asec = art_e.get(tl) or {}
+        rsec = rules_e.get(tl) or {}
+        img = (asec.get('image') or rsec.get('image') or str(tname or '')).strip()
+        res = None
+        if img:
+            # ★art 配置一律取**图像名对应段**（`art_e[img]`）：类型名≠Image 的
+            #   建筑（ATESLA→GAPRIS、TESLA→NATSLA）的 ActiveAnim / TurretAnim /
+            #   BibShape / NewTheater 都写在 image 段（`[GAPRIS]`）—— 只看类型名段
+            #   会全丢（光棱塔「无头」＝ ActiveAnim GAPRIS_B 没加载）。
+            #   载具 `Voxel=yes` 同理（APOC→MTNK）。
+            isec = art_e.get(img.lower()) or asec
+            if cls == 'vehicle' and (_yn(asec.get('voxel')) or _yn(isec.get('voxel'))):
+                off = _turret_offset_of(rsec, asec, isec)
+                res = (None, 'vxl', {'img': img, 'turret': _yn(rsec.get('turret')),
+                                     'turret_offset': off})
+            else:
+                # ★建筑主体走 gamemd building_shp_names（NewTheater 不 gate）；
+                #   单位/步兵维持 _sprite_of（NewTheater 才换字母）。
+                if cls == 'building':
+                    shp = _building_body_sprite(vfs, tdef, img, isec)
+                else:
+                    shp = _sprite_of(vfs, tdef, img, isec)
+                if shp and shp.get('frames'):
+                    if cls == 'infantry':
+                        res = (shp, 'infantry', None)
+                    elif cls == 'vehicle':
+                        res = (shp, 'vehicle', _unit_layout(isec))
+                    else:
+                        res = (shp, 'building', _building_parts(isec, rsec))
+        plan_cache[k] = res
+        return res
+
+    def _put(rx, ry, tname, cls, house, facing, fb):
+        nonlocal n_units, n_blds, n_baux, n_btur_vxl
+        pl = _plan(tname, cls)
+        if not pl:
+            fb.append((rx, ry))
+            return
+        shp, kind, layout = pl
+        if kind == 'vxl':
+            import vxl_render as _vr
+            step = _vr.facing_step16(facing)
+            sp = _vxl_vehicle_sprite(vfs, layout.get('img'), step,
+                                     bool(layout.get('turret')),
+                                     int(layout.get('turret_offset') or 0))
+            if sp is None:
+                fb.append((rx, ry))
+                return
+            lv = _cell_lv(rx, ry)
+            ax = (TILE_W // 2) * (rx - ry)
+            ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
+            epal = _pal_of(house)
+            eshp, efr = _vxl_entity_of(sp)
+            ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
+            n_units += 1
+            return
+        fr = _entity_frames(kind, layout, shp, facing)
+        if fr is None and kind == 'building' and layout and layout.get('specials'):
+            # ★主体 SHP 全空帧（坦克碉堡 NATBNK）：静帧外观 = SpecialAnim 层
+            fr = (0, None, None)
+        if fr is None:
+            fb.append((rx, ry))
+            return
+        _f, body, shadow = fr
+        lv = _cell_lv(rx, ry)
+        ax = (TILE_W // 2) * (rx - ry)
+        ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
+        # ★2026-12-26(3)：建筑锚点 = BuildingClass::Render_Coord = PositionCoord −
+        #   (128,128) lepton（ra2-decomp building.cpp:161-164）→ 像素比「格菱形中心」
+        #   **高 15px（HEIGHT_STEP）**；单位/overlay/树是格中心（不动）。
+        #   推导：Coord_To_Pixel(lepton) = (30*(lx-ly), 15*(lx+ly))/256，而 tile 画布
+        #   的格菱形中心 = P + (0,15)（eg. 1×1 建筑 Center_Coord 的 P 与菱形中心差
+        #   (0,15)；2×2 center_xy = loc + 128 与 foundation 几何中心一致，验出 C=P+(0,15)）。
+        #   ⇒ Render_Coord 的 lepton 比格中心少 (128,128)，只把像素 y 抬 15px。
+        #   之前把建筑也按菱形中心画 ⇒ 整体低 15px（尤里心控塔压围墙的成因）。
+        if kind == 'building':
+            ay -= HEIGHT_STEP
+        epal = _pal_of(house)
+        if kind == 'building' and layout:
+            bib = layout.get('bib')
+            if bib:
+                bfr = bib['frames'][0] if bib['frames'] else None
+                if bfr:
+                    ent_items.append((rx + ry, rx, ax, ay, bib, bfr, None, epal))
+                    n_baux += 1
+        if body is not None:
+            ent_items.append((rx + ry, rx, ax, ay, shp, body, shadow, epal))
+        if kind == 'building' and layout:
+            for _bk, eshp in (layout.get('anims') or ()):
+                efr = eshp['frames'][0] if eshp['frames'] else None
+                if efr:
+                    ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
+                    n_baux += 1
+            if body is None:
+                # 主体全空帧 ⇒ SpecialAnim 层当静态外观（NATBNK_A 下沿 + _B 平台）
+                for _sk, eshp in (layout.get('specials') or ()):
+                    efr = eshp['frames'][0] if eshp['frames'] else None
+                    if efr:
+                        ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
+                        n_baux += 1
+            tv = layout.get('turret_vxl')
+            if tv:
+                # 体素炮塔 + 体素炮管（GTGCANBARL）先按 depth 合成一张再叠
+                # （同一 TurretAnimX/Y 偏移，避免「巨炮无炮管」/ 层间遮挡错）
+                layers = []
+                tsp = _vxl_turret_sprite(vfs, tv, 0)
+                if tsp is not None:
+                    layers.append((tsp, 0.0, 0.0))
+                bv = layout.get('barrel_vxl')
+                if bv:
+                    bsp = _vxl_turret_sprite(vfs, bv, 0)
+                    if bsp is not None:
+                        layers.append((bsp, 0.0, 0.0))
+                if layers:
+                    gsp = layers[0][0] if len(layers) == 1 else _vxl_merge_layers(layers)
+                    if gsp is not None:
+                        tshp, tfr = _vxl_entity_of(gsp)
+                        tfr['x'] += int(layout.get('turret_dx') or 0)
+                        tfr['y'] += int(layout.get('turret_dy') or 0)
+                        ent_items.append((rx + ry, rx, ax, ay, tshp, tfr, None, epal))
+                        n_btur_vxl += 1
+        if cls == 'building':
+            n_blds += 1
+        else:
+            n_units += 1
+
+    for it in (units or ()):              # dict 或 (x, y, type, house[, class[, facing]])
+        _tick()
+        if isinstance(it, dict):
+            rx, ry = it.get('x'), it.get('y')
+            tname = it.get('type')
+            house = it.get('house')
+            cls = str(it.get('class') or '').strip().lower()
+            facing = it.get('facing') or 0
+        else:
+            t = tuple(it) + ('',) * max(0, 6 - len(it))
+            rx, ry, tname, house = t[0], t[1], t[2], t[3]
+            cls = str(t[4] or '').strip().lower()
+            facing = t[5] or 0
+        if rx is None or ry is None or not tname:
+            continue
+        rx, ry = int(rx), int(ry)
+        if cls not in ('infantry', 'vehicle'):
+            cat = str((rules_e.get(str(tname).strip().lower()) or {})
+                      .get('category', '')).strip().lower()
+            cls = 'infantry' if cat == 'soldier' else 'vehicle'
+        try:
+            facing = int(facing) & 0xFFFF
+        except (TypeError, ValueError):
+            facing = 0
+        _put(rx, ry, tname, cls, house, facing, unit_fallback)
+
+    for it in (buildings or ()):          # dict 或 (x, y, type, house)
+        _tick()
+        if isinstance(it, dict):
+            rx, ry, tname, house = (it.get('x'), it.get('y'),
+                                    it.get('type'), it.get('house'))
+        else:
+            t = tuple(it) + ('',) * max(0, 4 - len(it))
+            rx, ry, tname, house = t[0], t[1], t[2], t[3]
+        if rx is None or ry is None or not tname:
+            continue
+        _put(int(rx), int(ry), tname, 'building', house, 0, bld_fallback)
+
+
+    ent_items.sort(key=lambda e: (e[0], e[1]))
+    return (ent_items, unit_fallback, bld_fallback,
+            (n_units, n_blds, n_baux, n_btur_vxl))
+
+
+
+
 def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                     mp=None, use_level=True, overlays=None, terrain_objs=None,
                     draw_overlays=True, draw_trees=True,
@@ -1702,293 +2022,15 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
     #   （与 overlay / 树同一公式）。调色板 = 单位盘 + 所属方 16..31 色带
     #   （`house_color_ramp`）；影子帧 = 本体 + 总帧数//2（两倍帧结构）。
     # 绘制序与地形一致：`rx+ry` 升序、同排 `rx` 升序（等距遮挡）。
-    ent_items = []           # (sum, rx, ax, ay, shp, body, shadow, pal)
-    unit_fallback = []       # 没有可用 SHP（VXL 载具/无素材）或帧解不出的单位
+    ent_items = []
+    unit_fallback = []
     bld_fallback = []
     n_units = n_blds = n_baux = n_btur_vxl = 0
     if draw_entities and (units or buildings):
-        art_e = _vfs_ini(vfs, 'artmd.ini')
-        rules_e = _vfs_ini(vfs, 'rulesmd.ini')
-        pal_house_cache = {}
-
-        def _pal_of(house):
-            key = str(house or '').strip().lower()
-            if key in pal_house_cache:
-                return pal_house_cache[key]
-            ramp = house_color_ramp(rules_e, key)
-            p = remap_pal(pal_unit, ramp) if ramp else pal_unit
-            pal_house_cache[key] = p
-            return p
-
-        def _yn(v):
-            return str(v or '').strip().lower() in ('yes', 'true', '1')
-
-        plan_cache = {}
-
-        # 建筑附加 SHP 部件（2026-12-26 修「巨炮/防空炮只显示底座 + 好多建筑显示不全」）：
-        #   · `BibShape=`（art）：地基垫，画在主体之前（同画布，同锚点）
-        #   · `ActiveAnim` / `Two` / `Three` / `Four`（art）：常态运作层动画（如
-        #     GATECH_A 雷达、NARADR_A 旋转天线、GAREFNL1..4 灯、YAPOWR_A/B 电球）
-        #   · `IdleAnim`（art）：空闲层（未开工/空闲时的那一层，如 YAPOWR_C）
-        #   · `TurretAnim`（rules 段）：炮塔。`TurretAnimIsVoxel=yes` 是体素模型
-        #     （GTGCANTUR/FLAKTUR.vxl，不在 SHP 管线里 ⇒ 记 btur_vxl 跳过），
-        #     否则按 SHP 第 0 帧叠上（SHP 炮塔的多向帧从 0 起）
-        #   · 这批动画 SHP 与原版建筑主体**同一画布尺寸**（逐类型核过：GATECH
-        #     346×300、GAREFN 210×196、GAWEAP 266×224、YAPOWR 174×142…）⇒
-        #     直接同锚点叠画；`ActiveAnimZAdjust/YSort` 只影响 z 深度、不改 2D 位置
-        #     （全部 186 处非零偏移里 X/Y 没有一个非零）
-        #   · 找不到 SHP / 变体名不存在（如 ActiveAnimDamaged）静默跳过
-        _BANIM_KEYS = ('activeanim', 'activeanimtwo', 'activeanimthree', 'activeanimfour',
-                       'idleanim', 'turretanim')
-        # ★2026-12-26（玩家：坦克碉堡未显示）：`NATBNK.SHP` 6 帧全是空帧（138×126 无
-        #   任何像素）—— 碉堡的墙/带黄黑条纹的平台全写在 SpecialAnim 系列
-        #   （`SpecialAnim=NATBNK_A` 下沿 + `SpecialAnimTwo=NATBNK_B` 平台；A2/B2 无文件）。
-        #   ⇒ 主体全空帧的 building 用 SpecialAnim 层当静态外观（正常建筑不画，
-        #   免得把光棱塔充能态之类的 SpecialAnim 当成常态层）。
-        _BSPECIAL_KEYS = ('specialanim', 'specialanimtwo', 'specialanimthree',
-                          'specialanimfour')
-
-        def _building_parts(asec, rsec):
-            """建筑附加部件 → `{'bib','anims','specials','turret_vxl','barrel_vxl',...}`。"""
-            def _name(k):
-                return str(asec.get(k) or rsec.get(k) or '').strip()
-
-            # ★Ares 文档（Alternate Theater Art For BuildingTypes）：「BuildingTypes
-            #   whose artmd.ini entry has NewTheater=yes ⇒ 其 SHP 文件名第 2 字母按
-            #   剧场替换」—— 名下的动画 SHP 一并适用（回收站 YAGRND 带冰＝雪地版：
-            #   ActiveAnim 的 `YAGRND_D` 段 `Image=YAGRND_B`，而 `[YAGRND_B]` 段自身
-            #   没写 NewTheater ⇒ 之前没换字母，直接取了 `YAGRND_B.SHP`（雪地原版，
-            #   带冰柱）；按建筑段 NewTheater 强制替换 → YNGRND_B(无) → YGGRND_B（通用）✓）。
-            nt = _yn(asec.get('newtheater')) or _yn(rsec.get('newtheater'))
-
-            def _load(nm):
-                if not nm:
-                    return None
-                asec_a = art_e.get(nm.lower()) or {}
-                sect = asec_a
-                if nt and not _yn(asec_a.get('newtheater')):
-                    sect = dict(asec_a)
-                    sect['newtheater'] = 'yes'
-                s = _sprite_of(vfs, tdef, asec_a.get('image') or nm, sect)
-                return s if (s and s.get('frames')) else None
-
-            out = {'bib': _load(_name('bibshape')), 'anims': [], 'specials': [],
-                   'turret_vxl': '', 'barrel_vxl': '', 'turret_dx': 0, 'turret_dy': 0}
-            for k in _BANIM_KEYS:
-                nm = _name(k)
-                if not nm:
-                    continue
-                if k == 'turretanim' and _yn(asec.get('turretanimisvoxel')
-                                             or rsec.get('turretanimisvoxel')):
-                    # 体素炮塔：名 → VXL 管线；位置锚 = 同主体锚点 + rules/art 的
-                    # `TurretAnimX/Y`（像素；GTGCAN = 3,28，地编 building.rs 同口径）
-                    out['turret_vxl'] = nm
-                    for dsrc in (rsec, asec):
-                        try:
-                            if dsrc.get('turretanimx') is not None and not out['turret_dx']:
-                                out['turret_dx'] = int(float(dsrc.get('turretanimx')))
-                            if dsrc.get('turretanimy') is not None and not out['turret_dy']:
-                                out['turret_dy'] = int(float(dsrc.get('turretanimy')))
-                        except (TypeError, ValueError):
-                            _swallow()
-                    # ★体素炮管（GTGCANBARL，巨炮「无炮管」缺的这层）：vera20k
-                    #   `building_voxel_pair_names`：TurretAnim 名第 4 位之后含 `TUR`
-                    #   ⇒ 炮管名 = 该 `TUR` 前的串 + `BARL`（GTGCANTUR → GTGCANBARL）；
-                    #   名字无 TUR 时用 `BarrelAnimIsVoxel` 的 `VoxelBarrelFile`/Image。
-                    tn = nm.upper()
-                    i_tur = tn.find('TUR', 4)
-                    barl = (tn[:i_tur] + 'BARL') if i_tur >= 0 else ''
-                    if not barl and _yn(rsec.get('barrelanimisvoxel')
-                                        or asec.get('barrelanimisvoxel')):
-                        barl = str(rsec.get('voxelbarrelfile') or asec.get('voxelbarrelfile')
-                                   or asec.get('image') or rsec.get('image') or '').strip().upper()
-                    if barl and vfs.read(barl.lower() + '.vxl') is not None:
-                        out['barrel_vxl'] = barl
-                    continue
-                s = _load(nm)
-                if s:
-                    out['anims'].append((k, s))
-            seen_special = set()
-            for k in _BSPECIAL_KEYS:
-                s = _load(_name(k))
-                if s and id(s) not in seen_special:
-                    # natbnk_a2/b2 的 art 段 image 都指回 NATBNK_A/B（同一张 SHP）
-                    # ⇒ 按 sprite 对象去重，免得同一层叠两遍虚增 baux
-                    seen_special.add(id(s))
-                    out['specials'].append((k, s))
-            return out
-
-        def _plan(tname, cls):
-            """→ `(shp, kind, layout)` 或 None（无 SHP / 体素单位）。按 (类型, 类) 缓存。"""
-            k = (str(tname or '').upper(), cls)
-            if k in plan_cache:
-                return plan_cache[k]
-            tl = str(tname or '').strip().lower()
-            asec = art_e.get(tl) or {}
-            rsec = rules_e.get(tl) or {}
-            img = (asec.get('image') or rsec.get('image') or str(tname or '')).strip()
-            res = None
-            if img:
-                # ★art 配置一律取**图像名对应段**（`art_e[img]`）：类型名≠Image 的
-                #   建筑（ATESLA→GAPRIS、TESLA→NATSLA）的 ActiveAnim / TurretAnim /
-                #   BibShape / NewTheater 都写在 image 段（`[GAPRIS]`）—— 只看类型名段
-                #   会全丢（光棱塔「无头」＝ ActiveAnim GAPRIS_B 没加载）。
-                #   载具 `Voxel=yes` 同理（APOC→MTNK）。
-                isec = art_e.get(img.lower()) or asec
-                if cls == 'vehicle' and (_yn(asec.get('voxel')) or _yn(isec.get('voxel'))):
-                    off = _turret_offset_of(rsec, asec, isec)
-                    res = (None, 'vxl', {'img': img, 'turret': _yn(rsec.get('turret')),
-                                         'turret_offset': off})
-                else:
-                    # ★建筑主体走 gamemd building_shp_names（NewTheater 不 gate）；
-                    #   单位/步兵维持 _sprite_of（NewTheater 才换字母）。
-                    if cls == 'building':
-                        shp = _building_body_sprite(vfs, tdef, img, isec)
-                    else:
-                        shp = _sprite_of(vfs, tdef, img, isec)
-                    if shp and shp.get('frames'):
-                        if cls == 'infantry':
-                            res = (shp, 'infantry', None)
-                        elif cls == 'vehicle':
-                            res = (shp, 'vehicle', _unit_layout(isec))
-                        else:
-                            res = (shp, 'building', _building_parts(isec, rsec))
-            plan_cache[k] = res
-            return res
-
-        def _put(rx, ry, tname, cls, house, facing, fb):
-            nonlocal n_units, n_blds, n_baux, n_btur_vxl
-            pl = _plan(tname, cls)
-            if not pl:
-                fb.append((rx, ry))
-                return
-            shp, kind, layout = pl
-            if kind == 'vxl':
-                import vxl_render as _vr
-                step = _vr.facing_step16(facing)
-                sp = _vxl_vehicle_sprite(vfs, layout.get('img'), step,
-                                         bool(layout.get('turret')),
-                                         int(layout.get('turret_offset') or 0))
-                if sp is None:
-                    fb.append((rx, ry))
-                    return
-                lv = _cell_lv(rx, ry)
-                ax = (TILE_W // 2) * (rx - ry)
-                ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
-                epal = _pal_of(house)
-                eshp, efr = _vxl_entity_of(sp)
-                ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
-                n_units += 1
-                return
-            fr = _entity_frames(kind, layout, shp, facing)
-            if fr is None and kind == 'building' and layout and layout.get('specials'):
-                # ★主体 SHP 全空帧（坦克碉堡 NATBNK）：静帧外观 = SpecialAnim 层
-                fr = (0, None, None)
-            if fr is None:
-                fb.append((rx, ry))
-                return
-            _f, body, shadow = fr
-            lv = _cell_lv(rx, ry)
-            ax = (TILE_W // 2) * (rx - ry)
-            ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
-            # ★2026-12-26(3)：建筑锚点 = BuildingClass::Render_Coord = PositionCoord −
-            #   (128,128) lepton（ra2-decomp building.cpp:161-164）→ 像素比「格菱形中心」
-            #   **高 15px（HEIGHT_STEP）**；单位/overlay/树是格中心（不动）。
-            #   推导：Coord_To_Pixel(lepton) = (30*(lx-ly), 15*(lx+ly))/256，而 tile 画布
-            #   的格菱形中心 = P + (0,15)（eg. 1×1 建筑 Center_Coord 的 P 与菱形中心差
-            #   (0,15)；2×2 center_xy = loc + 128 与 foundation 几何中心一致，验出 C=P+(0,15)）。
-            #   ⇒ Render_Coord 的 lepton 比格中心少 (128,128)，只把像素 y 抬 15px。
-            #   之前把建筑也按菱形中心画 ⇒ 整体低 15px（尤里心控塔压围墙的成因）。
-            if kind == 'building':
-                ay -= HEIGHT_STEP
-            epal = _pal_of(house)
-            if kind == 'building' and layout:
-                bib = layout.get('bib')
-                if bib:
-                    bfr = bib['frames'][0] if bib['frames'] else None
-                    if bfr:
-                        ent_items.append((rx + ry, rx, ax, ay, bib, bfr, None, epal))
-                        n_baux += 1
-            if body is not None:
-                ent_items.append((rx + ry, rx, ax, ay, shp, body, shadow, epal))
-            if kind == 'building' and layout:
-                for _bk, eshp in (layout.get('anims') or ()):
-                    efr = eshp['frames'][0] if eshp['frames'] else None
-                    if efr:
-                        ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
-                        n_baux += 1
-                if body is None:
-                    # 主体全空帧 ⇒ SpecialAnim 层当静态外观（NATBNK_A 下沿 + _B 平台）
-                    for _sk, eshp in (layout.get('specials') or ()):
-                        efr = eshp['frames'][0] if eshp['frames'] else None
-                        if efr:
-                            ent_items.append((rx + ry, rx, ax, ay, eshp, efr, None, epal))
-                            n_baux += 1
-                tv = layout.get('turret_vxl')
-                if tv:
-                    # 体素炮塔 + 体素炮管（GTGCANBARL）先按 depth 合成一张再叠
-                    # （同一 TurretAnimX/Y 偏移，避免「巨炮无炮管」/ 层间遮挡错）
-                    layers = []
-                    tsp = _vxl_turret_sprite(vfs, tv, 0)
-                    if tsp is not None:
-                        layers.append((tsp, 0.0, 0.0))
-                    bv = layout.get('barrel_vxl')
-                    if bv:
-                        bsp = _vxl_turret_sprite(vfs, bv, 0)
-                        if bsp is not None:
-                            layers.append((bsp, 0.0, 0.0))
-                    if layers:
-                        gsp = layers[0][0] if len(layers) == 1 else _vxl_merge_layers(layers)
-                        if gsp is not None:
-                            tshp, tfr = _vxl_entity_of(gsp)
-                            tfr['x'] += int(layout.get('turret_dx') or 0)
-                            tfr['y'] += int(layout.get('turret_dy') or 0)
-                            ent_items.append((rx + ry, rx, ax, ay, tshp, tfr, None, epal))
-                            n_btur_vxl += 1
-            if cls == 'building':
-                n_blds += 1
-            else:
-                n_units += 1
-
-        for it in (units or ()):              # dict 或 (x, y, type, house[, class[, facing]])
-            _tick()
-            if isinstance(it, dict):
-                rx, ry = it.get('x'), it.get('y')
-                tname = it.get('type')
-                house = it.get('house')
-                cls = str(it.get('class') or '').strip().lower()
-                facing = it.get('facing') or 0
-            else:
-                t = tuple(it) + ('',) * max(0, 6 - len(it))
-                rx, ry, tname, house = t[0], t[1], t[2], t[3]
-                cls = str(t[4] or '').strip().lower()
-                facing = t[5] or 0
-            if rx is None or ry is None or not tname:
-                continue
-            rx, ry = int(rx), int(ry)
-            if cls not in ('infantry', 'vehicle'):
-                cat = str((rules_e.get(str(tname).strip().lower()) or {})
-                          .get('category', '')).strip().lower()
-                cls = 'infantry' if cat == 'soldier' else 'vehicle'
-            try:
-                facing = int(facing) & 0xFFFF
-            except (TypeError, ValueError):
-                facing = 0
-            _put(rx, ry, tname, cls, house, facing, unit_fallback)
-
-        for it in (buildings or ()):          # dict 或 (x, y, type, house)
-            _tick()
-            if isinstance(it, dict):
-                rx, ry, tname, house = (it.get('x'), it.get('y'),
-                                        it.get('type'), it.get('house'))
-            else:
-                t = tuple(it) + ('',) * max(0, 4 - len(it))
-                rx, ry, tname, house = t[0], t[1], t[2], t[3]
-            if rx is None or ry is None or not tname:
-                continue
-            _put(int(rx), int(ry), tname, 'building', house, 0, bld_fallback)
-
-        ent_items.sort(key=lambda e: (e[0], e[1]))
+        (ent_items, unit_fallback, bld_fallback,
+         (n_units, n_blds, n_baux, n_btur_vxl)) = collect_entity_items(
+            vfs, tdef, mp, units=units, buildings=buildings, pal_unit=pal_unit,
+            terrain=terrain, lv0=lv0, use_level=use_level, decl_size=(W, H), tick=_tick)
 
     def _rect_of(x0, y0, fr):
         return (x0, y0, x0 + fr['w'], y0 + fr['h'])
@@ -2086,3 +2128,109 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             'missing': [k for k, v in tmp_cache.items() if v is None][:10],
             'offset': (min_x, min_y), 'px': (w * scale, h * scale)}
     return w * scale, h * scale, buf, meta
+
+
+def encode_rgba_png(w, h, rgba):
+    """纯标准库把 RGBA 字节流编码成 PNG（Tk PhotoImage 原生支持 alpha 混合）。"""
+    import zlib
+    import struct
+    stride = w * 4
+    raw = bytearray((stride + 1) * h)
+    mv = memoryview(rgba)
+    for y in range(h):
+        o = y * (stride + 1)
+        raw[o] = 0
+        raw[o + 1:o + 1 + stride] = mv[y * stride:(y + 1) * stride]
+
+    def _ck(tag, data):
+        return (struct.pack('>I', len(data)) + tag + data
+                + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff))
+
+    ihdr = struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)
+    return (b'\x89PNG\r\n\x1a\n' + _ck(b'IHDR', ihdr)
+            + _ck(b'IDAT', zlib.compress(bytes(raw), 3)) + _ck(b'IEND', b''))
+
+
+def entity_sprite_image(vfs, tdef, mp, row, kind='unit', terrain=None, lv0=0,
+                        use_level=True, decl_size=(0, 0), alpha_scale=1.0):
+    """单个单位/建筑 → {'png', 'x0', 'y0', 'ax', 'ay', 'w', 'h'} 或 None。
+
+    `x0, y0` 是贴图左上角在 render_true_map 世界像素坐标系中的位置（与 meta['offset']
+    同基准，不含 zoom）；画布左上角坐标 = ((x0 - offset[0])*zoom, (y0 - offset[1])*zoom)。
+    影子画成半透明黑（alpha≈110），本体 RGBA 全不透明；alpha_scale<1 时整体半透明
+    （供连刷 ghost 鼠标跟随预览用）。
+    """
+    row = dict(row)
+    pal_unit = None
+    _pr = vfs.read(tdef.get('unit_pal') or '')
+    if _pr:
+        pal_unit = parse_pal(_pr)
+    if pal_unit is None:
+        _pr = vfs.read(tdef.get('iso_pal') or '')
+        if _pr:
+            pal_unit = parse_pal(_pr)
+    if kind == 'building':
+        items, fb, _bf, _c = collect_entity_items(
+            vfs, tdef, mp, units=None, buildings=[row], terrain=terrain,
+            lv0=lv0, use_level=use_level, decl_size=decl_size, pal_unit=pal_unit)
+    else:
+        items, _uf, _bf, _c = collect_entity_items(
+            vfs, tdef, mp, units=[row], buildings=None, terrain=terrain,
+            lv0=lv0, use_level=use_level, decl_size=decl_size, pal_unit=pal_unit)
+    if not items:
+        return None
+    rx0, ry0 = int(row.get('x') or 0), int(row.get('y') or 0)
+    boxes = []
+    for _s, _rx, ax, ay, shp, body, shadow, _pal in items:
+        for fr in (shadow, body):
+            if fr and fr.get('w') and fr.get('h'):
+                boxes.append((ax + fr['x'] - shp['w'] // 2, ay + fr['y'] - shp['h'] // 2,
+                              ax + fr['x'] - shp['w'] // 2 + fr['w'],
+                              ay + fr['y'] - shp['h'] // 2 + fr['h']))
+    if not boxes:
+        return None
+    bx0 = min(b[0] for b in boxes)
+    by0 = min(b[1] for b in boxes)
+    bx1 = max(b[2] for b in boxes)
+    by1 = max(b[3] for b in boxes)
+    bw, bh = bx1 - bx0, by1 - by0
+    if bw <= 0 or bh <= 0 or bw > 2048 or bh > 2048:
+        return None
+    rgba = bytearray(bw * bh * 4)
+    a_body = max(0, min(255, int(round(255 * alpha_scale))))
+    a_shad = max(0, min(255, int(round(110 * alpha_scale))))
+    for _s, _rx, ax, ay, shp, body, shadow, pal in items:
+        if shadow:
+            x0 = ax + shadow['x'] - shp['w'] // 2 - bx0
+            y0 = ay + shadow['y'] - shp['h'] // 2 - by0
+            for j, i, _rgb in _frame_mask_runs(shadow):
+                yy = y0 + j
+                if yy < 0 or yy >= bh:
+                    continue
+                for px in range(i, i + len(_rgb) // 3):
+                    if 0 <= px < bw:
+                        o = (yy * bw + px) * 4
+                        if rgba[o + 3] == 0:
+                            rgba[o] = rgba[o + 1] = rgba[o + 2] = 0
+                            rgba[o + 3] = a_shad
+        if body:
+            x0 = ax + body['x'] - shp['w'] // 2 - bx0
+            y0 = ay + body['y'] - shp['h'] // 2 - by0
+            for j, i, rgb in _frame_runs(body, pal):
+                yy = y0 + j
+                if yy < 0 or yy >= bh:
+                    continue
+                rgb_mv = memoryview(rgb)
+                for k in range(len(rgb) // 3):
+                    xx = x0 + i + k
+                    if 0 <= xx < bw:
+                        o = (yy * bw + xx) * 4
+                        rgba[o:o + 3] = rgb_mv[k * 3:k * 3 + 3]
+                        rgba[o + 3] = a_body
+    terrain_map = terrain if terrain is not None else (mp.get('terrain') or {})
+    rec = terrain_map.get((rx0, ry0))
+    lv = int(rec[2] or 0) if (rec and use_level) else (0 if rec else (lv0 if (decl_size[0] and decl_size[1]) else 0))
+    _ax = (TILE_W // 2) * (rx0 - ry0)
+    _ay = (TILE_H // 2) * (rx0 + ry0) + TILE_H - HEIGHT_STEP * lv
+    return {'png': encode_rgba_png(bw, bh, rgba), 'x0': bx0, 'y0': by0,
+            'ax': _ax, 'ay': _ay, 'w': bw, 'h': bh}
