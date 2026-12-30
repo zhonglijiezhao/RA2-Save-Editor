@@ -3034,7 +3034,7 @@ class MapViewPage(object):
                                kind='building' if kind == 'bld' else 'unit', alpha=0.62)
         except Exception:
             _swallow()
-        how = '直接落成（即时显示模型）' if kind == 'bld' else ''
+        how = '引擎原生建造（模型完整，进游戏读档约 1 秒生成）' if kind == 'bld' else ''
         tip = ('已粘到鼠标上：移动地图鼠标出现 %s 预览，单击或双击地面放置（可连续放），'
                '右键或按 Esc 收回鼠标。%s' % (tname, ('方式：' + how) if how else ''))
         self.status.set(tip)
@@ -3193,7 +3193,7 @@ class MapViewPage(object):
         ok_put = False
         try:
             if is_bld:
-                ok_put = bool(self.mv_place(cell=(int(x), int(y)), quiet=True, force_direct=True))
+                ok_put = bool(self.mv_place(cell=(int(x), int(y)), quiet=True, engine_build=True))
             else:
                 ok_put = bool(self.mv_putunit(cell=(int(x), int(y)), quiet=True))
         except Exception as e:

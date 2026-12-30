@@ -14891,7 +14891,7 @@ class SaveDoc(object):
 
     def place_building_by_trigger(self, type_name, cx, cy, house=None,
                                   ev_type=13, ev_arg=1, name=None, ev_size=None,
-                                  register=None):
+                                  register=None, persistence=0):
         """**用「触发法」让引擎自己造一栋建筑**（2026-10-17 玩家定案的主用法）。
 
         玩家实测的两个好处：
@@ -14943,7 +14943,7 @@ class SaveDoc(object):
             register = True          # ★2026-10-17 T6：登记表就是"武装"开关 —— 一律登记
         r = self.create_trigger(nm, ev_type, ev_arg, 125, 0, owner=house,
                                 ac_name=t, ac_waypoint=wp, ev_size=ev_size,
-                                pieces=True, register=register)
+                                pieces=True, register=register, persistence=persistence)
         out = dict(r)
         out.update({'mode': '触发法', 'waypoint': wp, 'cell': (cx, cy),
                     'type': t, 'house': house, 'ev_size': ev_size,
