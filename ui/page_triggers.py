@@ -128,6 +128,10 @@ class TriggersPage(object):
         menu.add_command(label='局部变量…', command=self.local_var_editor)
         menu.add_command(label='局部变量配方…', command=self.local_var_wizard)
         menu.add_command(label='修复缺组件触发…', command=self.repair_runtime_dialog)
+        # ★2026-12-31：引擎读档直接读三张标签登记表（LogicTags/MapTags/HouseTags），
+        #   不按事件重算 ⇒ 新写触发缺登记（事件 8 没进 LogicTags）就永不触发。
+        menu.add_command(label='修复标签登记表（触发不生效）…',
+                         command=self.repair_registry_dialog)
         menu.add_command(label='改造选中触发的动作…', command=self.retarget_dialog)
         mb['menu'] = menu
         mb.pack(side='left', padx=(6, 0))
@@ -653,6 +657,62 @@ class TriggersPage(object):
     # ★2026-10-28 删：这里原本有一份 128 行的 `repair_runtime_dialog` 和一份 `_repair_verdict`，
     #   与下面（原 882 行起）的版本**逐字重复 / 逻辑被取代**，属于编辑时的复制粘贴残留。
     #   同名后定义会覆盖前定义，前一份从来没被执行过 —— 直接删掉，只留下面这一份。
+    def repair_registry_dialog(self):
+        """体检并修复「标签启动登记表」（LogicTags / MapTags / HouseTags）—— 2026-12-31。
+
+        引擎读档时**直接读这三张表**（saveload.cpp Load_Misc_Values），不按事件重算：
+        标签没进对应表 ⇒ 引擎不轮询它 ⇒ 事件满足也不触发（新写「8 任何事件」触发
+        缺 LogicTags 登记的典型症状）。这里按各触发当前事件分类位自动补齐。"""
+        if not self.doc:
+            messagebox.showwarning('提示', '请先打开一个存档')
+            return
+        try:
+            aud = self.doc.tag_registry_audit()
+        except Exception as e:
+            messagebox.showerror('出错', '体检失败：%s' % e, parent=self)
+            return
+        miss = aud.get('missing') or []
+        if not miss:
+            messagebox.showinfo('诊断结果', '三张标签登记表（LogicTags / MapTags / HouseTags）'
+                                '与各触发的事件分类一致，没有缺登记。')
+            return
+        names = {'logic': 'LogicTags（每帧轮询）', 'map': 'MapTags（地图事件）',
+                 'house': 'HouseTags（所属方）'}
+        lines = ['　· %s（%s）：缺 %s' % (m['name'], m['sid'], names.get(m['where'], m['where']))
+                 for m in miss[:20]]
+        more = ('\n　…等共 %d 处' % len(miss)) if len(miss) > 20 else ''
+        if not messagebox.askyesno(
+                '修复标签登记表',
+                '发现 %d 处缺登记（引擎读档时直接读表、不按事件重算 ⇒ 缺登记的事件不会被轮询，'
+                '触发不生效）：\n\n%s%s\n\n按各触发当前事件自动补齐（只增不删，不改事件/行为）？'
+                % (len(miss), '\n'.join(lines), more), parent=self):
+            return
+        try:
+            r = self.doc.repair_tag_registries()
+        except Exception as e:
+            messagebox.showerror('出错', '修复失败：%s' % e, parent=self)
+            return
+        for fn in ('refresh_records', 'refresh_events', 'refresh_actions'):
+            try:
+                getattr(self, fn)()
+            except Exception:
+                _swallow()
+        fixed = r.get('fixed') or []
+        try:
+            self.status.set('标签登记表修复完成：%s（尚未保存，请另存/原地保存）'
+                            % ('；'.join('%s → %s' % (f['name'], '/'.join(f['where']))
+                                        for f in fixed) or '无'))
+        except Exception:
+            _swallow()
+        messagebox.showinfo(
+            '修复完成',
+            '已补登记 %d 条。\n%s%s' % (
+                len(fixed),
+                '\n'.join('%s（%s）：+%s' % (f['name'], f['sid'], '/'.join(f['where']))
+                          for f in fixed),
+                ('\n' + '\n'.join(r.get('notes') or [])) if r.get('notes') else ''),
+            parent=self)
+
     def repair_runtime_dialog(self):
         """诊断 / 修复「缺运行期组件（TagNode/CellTag）」的触发。
 

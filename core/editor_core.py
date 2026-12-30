@@ -113,6 +113,32 @@ ACTION_FLOAT_ARG_TYPES = frozenset((71, 72))              # Data.Float（`+164` 
 ACTION_VALUE2_TYPES = frozenset((129, 132))               # 附加数值 Value2 在 this+72 ⇒ 帧 obj+92
 VALUE2_FRAME_OFF = 92
 
+# ★★★ 2026-12-30（玩家截图：行为 40「调整玩家视野大小」参数只显示 3、且改不了 4 个值）：
+#   源码 `taction.h` 里 `TActionClass::TriggerRect` 是 `Rect`（`TRect<int>` → 4 个 int32：
+#   X, Y, Width, Height），位于 `this+52` ⇒ 帧 obj+72..87；`TAction_RESIZE_PLAYER_VIEW`
+#   直接 `Map.LocalRect = TriggerRect;`。`GetMode(40) == NEED_RECT`（全表唯一一个），
+#   地编的「拆分 / 左 上 宽 高」四格就是这 4 个 int32（样本 SAVE4582 01000000：
+#   (3, 106, 97, 90)，与地编截图一字不差）。
+#   ⚠ 以前只把 obj+72 当「单个 4 字节参数」读写 ⇒ 只看到/只能改 X，Y/宽/高 既看不到也改不了。
+ACTION_RECT_TYPES = frozenset((40,))
+RECT_FRAME_OFF = 72           # 帧 obj+72 = TriggerRect.X，其后 +4 Y / +8 Width / +12 Height
+RECT_FIELD_NAMES = ('左(X)', '上(Y)', '宽(W)', '高(H)')
+
+# ★★★ 2026-12-30：`NEED_TEXT` 的行为 11「文本触发事件」/ 103「计时器文本」——
+#   源码 `Text[32]`（`this+109` ⇒ 帧 obj+129..160）才是参数（CSF 标签名，如 `azsgt:a001`），
+#   `TAction_TEXT_TRIGGER` 直接 `StringTable::LoadString(Text)`；`+164` 恒 0。
+#   以前把 ptype 13 当「CSF 序号」读 +164 ⇒ 恒 0、显示成另一条文本、改了也无效。
+ACTION_TEXT_TYPES = frozenset((11, 103))
+TEXT_FRAME_OFF = 129          # Text[32] 起点（帧 obj+129），定长 32 字节、NUL 结尾
+TEXT_FRAME_SIZE = 32
+
+# ★★ 2026-12-30（源码 `taction.cpp` 各函数体 + 抽样存档实测 104：+0x44=小队键、+164=210 帧）：
+#   行为 104「闪烁作战小队」= `Team->Flash(Data.Value)` ⇒ **小队(+0x44) + 帧数(+164)**；
+#   行为 105「对话气泡」= `Team->Find_First_Of_Type()` + `Data.Value`（气泡帧号 1/2/3）
+#   ⇒ **小队(+0x44) + 帧号(+164)**。以前 104 按 ptype=7 只认小队（帧数被 _ac_payload 写 0），
+#   105 按 ptype=6 只改数值（小队字段 +0x44 永远选不了 ⇒ 引擎 Team==NULL 不显示气泡）。
+ACTION_TEAM_VALUE_TYPES = frozenset((104, 105))
+
 
 def action_arg_off(atype, v72=None, v164=None):
     """行为主参数相对**对象起点**的静态偏移 —— `+164`（`Data`）还是 `+72`（`TriggerRect`）。
@@ -573,6 +599,44 @@ TRIG_CELL_TEMPLATE = bytes.fromhex(
 # 「定时触发器激活登记表」在**空表**时的结构指纹：`[u32 0 字段][u32 14][u32 14][u32 0a]`
 #   （表 = `[u32 n][cell 键 × n]` 紧跟这段）⇒ 用它反推 count 位置 = 指纹起点 − 4 − 4n。
 TIMER_TABLE_TAIL = bytes.fromhex('00000000' '14000000' '14000000' '0a000000')
+# ★★★ 2026-12-31 源码核对（ra2-decomp `saveload.cpp` Save/Load_Misc_Values + `scenario.cpp` Fill_In_Data
+#   + `logic.cpp` LogicClass::AI + `house.cpp` HouseClass::AI + `tevent.cpp` Attaches_To）：
+#   引擎读档时**直接读三张标签登记表**（都是 `[u32 n][n × 标签运行实例(TagClass)自键]`），不按事件重算：
+#     · LogicTags  —— LogicClass::AI **每帧**遍历，逐个 Spring(TEVENT_TIME)   ← 一般启动
+#     · MapTags    —— 地图格子/区域事件（foot.cpp）                          ← 地图启动
+#     · HouseTags  —— 每 House 对象一份，HouseClass::AI 每 8 帧 Spring(TEVENT_ANY) ← 所属方启动
+#   进哪张表 = 标签主触发（沿 LinkedTo 链）的事件/行为 Attaches_To 位（tevent.cpp:485-600）：
+#     MAP=4 → MapTags；HOUSE=8 → HouseTags；GENERAL=0x10 → LogicTags；CELL/OBJECT 挂格子/对象，不进表。
+#   事件 8「任何事件」五位全有 ⇒ **三张表都进**（地编写入.sav 实测：自键出现 4 处 = 三表 + 自身 +16）。
+#   ★旧代码把 LogicTags 误当成「定时触发器挂接表」（还靠 ticks>0 猜），且在两表同尺寸时会随机
+#     选到 MapTags —— 新建的「8 任何事件」触发只进了 MapTags、没进 LogicTags ⇒ 引擎不轮询 ⇒
+#     永不触发（2026-12-31 玩家「存档编辑器写入此触发无效」根因）。
+EVENT_ATTACH_CELL = 0x01      # 挂格子（Map[cell].Attach_Tag）
+EVENT_ATTACH_OBJECT = 0x02    # 挂对象（建筑/单位 .Tag）
+EVENT_ATTACH_MAP = 0x04       # → MapTags
+EVENT_ATTACH_HOUSE = 0x08     # → HouseTags
+EVENT_ATTACH_GENERAL = 0x10   # → LogicTags（每帧轮询）
+
+
+def _build_event_attach_bits():
+    """事件编号 → 启动方式位（源码 tevent.cpp `Attaches_To(TEventType)` 逐条抄录）。"""
+    out = {}
+    groups = (
+        ((25, 26, 24, 1, 8, 4, 0, 31, 53, 54, 59), EVENT_ATTACH_CELL),
+        ((41, 42, 43, 38, 39, 40, 2, 1, 4, 7, 48, 29, 6, 44, 8, 0, 33, 34, 35, 49),
+         EVENT_ATTACH_OBJECT),
+        ((24, 8), EVENT_ATTACH_MAP),
+        ((30, 18, 32, 19, 20, 21, 22, 17, 10, 15, 9, 16, 11, 5, 12, 52, 3, 8, 55, 56,
+          57, 58), EVENT_ATTACH_HOUSE),
+        ((47, 13, 51, 27, 28, 36, 37, 14, 8, 45, 46, 23, 50, 60, 61), EVENT_ATTACH_GENERAL),
+    )
+    for evs, bit in groups:
+        for ev in evs:
+            out[ev] = out.get(ev, 0) | bit
+    return out
+
+
+EVENT_ATTACH_BITS = _build_event_attach_bits()
 NODE_TRIGKEY_OFF = 56        # TagNode → 触发实例键
 NODE_TICKS_OFF = 80          # TagNode → 等待帧数（秒 × LOGIC_FPS）
 NODE_FLAG_OFF = 88           # TagNode → 启用状态（最低位 1=启用 / 0=禁用）
@@ -1178,7 +1242,8 @@ class SaveDoc(object):
         self._actions = None             # 行为表缓存
         self._ticks = None               # 「流逝时间」帧数块缓存
         self._celltags = None            # CellTag 节点缓存
-        self._ctimerlist = None          # 「定时触发器挂接表」定位缓存
+        self._ctimerlist = None          # 「定时触发器挂接表」定位缓存（旧单表接口）
+        self._tagtables = None           # ★2026-12-31：LogicTags / MapTags 表定位缓存
         self._blds = None                # 建筑对象缓存（2026-10-15）
         # ★本次会话里由**我们注入**的建筑键（2026-10-17，P1「N27 弹框」定案）：
         #   克隆模板绝不能取这些记录 —— 它们本身是"异类型 + 我们的补丁"的产物，
@@ -2258,6 +2323,7 @@ class SaveDoc(object):
         self._tagrecs = None
         self._tagpairs_memo = self._tagpersist_memo = None     # ★2026-10-28：跟着标签记录一起废
         self._ctimerlist = None
+        self._tagtables = None
         self._navmemo = None
         # ★§256：挂接总览 / House 块也按偏移缓存，插入后必须作废
         self._attov = None
@@ -2884,11 +2950,23 @@ class SaveDoc(object):
         #   以前这里只对 ptype 3/6/31 改读 +164，于是「99 播放音效在…」的音效号、
         #   「30 造成伤害」的数值、「2 所属方」的归属……在界面上全显示成 0。
         _tag_key, _tag_sid = 0, None
+        _rect, _text = None, ''
         if kind == 'action':
             try:
                 _v72 = struct.unpack_from('<I', self.plain, o['obj'] + OBJ_ARG_OFF)[0]
                 _v164 = struct.unpack_from('<I', self.plain, o['obj'] + ACT_VAR_OFF)[0]
-                if action_arg_off(t) == ACT_VAR_OFF:
+                if t in ACTION_RECT_TYPES:
+                    # ★2026-12-30：行为 40 的 TriggerRect 4×int32（左/上/宽/高）
+                    _rect = tuple(struct.unpack_from('<4i', self.plain,
+                                                     o['obj'] + RECT_FRAME_OFF))
+                    v = _rect[0]
+                elif t in ACTION_TEXT_TYPES:
+                    # ★2026-12-30：行为 11/103 的参数是 Text[32]（CSF 标签名）
+                    _text = (bytes(self.plain[o['obj'] + TEXT_FRAME_OFF:
+                                               o['obj'] + TEXT_FRAME_OFF + TEXT_FRAME_SIZE])
+                             .split(b'\x00')[0].decode('ascii', 'ignore').strip())
+                    v = 0
+                elif action_arg_off(t) == ACT_VAR_OFF:
                     v = _v164
                 if t in ACTION_FLOAT_ARG_TYPES:
                     v = struct.unpack_from('<f', self.plain, o['obj'] + ACT_VAR_OFF)[0]
@@ -2917,10 +2995,18 @@ class SaveDoc(object):
         _v2 = (struct.unpack_from('<i', self.plain, o['obj'] + VALUE2_FRAME_OFF)[0]
                if (kind == 'action' and t in ACTION_VALUE2_TYPES and
                    o['obj'] + VALUE2_FRAME_OFF + 4 <= len(self.plain)) else 0)
+        if kind == 'action' and t in ACTION_RECT_TYPES and _rect is not None:
+            _argt = '左 %d 上 %d 宽 %d 高 %d' % _rect
+        elif kind == 'action' and t in ACTION_TEXT_TYPES:
+            _argt = _text or '（未填 CSF 文本标签）'
+        elif isinstance(v, float):
+            _argt = str(v)
+        else:
+            _argt = self._arg_text(pt, _tag_key if _tag_key else v)
         return {'off': o['off'], 'obj': o['obj'], 'type': t, 'arg': v, 'arg_raw': raw,
                 'name': nm, 'ptype': pt, 'tech_name': tn, 'value2': _v2,
-                'arg_text': (str(v) if isinstance(v, float)
-                             else self._arg_text(pt, _tag_key if _tag_key else v)),
+                'rect': _rect, 'text': _text,
+                'arg_text': _argt,
                 'tag_key': _tag_key, 'tag': _tag_sid,
                 'key': o.get('key'),
                 'owner': None, 'map_type': None, 'map_arg': None}
@@ -4536,6 +4622,15 @@ class SaveDoc(object):
                 except Exception:
                     _swallow()
             return str(v)
+        if ptype == 30:
+            # ★2026-12-30：ptype 30 = 路径点编号（17/18/59/63/64/65/66/101，存 +164）
+            try:
+                cc = (self.waypoints_save() or {}).get(int(v))
+                if cc:
+                    return '路径点 %s @%s' % (v, cc)
+            except Exception:
+                _swallow()
+            return '路径点 %s' % v
         if ptype == 38:
             # ★★§SOV31：标签型（`70 摧毁标签`）—— 参数是标签对象的**实例键**（+96），
             #   翻成「01000006 aaaa 1」。认不出就给键值，别硬猜。
@@ -4649,13 +4744,25 @@ class SaveDoc(object):
                 '⚠ 该触发缺少运行期节点（TagNode）——引擎不会执行它，'
                 '改事件类型/参数都不会生效。请到「触发」页用'
                 '「修复缺组件触发…」补齐后再改。')
+        # ★2026-12-31：事件类型/参数变了 ⇒ 按新事件的启动方式位同步三张标签登记表
+        #   （7 对象事件 → 13 流逝时间 要补进 LogicTags；8 → LogicTags/MapTags/HouseTags 全进）
+        try:
+            _m = self._instance_maps()
+            _ck = _m['cell_of_tag'].get(_m['tag_of_inst'].get(inst_off)) if inst_off else None
+            if _ck is not None:
+                _r = self.tag_registry_sync(sid=_m['sid'].get(inst_off), cell_key=_ck)
+                if _r.get('added') and not (getattr(self, 'time_sync_note', '') or ''):
+                    self.time_sync_note = ('标签登记表已同步：%s（按事件启动方式位）'
+                                           % '/'.join(_r['added']))
+        except Exception:
+            _swallow()
         ev['arg_text'] = self._arg_text(ev['ptype'], ev['arg'])
         self._revalidate_event(ev)          # 计时表登记等插字节操作后重定位一次
         self.pending_events[ev['off']] = (ev['type'], ev['arg'])
         return ev
 
     def set_action(self, ac, atype=None, arg=None, team=None, waypoint=None, trigger=None,
-                   tag=None, tech_name=None, value2=None):
+                   tag=None, tech_name=None, value2=None, rect=None, text=None):
         """改一条行为的类型 / 参数（**行为 80/107 还能改小队与路径点**）
 
         `ac` 需要带偏移，两种写法都认（§255 修正）：
@@ -4694,10 +4801,46 @@ class SaveDoc(object):
             ac['type'] = atype
             ac['name'] = action_name(atype)
             ac['ptype'] = action_ptype(atype)
+        _atype_now = ac.get('type', 0)
+        # ★★ 2026-12-30：行为 40 的 `TriggerRect`（4×int32 @obj+72）整体写入。
+        #   `rect=(X, Y, Width, Height)`（与源码 TRect<int> / 地编「左 上 宽 高」同序）。
+        if rect is not None:
+            if _atype_now not in ACTION_RECT_TYPES:
+                raise ValueError('只有行为 40「调整玩家视野大小」有矩形参数（当前类型 %s）'
+                                 % _atype_now)
+            _r = tuple(int(x) for x in rect)
+            if len(_r) != 4:
+                raise ValueError('rect 需要 4 个整数 (X, Y, Width, Height)')
+            _rel = RECT_FRAME_OFF - OBJ_TYPE_OFF
+            self.plain[off + _rel:off + _rel + 16] = struct.pack('<4i', *_r)
+            ac['rect'] = _r
+            ac['arg'] = _r[0]
+        # ★★ 2026-12-30：行为 11/103 的 `Text[32]`（CSF 标签名 @obj+129）整体写入。
+        if text is not None:
+            if _atype_now not in ACTION_TEXT_TYPES:
+                raise ValueError('只有行为 11「文本触发」/103「计时器文本」有文本参数（当前类型 %s）'
+                                 % _atype_now)
+            _tb = str(text).strip().encode('ascii', 'ignore')[:TEXT_FRAME_SIZE - 1]
+            _tb = _tb.ljust(TEXT_FRAME_SIZE, b'\x00')
+            _rel = TEXT_FRAME_OFF - OBJ_TYPE_OFF
+            self.plain[off + _rel:off + _rel + TEXT_FRAME_SIZE] = _tb
+            ac['text'] = _tb.split(b'\x00')[0].decode('ascii', 'ignore')
+            ac['arg'] = 0
         if arg is not None:
-            _atype_now = ac.get('type', 0)
             _rel = ACT_VAR_OFF - OBJ_TYPE_OFF
-            if _atype_now in ACTION_FLOAT_ARG_TYPES:
+            if _atype_now in ACTION_RECT_TYPES:
+                # 旧「单值」口径：只改 X（Y/宽/高 原样保留），绝不清 +164
+                if rect is None:
+                    _relr = RECT_FRAME_OFF - OBJ_TYPE_OFF
+                    self.plain[off + _relr:off + _relr + 4] = \
+                        struct.pack('<i', int(arg))
+                    _cur = tuple(struct.unpack_from('<4i', self.plain, off + _relr))
+                    ac['rect'] = _cur
+                    ac['arg'] = _cur[0]
+            elif _atype_now in ACTION_TEXT_TYPES:
+                # 文本型的参数是 Text[32]，+164 恒 0（别把数字写进去冒充参数）
+                ac['arg'] = 0
+            elif _atype_now in ACTION_FLOAT_ARG_TYPES:
                 # 71/72 源码参数为 Data.Float（`+164` 按 float 写），不能把 0.05 截成 int 0
                 fv = float(arg)
                 self.plain[off + _rel:off + _rel + 4] = struct.pack('<f', fv)
@@ -4768,9 +4911,15 @@ class SaveDoc(object):
         _pt = ac.get('ptype')
         if _pt is None:
             _pt = action_ptype(ac.get('type', 0))
-        ac['arg_text'] = (str(ac['arg']) if isinstance(ac.get('arg'), float)
-                          else self._arg_text(
-                              _pt, ac['tag_key'] if (_pt == 38 and ac.get('tag_key')) else ac['arg']))
+        if ac.get('type') in ACTION_RECT_TYPES:
+            _rr = ac.get('rect') or (ac.get('arg', 0), 0, 0, 0)
+            ac['arg_text'] = '左 %s 上 %s 宽 %s 高 %s' % tuple(_rr)
+        elif ac.get('type') in ACTION_TEXT_TYPES:
+            ac['arg_text'] = ac.get('text') or '（未填 CSF 文本标签）'
+        else:
+            ac['arg_text'] = (str(ac['arg']) if isinstance(ac.get('arg'), float)
+                              else self._arg_text(
+                                  _pt, ac['tag_key'] if (_pt == 38 and ac.get('tag_key')) else ac['arg']))
         # ★2026-11-17：清掉 `actions()` 缓存 —— `trigger_detail()` 走 `_actions_by_key()`
         #   读的是缓存里那份 dict，不清的话玩家改完界面还显示旧参数（"改了没反应"）。
         #   2026-12-30 补：上游 `_objects()` 的 `_objs` 也缓存了 `type/arg`，改类型后必须一起清，
@@ -5201,6 +5350,351 @@ class SaveDoc(object):
             'keys': best[2], 'expected': expected, 'n': best[1]}
         return self._ctimerlist
 
+    # ================= 标签启动登记表（LogicTags / MapTags / HouseTags）2026-12-31 =================
+    # 源码定案见常量区 EVENT_ATTACH_* 注释。旧 `celltag_timer_list()` 把 LogicTags 误当
+    # 「定时表」且会在 LogicTags/MapTags 同尺寸时随机选一张 —— 新建「8 任何事件」只进了
+    # MapTags、没进 LogicTags ⇒ 引擎不轮询 ⇒ 永不触发。这里改为按事件分类位维护三张表。
+    def event_attach_bits(self, etype):
+        """事件编号 → 启动方式位（源码 tevent.cpp Attaches_To）。"""
+        try:
+            return EVENT_ATTACH_BITS.get(int(etype), 0)
+        except Exception:
+            return 0
+
+    def trigger_attach_bits(self, sid):
+        """该触发（沿下级 linked 链）全部事件的启动方式位并集（TriggerTypeClass::Attaches_To）。"""
+        bits, cur, seen = 0, sid, set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            try:
+                for e in self.trigger_event_list(cur):
+                    bits |= EVENT_ATTACH_BITS.get(int(e.get('type') or 0), 0)
+            except Exception:
+                _swallow()
+            try:
+                cur = self.trigger_link_sid(cur)
+            except Exception:
+                cur = None
+        return bits
+
+    def _tag_table_cands(self):
+        """全档候选 `[n][n × 标签运行实例(TagClass)自键]` 表 → [(count_pos, n, [keys])]（升序）。"""
+        pl = self.plain
+        keys = {nd['x'] for nd in self.celltag_nodes()}
+        if not keys:
+            return []
+        cands, seen_cp = [], set()
+        for k in list(keys)[:80]:          # 限种子数（大任务档 500+ 键逐个 find 太慢）
+            pat = struct.pack('<I', k)
+            q = 0
+            while True:
+                o = pl.find(pat, q)
+                if o < 0:
+                    break
+                q = o + 1
+                e = o
+                while e + 4 <= len(pl) and struct.unpack_from('<I', pl, e)[0] in keys:
+                    e += 4
+                st = o
+                while st - 4 >= 0 and struct.unpack_from('<I', pl, st - 4)[0] in keys:
+                    st -= 4
+                n = (e - st) // 4
+                cp = st - 4
+                if cp < 0 or n < 1 or cp in seen_cp:
+                    continue
+                if struct.unpack_from('<I', pl, cp)[0] != n:
+                    continue
+                seen_cp.add(cp)
+                vals = [struct.unpack_from('<I', pl, st + 4 * j)[0] for j in range(n)]
+                cands.append((cp, n, vals))
+        cands.sort()
+        return cands
+
+    def tag_table_expected(self):
+        """{标签运行实例自键: 事件启动方式位}（按各存活触发的事件算；供定位打分 / 修复）。"""
+        m = self._instance_maps()
+        out = {}
+        for ikey in m['inst']:
+            sid = m['sid'].get(ikey)
+            if not sid:
+                continue
+            ck = m['cell_of_tag'].get(m['tag_of_inst'].get(ikey))
+            if ck is None:
+                continue
+            out[ck] = out.get(ck, 0) | self.trigger_attach_bits(sid)
+        return out
+
+    def tag_registry_tables(self):
+        """定位 LogicTags / MapTags 两张全局表 → {'logic': T|None, 'map': T|None}。
+        T = {'count_pos','list_pos','keys','n'}。两表在存档里紧邻（LogicTags 在前、MapTags 在后）。"""
+        pl = self.plain
+        n_pl = len(pl)
+        memo = getattr(self, '_tagtables', None)
+        if memo is not None and memo[0] == n_pl:
+            return memo[1]
+
+        def T(cp, n, vals):
+            return {'count_pos': cp, 'list_pos': cp + 4, 'keys': list(vals), 'n': n}
+        cands = self._tag_table_cands()
+        logic = mp = None
+        # ① 相邻对：[LogicTags][MapTags]
+        for i in range(len(cands) - 1):
+            cp1, n1, v1 = cands[i]
+            cp2, n2, v2 = cands[i + 1]
+            if cp2 == cp1 + 4 + 4 * n1:
+                logic, mp = T(cp1, n1, v1), T(cp2, n2, v2)
+                break
+        # ② 只有一个候选：按事件分类打分（该表更像 LogicTags 还是 MapTags）
+        if logic is None and mp is None and cands:
+            exp = self.tag_table_expected()
+            want_logic = {k for k, b in exp.items() if b & EVENT_ATTACH_GENERAL}
+            want_map = {k for k, b in exp.items() if b & EVENT_ATTACH_MAP}
+            best = None
+            for cp1, n1, v1 in cands:
+                s_l = len(set(v1) & want_logic)
+                s_m = len(set(v1) & want_map)
+                sc = (max(s_l, s_m), n1)
+                if best is None or sc > best[0]:
+                    best = (sc, cp1, n1, v1, s_l, s_m)
+            if best is not None:
+                _sc, cp1, n1, v1, s_l, s_m = best
+                if s_l >= s_m:
+                    logic = T(cp1, n1, v1)
+                else:
+                    mp = T(cp1, n1, v1)
+        # ③ 补齐另一张空表（源码顺序：LogicTags 表尾紧接 MapTags 计数）
+        if logic is not None and mp is None:
+            cp = logic['list_pos'] + 4 * logic['n']
+            if cp + 4 <= n_pl and struct.unpack_from('<I', pl, cp)[0] == 0:
+                mp = {'count_pos': cp, 'list_pos': cp + 4, 'keys': [], 'n': 0}
+        if mp is not None and logic is None:
+            cp = mp['count_pos'] - 4
+            if cp >= 0 and struct.unpack_from('<I', pl, cp)[0] == 0:
+                logic = {'count_pos': cp, 'list_pos': cp + 4, 'keys': [], 'n': 0}
+        # ④ 两表都空：指纹 [0][0][14][14][0a]（timer_table_slot 返回 MapTags 计数位置）
+        if logic is None and mp is None:
+            slot = self.timer_table_slot()
+            if slot is not None:
+                mp = {'count_pos': slot, 'list_pos': slot + 4, 'keys': [], 'n': 0}
+                if slot >= 4 and struct.unpack_from('<I', pl, slot - 4)[0] == 0:
+                    logic = {'count_pos': slot - 4, 'list_pos': slot, 'keys': [], 'n': 0}
+        res = {'logic': logic, 'map': mp}
+        self._tagtables = (n_pl, res)
+        return res
+
+    def _house_ranges(self):
+        """[(House 对象起点, 对象自键, 区间尾)]（按起点升序）。"""
+        pl = self.plain
+        objs, q = [], 0
+        while True:
+            i = pl.find(self.HOUSE_GUID, q)
+            if i < 0:
+                break
+            objs.append(i)
+            q = i + 1
+        objs.sort()
+        out = []
+        for k, st in enumerate(objs):
+            en = objs[k + 1] if k + 1 < len(objs) else len(pl)
+            out.append((st, int.from_bytes(pl[st + 16:st + 20], 'little'), en))
+        return out
+
+    def house_tags_tables(self):
+        """各 House 对象内的 HouseTags 表 → {house 名: T}（空表的 House 不出现）。"""
+        pl = self.plain
+        keys = {nd['x'] for nd in self.celltag_nodes()}
+        if not keys:
+            return {}
+        try:
+            hk = self.house_keys() or {}
+        except Exception:
+            hk = {}
+        key2name = {v: k for k, v in hk.items()}
+        out = {}
+        for st, hkey, en in self._house_ranges():
+            seg_len = en - st
+            if seg_len <= 8:
+                continue
+            o = 0
+            found = None
+            while o + 8 <= seg_len:
+                n = struct.unpack_from('<I', pl, st + o)[0]
+                if 1 <= n <= 64 and o + 4 + 4 * n <= seg_len:
+                    vals = [struct.unpack_from('<I', pl, st + o + 4 + 4 * j)[0]
+                            for j in range(n)]
+                    if all(v in keys for v in vals):
+                        found = (st + o, n, vals)
+                        break
+                o += 4
+            if found:
+                nm = key2name.get(hkey) or ('house@%d' % st)
+                out[nm] = {'count_pos': found[0], 'list_pos': found[0] + 4,
+                           'keys': found[2], 'n': found[1], 'house_off': st}
+        return out
+
+    def _after_insert(self, pos, size):
+        """在 pos 插入 size 字节后的簿记：pending 偏移平移 + 全部偏移缓存失效。"""
+        for store in (self.pending_events, self.pending_actions):
+            if store:
+                moved = {}
+                for k, v in store.items():
+                    moved[k + (size if k >= pos else 0)] = v
+                store.clear()
+                store.update(moved)
+        if self.pending_attach:
+            self.pending_attach = [(f + (size if f >= pos else 0), old)
+                                   for f, old in self.pending_attach]
+        self.invalidate_caches(rescan=False)
+
+    def _tag_table_add(self, tbl, cell_key):
+        """把 cell_key 追加进表 tbl（原地插 4 字节 + 计数+1 + 簿记）。返回是否改动。"""
+        if not tbl or cell_key is None:
+            return False
+        if cell_key in tbl['keys']:
+            return False
+        pl = self.plain
+        pos = tbl['list_pos'] + 4 * tbl['n']
+        cp = tbl['count_pos']
+        if pos > len(pl) or cp + 4 > len(pl):
+            return False
+        pl[pos:pos] = struct.pack('<I', cell_key)
+        pl[cp:cp + 4] = struct.pack('<I', tbl['n'] + 1)
+        self._after_insert(pos, 4)
+        return True
+
+    def tag_registry_sync(self, sid=None, cell_key=None, bits=None, house=None):
+        """按事件启动方式位把标签登记到 LogicTags / MapTags / HouseTags（缺哪补哪，只增不删）。
+
+        三种调用方式：`tag_registry_sync(sid=…)`（现算 bits 与 owner）、
+        或 `tag_registry_sync(cell_key=…, bits=…, house=…)`（新建触发时对象还没落地）。
+        返回 {'added': ['logic'|'map'|'house'…], 'notes': [...]}。
+        """
+        added, notes = [], []
+        if cell_key is None and sid is not None:
+            try:
+                cell_key = self.trigger_objects(sid).get('cell_key')
+            except Exception:
+                cell_key = None
+        if house is None and sid is not None:
+            try:
+                rec = self.trigger_rec(sid)
+                house = self.trigger_owner_name(rec) if rec is not None else None
+            except Exception:
+                house = None
+        if bits is None and sid is not None:
+            bits = self.trigger_attach_bits(sid)
+        bits = int(bits or 0)
+        if cell_key is None:
+            return {'added': added, 'notes': notes}
+        # LogicTags / MapTags：每次插入后重定位（表在插入点之后会漂移）
+        for _guard in range(4):
+            tabs = self.tag_registry_tables()
+            hit = False
+            for name, bit in (('logic', EVENT_ATTACH_GENERAL), ('map', EVENT_ATTACH_MAP)):
+                t = tabs.get(name)
+                if t is None or not (bits & bit) or cell_key in t['keys']:
+                    continue
+                if self._tag_table_add(t, cell_key):
+                    added.append(name)
+                    hit = True
+                    break
+            if not hit:
+                break
+        # HouseTags（每 House 一份；只支持已有非空表的 House）
+        if bits & EVENT_ATTACH_HOUSE and house:
+            try:
+                ht = self.house_tags_tables()
+                t = ht.get(house)
+                if t is not None:
+                    if cell_key not in t['keys'] and self._tag_table_add(t, cell_key):
+                        added.append('house')
+                else:
+                    notes.append('HouseTags(%s) 是空表/未定位 ⇒ 未登记（事件 8 靠 LogicTags 仍可触发）'
+                                 % house)
+            except Exception:
+                _swallow()
+        return {'added': added, 'notes': notes}
+
+    def tag_registry_audit(self):
+        """体检：按各标签的事件分类，列出三张表里缺登记 / 多登记的标签。
+        返回 {'missing': [{'cell_key','sid','name','where':['logic'|'map'|'house']}], 'extra': [...]}"""
+        exp = self.tag_table_expected()
+        tabs = self.tag_registry_tables()
+        try:
+            ht = self.house_tags_tables()
+        except Exception:
+            ht = {}
+        # 标签 → (sid, name, house)
+        m = self._instance_maps()
+        meta = {}
+        for ikey in m['inst']:
+            sid = m['sid'].get(ikey)
+            ck = m['cell_of_tag'].get(m['tag_of_inst'].get(ikey))
+            if not sid or ck is None:
+                continue
+            try:
+                rec = self.trigger_rec(sid)
+                nm = rec.name if rec is not None else ''
+                hs = self.trigger_owner_name(rec) if rec is not None else None
+            except Exception:
+                nm, hs = '', None
+            meta[ck] = (sid, nm, hs)
+        missing, extra = [], []
+        for ck, bits in exp.items():
+            sid, nm, hs = meta.get(ck, ('', '', None))
+            for name, bit in (('logic', EVENT_ATTACH_GENERAL), ('map', EVENT_ATTACH_MAP)):
+                t = tabs.get(name)
+                if t is None:
+                    continue
+                inside = ck in t['keys']
+                if (bits & bit) and not inside:
+                    missing.append({'cell_key': ck, 'sid': sid, 'name': nm, 'where': name})
+            if bits & EVENT_ATTACH_HOUSE and hs:
+                t = ht.get(hs)
+                if t is not None and ck not in t['keys']:
+                    missing.append({'cell_key': ck, 'sid': sid, 'name': nm, 'where': 'house'})
+        # 多登记：表里有的键，事件分类却不该进这张表
+        for name, bit in (('logic', EVENT_ATTACH_GENERAL), ('map', EVENT_ATTACH_MAP)):
+            t = tabs.get(name)
+            if t is None:
+                continue
+            for ck in t['keys']:
+                bits = exp.get(ck)
+                if bits is None:
+                    continue
+                if not (bits & bit):
+                    sid, nm, _hs = meta.get(ck, ('', '', None))
+                    extra.append({'cell_key': ck, 'sid': sid, 'name': nm, 'where': name})
+        return {'missing': missing, 'extra': extra}
+
+    def repair_tag_registries(self, dry=False):
+        """按事件分类把三张登记表里缺的标签键补齐（修复历史坏档：新触发不生效）。
+
+        只补不改事件/不删条目（多登记的留在原处一般无害）。`dry=True` 只体检不写。
+        返回 {'fixed': [...], 'missing': [...], 'notes': [...]}。"""
+        audit = self.tag_registry_audit()
+        missing = audit['missing']
+        if dry:
+            return {'fixed': [], 'missing': missing, 'notes': []}
+        fixed, notes, seen_fail = [], [], set()
+        # 逐条补：每次插入后偏移会变 ⇒ 每轮重新体检；补不上的记进 seen_fail 防死循环
+        for _guard in range(64):
+            miss = self.tag_registry_audit()['missing']
+            if not miss:
+                break
+            it = next((m for m in miss if m['sid'] not in seen_fail), None)
+            if it is None:
+                notes.append('⚠ 以下触发的登记未能补齐：%s' % ', '.join(sorted(seen_fail)))
+                break
+            res = self.tag_registry_sync(sid=it['sid'])
+            if res.get('added'):
+                fixed.append({'sid': it['sid'], 'name': it['name'], 'where': res['added']})
+            else:
+                seen_fail.add(it['sid'])
+                notes.extend(res.get('notes') or [])
+        return {'fixed': fixed, 'missing': self.tag_registry_audit()['missing'],
+                'notes': notes}
+
     # ---------- 触发运行期组件：诊断 / 修复（2026-10-15）----------
     # 背景（四档解剖定案，见 _exp/dissect_D.py）：
     #   「修改已有触发的事件类型不生效」的根因**不是** set_event 写错 —— 事件对象确实
@@ -5323,12 +5817,26 @@ class SaveDoc(object):
         return out
 
     def _timer_key_set(self):
-        """「定时触发器挂接表」里的 CellTag 自键集合（没有表 ⇒ 空集合）。"""
+        """三张标签登记表（LogicTags / MapTags / HouseTags）里的标签运行实例自键并集。
+
+        ★2026-12-31：以前只读 `celltag_timer_list()`（旧「定时表」定位，实际可能在 LogicTags 与
+        MapTags 之间随机选一张）；现在取三张表的并集 —— 只要在任一轮询表里就说明引擎会评估它。
+        没有表 ⇒ 空集合。"""
+        out = set()
         try:
-            tl = self.celltag_timer_list() or {}
+            tabs = self.tag_registry_tables() or {}
         except Exception:
-            return set()
-        return set(tl.get('keys') or ())
+            tabs = {}
+        for name in ('logic', 'map'):
+            t = tabs.get(name)
+            if t:
+                out.update(t.get('keys') or ())
+        try:
+            for t in (self.house_tags_tables() or {}).values():
+                out.update(t.get('keys') or ())
+        except Exception:
+            _swallow()
+        return out
 
     def node_of_event(self, ev):
         """事件 → 所属触发实例 → TagNode。
@@ -5346,35 +5854,27 @@ class SaveDoc(object):
         return None, None
 
     def _timer_ensure_registered(self, cell_key):
-        """把 CellTag 自键登记进「定时触发器挂接表」（已登记则不动）。
-        返回提示文字。★ 只处理 0→N 方向；N→0（移除）会移动表尾变长数据，尚未需要。
-        ★★ 表尾插 4 字节 ⇒ 其后全部明文偏移 +4：必须平移 pending 偏移并失效全部
-        缓存（否则同会话的后续编辑会写错位 —— 2026-10-15 自检抓到）。"""
-        tl = self.celltag_timer_list()
-        if tl is None:
-            return '（⚠ 未定位到「定时触发器挂接表」，计时触发可能不武装）'
-        if cell_key in tl['keys']:
-            return ''
-        pl = self.plain
-        pos = tl['list_pos'] + 4 * tl['n']
-        pl[pos:pos] = struct.pack('<I', cell_key)
-        pl[tl['count_pos']:tl['count_pos'] + 4] = \
-            struct.pack('<I', tl['n'] + 1)
-        self._ctimerlist = None
-        # ---- 簿记：低位插入 ⇒ 高位偏移全部 +4 ----
-        for store in (self.pending_events, self.pending_actions):
-            if store:
-                moved = {}
-                for k, v in store.items():
-                    moved[k + (4 if k >= pos else 0)] = v
-                store.clear()
-                store.update(moved)
-        if self.pending_attach:
-            self.pending_attach = [(f + (4 if f >= pos else 0), old)
-                                   for f, old in self.pending_attach]
-        self._objs = self._events = self._actions = None
-        self._ticks = self._celltags = self._ctimerlist = None
-        self._instmaps = None
+        """兼容旧接口：按该标签当前事件的启动方式位，把自键登记进 LogicTags / MapTags / HouseTags
+        （缺哪补哪；已登记则不动）。返回提示文字。
+
+        ★2026-12-31：旧实现只往一张「定时触发器挂接表」里写，而那张表的定位在
+        LogicTags / MapTags 同尺寸时会选到 MapTags ⇒ 事件 8 的标签只进了 MapTags、
+        没进 LogicTags ⇒ 引擎不轮询（玩家「写入此触发无效」根因）。现委托给
+        `tag_registry_sync()` 按事件分类位精确登记。"""
+        sid = None
+        try:
+            m = self._instance_maps()
+            for ikey in m['inst']:
+                if m['cell_of_tag'].get(m['tag_of_inst'].get(ikey)) == cell_key:
+                    sid = m['sid'].get(ikey)
+                    break
+        except Exception:
+            sid = None
+        res = self.tag_registry_sync(sid=sid, cell_key=cell_key)
+        if res.get('added'):
+            return '（已登记 %s）' % '/'.join(res['added'])
+        if res.get('notes'):
+            return '（%s）' % '；'.join(res['notes'])
         return ''
 
     def repair_trigger_runtime(self, inst_off, ticks=None, enabled=None):
@@ -5475,14 +5975,8 @@ class SaveDoc(object):
         # 插入：node/cell 组尾 + 计时表尾（ticks>0 时）；降序应用
         ins = [(node_pos[-1] + TRIG_NODE_SIZE, bytes(nb)),
                (cell_pos[-1] + TRIG_CELL_SIZE, bytes(cb))]
-        if ticks > 0:
-            tl = self.celltag_timer_list()
-            if tl is None:
-                warnings.append('未定位到「定时触发器挂接表」——计时触发可能不触发')
-            else:
-                ins.append((tl['list_pos'] + 4 * tl['n'], struct.pack('<I', K_CELL)))
-                pl[tl['count_pos']:tl['count_pos'] + 4] = struct.pack('<I', tl['n'] + 1)
-                self._ctimerlist = None
+        # ★2026-12-31：登记表按**事件启动方式位**（不再按 ticks>0 猜）——
+        #   插入完对象后再按事件分类把 K_CELL 补进 LogicTags / MapTags / HouseTags。
         for pos, data in sorted(ins, key=lambda x: -x[0]):
             pl[pos:pos] = data
         # 组计数 +1（插入后重新定位；只动 node/cell 两组）
@@ -5517,6 +6011,14 @@ class SaveDoc(object):
             self._actions = None
             self._apply_map()
         self.pending_newtrig = True
+        # ★2026-12-31：按该触发的事件启动方式位把新标签补进三张登记表（可能再插 4 字节）
+        try:
+            _sid2 = m['sid'].get(ikey)
+            if _sid2:
+                self.tag_registry_sync(sid=_sid2, cell_key=K_CELL)
+        except Exception:
+            _swallow()
+        self.records = self._scan_records()
         return {'inst_key': ikey, 'node_key': K_NODE, 'cell_key': K_CELL,
                 'ticks': int(ticks), 'already': False, 'warnings': warnings}
 
@@ -7420,11 +7922,18 @@ class SaveDoc(object):
     # ⚠ `+0x58` 对这个表以外的行为**不是**路径点：`131 闪烁特定类型的建筑` 那一位是
     #   **闪烁帧数**（十进制，1 秒 = 15 帧；实测写着 500/1000）⇒ 千万别把它加进来。
     WAYPOINT_ACTIONS = (8, 41, 42, 43, 48, 55, 58, 80, 88, 89, 90, 94, 95, 96,
-                        99, 102, 107, 108, 109, 112, 116, 125, 128)
+                        99, 102, 107, 108, 109, 112, 116, 125, 128,
+                        # ★2026-12-30 源码核实：`TAction_SetPreferredTargetCell` /
+                        #   `TAction_SetBaseCenter` / `TAction_SetDefenseCell` 读
+                        #   `EffectLocation`（this+68 ⇒ 帧 +0x58）；以前漏了这 3 个。
+                        135, 137, 140)
     # ★★§283.9：**小队型行为**（地编口径参数类型 7）= 4 建立 / 5 解散 / 7 援军 / 80 / 107。
     #   实测（Z17 档，386 支小队）：4/7 的小队键和 80/107 一样写在行为对象 **`+0x44`**，
-    #   `+0x48` 恒 0 ⇒ 以前只认 SPAWN_ACTIONS，导致 4/7 读出来 team=0、界面上选不了小队。
-    TEAM_ACTIONS = (4, 5, 7, 80, 107)
+    #   `+48` 恒 0 ⇒ 以前只认 SPAWN_ACTIONS，导致 4/7 读出来 team=0、界面上选不了小队。
+    #   ★2026-12-30 源码核实（`TAction_FLASH_TEAM` / `TAction_TALK_BUBBLE` 都读 `Team`）+
+    #     实测 104 的 `+0x44` 非 0（SAVE03F9 132 条）：**104 / 105 也是小队型**，
+    #     并且各带一个数值（104=闪烁帧数 +164、105=气泡帧号 1/2/3 +164）。
+    TEAM_ACTIONS = (4, 5, 7, 80, 104, 105, 107)
 
     @staticmethod
     def is_team_action(atype):
@@ -7792,6 +8301,7 @@ class SaveDoc(object):
                 patch(pl, p0 - 4, u32v(old + 1))
         self.plain = pl
         for attr in ('_objs', '_events', '_actions', '_ticks', '_celltags', '_ctimerlist',
+                     '_tagtables',
                      '_instmaps', '_tagobjs', '_tagrecs', '_blds', '_house_econ',
                      '_custom_houses', '_house_keys_memo', '_houses_memo', '_attov'):
             if hasattr(self, attr):
@@ -18743,6 +19253,13 @@ class SaveDoc(object):
                         'action_off': a,
                         'type': atp,
                         'arg': argv,
+                        # ★源码 `TriggerRect`（行为 40）：4×int32 @obj+72；别的类型无意义（None）
+                        'rect': (tuple(struct.unpack_from('<4i', pl, a + RECT_FRAME_OFF))
+                                 if atp in ACTION_RECT_TYPES else None),
+                        # ★源码 `Text[32]`（行为 11/103）：CSF 标签名 @obj+129
+                        'text': (bytes(pl[a + TEXT_FRAME_OFF:a + TEXT_FRAME_OFF + TEXT_FRAME_SIZE])
+                                 .split(b'\x00')[0].decode('ascii', 'ignore').strip()
+                                 if atp in ACTION_TEXT_TYPES else ''),
                         'team': team,
                         'trigger_key': trg_key,
                         'trigger': trg_sid,
@@ -19319,26 +19836,6 @@ class SaveDoc(object):
             patch(cb, CELL_NODEKEY_OFF, u32v(K_NODE))
             # +64 挂接数保持 0（新触发未挂任何建筑/格子）
 
-        # ★★★「定时触发器挂接表」必须补登记（2026-10-14 定案：**这就是新写触发不生效的那一环**）
-        #   带计时的触发（TagNode 帧数 > 0）除六件套之外，还必须在 [count][CellTag 键…]
-        #   这张表里挂上自己的 CellTag 键；漏了 ⇒ 六件套齐全、序号正确、能读档，
-        #   但计时器不武装 ⇒ **永远不触发**。地图写的档（地编写入）表里有，工具写的没有。
-        timer_ins = None
-        _want_reg = (ticks > 0) if register is None else bool(register)
-        if _want_reg and K_CELL is not None:
-            tl = self.celltag_timer_list()
-            if tl is not None:
-                timer_ins = tl
-            else:
-                # 空表（新开局的档）：用结构指纹定位计数槽，从零建表 + 登记本触发的 cell 键
-                slot = self.timer_table_slot()
-                if slot is not None:
-                    timer_ins = {'count_pos': slot, 'list_pos': slot + 4,
-                                 'keys': [], 'expected': 0, 'n': 0, 'empty': True}
-                    warnings.append('「定时触发器挂接表」原本是空的 —— 已建表并登记本触发的 cell 键')
-                else:
-                    warnings.append('未定位到「定时触发器挂接表」—— 该档里这张表为空或缺席，'
-                                    '新触发可能不触发（请把此档留档以便继续定位）')
         # 插入位置（各组末尾）+ 降序应用（低位插入会推移高位坐标）
         ins = [(grps['tag'][-1] + TAG_OBJ_SIZE, bytes(g_)),
                (grps['trig'][-1] + TRIG_OBJ_SIZE, bytes(t)),
@@ -19352,17 +19849,48 @@ class SaveDoc(object):
             else:
                 ins.append((node_pos[-1] + TRIG_NODE_SIZE, bytes(nb)))
                 ins.append((cell_pos[-1] + TRIG_CELL_SIZE, bytes(cb)))
-        if timer_ins is not None:
-            # 追加到表尾（与触发序号顺序一致）；表名"变长"，插 4 字节即可，
-            # 其后的数据整体后移（本函数的多点插入已按降序应用，互不干扰）
-            ins.append((timer_ins['list_pos'] + 4 * timer_ins['n'], struct.pack('<I', K_CELL)))
-            # 计数字段在最低位（低于全部插入点）⇒ 位置稳定，可直接 +1
-            patch(pl, timer_ins['count_pos'],
-                  u32v(int.from_bytes(pl[timer_ins['count_pos']:timer_ins['count_pos'] + 4],
-                                      'little') + 1))
-        else:
-            if _want_reg:
-                warnings.append('未登记「定时触发器挂接表」：本档无法定位该表')
+        # ★★★ 标签启动登记表（2026-12-31 源码定案，替代旧「定时触发器挂接表」单表写法）
+        #   引擎读档时**直接读三张表**（LogicTags / MapTags / HouseTags），不按事件重算；
+        #   进哪张由事件的 Attaches_To 位决定（tevent.cpp:485-600）：
+        #     事件 8「任何事件」→ 三张表都进；事件 13「流逝时间」→ 只进 LogicTags；
+        #     事件 7「被摧毁」等对象事件 → 哪张都不进（标签挂在对象上）。
+        #   ★旧代码只往一张「定时表」里写（LogicTags/MapTags 同尺寸时还会选到 MapTags）
+        #     ⇒ 新建的「8 任何事件」触发只在 MapTags、不在 LogicTags ⇒ 每帧轮询的
+        #     LogicClass::AI 看不到它 ⇒ 永不触发（2026-12-31 玩家报「写入此触发无效」根因）。
+        reg_targets = []        # [(tbl, 名称)]
+        _reg_bits = EVENT_ATTACH_BITS.get(ev_type, 0)
+        if register is not None and not register:
+            _reg_bits = 0
+        if _reg_bits and K_CELL is not None:
+            tabs = self.tag_registry_tables()
+            for _nm, _bit in (('logic', EVENT_ATTACH_GENERAL), ('map', EVENT_ATTACH_MAP)):
+                if not (_reg_bits & _bit):
+                    continue
+                _t = tabs.get(_nm)
+                if _t is None:
+                    warnings.append('未定位到 %s 表 ⇒ 该标签未登记（相关事件不会触发）'
+                                    % ('LogicTags' if _nm == 'logic' else 'MapTags'))
+                    continue
+                reg_targets.append((_t, _nm))
+            if _reg_bits & EVENT_ATTACH_HOUSE and owner:
+                try:
+                    _ht = self.house_tags_tables()
+                except Exception:
+                    _ht = {}
+                _t = _ht.get(owner)
+                if _t is not None:
+                    reg_targets.append((_t, 'house'))
+                elif not (_reg_bits & (EVENT_ATTACH_GENERAL | EVENT_ATTACH_MAP)):
+                    # 纯所属方类事件（如 12 金钱超过）只靠 HouseTags 轮询 ⇒ 缺表才会不触发；
+                    # 事件 8 这类还进了 LogicTags，HouseTags 空表不影响触发，不报警告。
+                    warnings.append('HouseTags(%s) 为空表/未定位 ⇒ 所属方类事件不会触发' % owner)
+        # 先改计数（计数槽在表头、位置最低），再把元素插入点并入 ins（降序应用互不干扰）
+        for _t, _nm in reg_targets:
+            if K_CELL in _t['keys']:
+                continue
+            patch(pl, _t['count_pos'],
+                  u32v(int.from_bytes(pl[_t['count_pos']:_t['count_pos'] + 4], 'little') + 1))
+            ins.append((_t['list_pos'] + 4 * _t['n'], struct.pack('<I', K_CELL)))
         for pos, data in sorted(ins, key=lambda x: -x[0]):
             pl[pos:pos] = data
 
@@ -19533,7 +20061,11 @@ class SaveDoc(object):
                              # ★§255：80/107 的小队键（走 `+0x44`，不能塞进 arg）
                              'team': a.get('team'),
                              # ★§SOV07：触发型行为的目标（走对象 `+100`，同样不能塞进 arg）
-                             'trigger': a.get('trigger')})
+                             'trigger': a.get('trigger'),
+                             # ★2026-12-30：标签 / 科技名 / Value2 / 行为 40 矩形 / 行为 11·103 文本
+                             'tag': a.get('tag'), 'tech_name': a.get('tech_name'),
+                             'value2': a.get('value2'), 'rect': a.get('rect'),
+                             'text': a.get('text')})
             else:
                 acts.append({'type': _pair(a)[0], 'arg': _pair(a)[1]})
 
@@ -19545,7 +20077,15 @@ class SaveDoc(object):
             (first_ac['type'] in self.SPAWN_ACTIONS and first_ac.get('team'))
             # ★§SOV07：第一条若是触发型且指定了目标，同样不能交给 create_trigger
             #   的"第一条行为"去建（那条只写 +72）⇒ 走统一的 add_action(trigger=…)。
-            or (first_ac['type'] in ACTION_TRIG_TYPES and first_ac.get('trigger'))))
+            or (first_ac['type'] in ACTION_TRIG_TYPES and first_ac.get('trigger'))
+            # ★2026-12-30：矩形（40）/ 文本（11·103）/ Value2（129·132）/ 标签（70）/
+            #   科技名（106·125 等）也只能走 add_action（create_trigger 只会写 +72/+164）
+            or first_ac['type'] in ACTION_RECT_TYPES
+            or first_ac['type'] in ACTION_TEXT_TYPES
+            or first_ac['type'] in ACTION_TEAM_VALUE_TYPES
+            or (first_ac['type'] in ACTION_TAG_TYPES and first_ac.get('tag'))
+            or (first_ac['type'] in ACTION_VALUE2_TYPES and first_ac.get('value2') is not None)
+            or (first_ac['type'] in ACTION_TECH_NAME_TYPES and first_ac.get('tech_name'))))
         info = self.create_trigger(
             name, evs[0][0], evs[0][1],
             None if (first_ac is None or _post_first) else first_ac['type'],
@@ -19569,7 +20109,9 @@ class SaveDoc(object):
                 self.add_action(sid, a['type'], a['arg'],
                                 name=a.get('name'), waypoint=a.get('waypoint'),
                                 cell=a.get('cell'), team=a.get('team'),
-                                trigger=a.get('trigger'), tag=a.get('tag'))
+                                trigger=a.get('trigger'), tag=a.get('tag'),
+                                tech_name=a.get('tech_name'), value2=a.get('value2'),
+                                rect=a.get('rect'), text=a.get('text'))
             except Exception as e:
                 warns.append('追加行为失败（类型 %s）：%s' % (a['type'], e))
         # 回读实际结果（以引擎口径的链序为准，别信我们自己的记账）
@@ -20128,6 +20670,7 @@ class SaveDoc(object):
     def invalidate_caches(self, rescan=False):
         """把"跟着明文偏移走"的缓存全部作废（增删字节后必须调）。"""
         for a in ('_objs', '_events', '_actions', '_ticks', '_celltags', '_ctimerlist',
+                  '_tagtables',                # ★2026-12-31：LogicTags/MapTags 表定位（偏移相关）
                   '_cellmarks',                    # ★§SOV12：单元标记索引
                   # ★注意：**不要**在这里清 `_attov` —— 它的 key 自带「明文长度」，
                   #   插删对象后本来就会失效；而触发编辑（改名之外的原地改）都不变长度，
@@ -21022,7 +21565,24 @@ class SaveDoc(object):
                 #   GUI 原来只显示 +0x48 ⇒ 看着"参数 0、什么都没有"，玩家找不到小队/路径点。
                 # ★★§283.9：4 建立 / 5 解散 / 7 援军 也是**小队型**（小队键同样在 +0x44），
                 #   以前只认 80/107 ⇒ 触发编辑器里这三类"选不了小队"。
-                if self.is_team_action(a.get('type')):
+                if a.get('type') in ACTION_RECT_TYPES:
+                    # ★★ 2026-12-30：行为 40 的 4 个矩形字段（左/上/宽/高 = TriggerRect.X/Y/W/H）
+                    _r = tuple(int.from_bytes(pl[obj + RECT_FRAME_OFF + 4 * _i:
+                                                  obj + RECT_FRAME_OFF + 4 * _i + 4], 'little',
+                                              signed=True) for _i in range(4))
+                    a = dict(a)
+                    a['rect'] = _r
+                    a['arg'] = _r[0]
+                    a['arg_text'] = '左 %d 上 %d 宽 %d 高 %d' % _r
+                elif a.get('type') in ACTION_TEXT_TYPES:
+                    # ★★ 2026-12-30：行为 11/103 的参数是 Text[32]（CSF 标签名）
+                    _tx = (bytes(pl[obj + TEXT_FRAME_OFF:obj + TEXT_FRAME_OFF + TEXT_FRAME_SIZE])
+                           .split(b'\x00')[0].decode('ascii', 'ignore').strip())
+                    a = dict(a)
+                    a['text'] = _tx
+                    a['arg'] = 0
+                    a['arg_text'] = _tx or '（未填 CSF 文本标签）'
+                elif self.is_team_action(a.get('type')):
                     tk = int.from_bytes(pl[obj + 0x44:obj + 0x48], 'little')
                     wp = (int.from_bytes(pl[obj + 0x58:obj + 0x5C], 'little')
                           if a.get('type') in self.SPAWN_ACTIONS else 0)
@@ -21045,6 +21605,13 @@ class SaveDoc(object):
                         a['arg_text'] = ('小队 %s%s @ 路径点 %s%s'
                                          % ('%08X' % tk, ('「%s」' % tmn) if tmn else '',
                                             wp, (' 格%s' % (cell,)) if cell else ''))
+                    elif a.get('type') in ACTION_TEAM_VALUE_TYPES:
+                        # 104 帧数 / 105 气泡帧号（1=* 2=? 3=!）在 +164
+                        _nv = a.get('arg') or 0
+                        _lb = '帧数' if a.get('type') == 104 else '气泡帧号'
+                        a['arg_text'] = ('小队 %s%s · %s %s'
+                                         % ('%08X' % tk, ('「%s」' % tmn) if tmn else '',
+                                            _lb, _nv))
                     else:
                         a['arg_text'] = ('小队 %s%s'
                                          % ('%08X' % tk, ('「%s」' % tmn) if tmn else ''))
@@ -21319,12 +21886,28 @@ class SaveDoc(object):
             n = int.from_bytes(pl[p0:p0 + 4], 'little')
             pl[p0:p0 + 4] = struct.pack('<I', n + 1)
         self.invalidate_caches(rescan=True)
-        return {'key': k, 'obj': tpl + ev_size, 'type': etype, 'arg': arg,
+        # ★2026-12-31：新事件可能带来新的启动方式（如加「8 任何事件」→ 三张登记表都要进；
+        #   加「13 流逝时间」→ 进 LogicTags）；按当前全部事件重新同步（幂等）。
+        try:
+            self.tag_registry_sync(sid=sid)
+        except Exception:
+            _swallow()
+        new_obj = None
+        try:
+            for _e in self.events():
+                if _e.get('key') == k:
+                    new_obj = _e['obj']
+                    break
+        except Exception:
+            new_obj = None
+        return {'key': k, 'obj': new_obj if new_obj is not None else (tpl + ev_size),
+                'type': etype, 'arg': arg,
                 'next': 0, 'chain_head': int.from_bytes(
                     pl[inst + 192:inst + 196], 'little'), 'ev_size': ev_size}
 
     def add_action(self, sid, atype, arg=0, name=None, waypoint=None, cell=None, team=None,
-                   trigger=None, tag=None, tech_name=None, value2=None):
+                   trigger=None, tag=None, tech_name=None, value2=None, rect=None,
+                   text=None):
         """给触发**追加一条行为**（§193 修正版）。
 
         ★2026-10-23 修正（原实现在 7MB 小档上"静默无效"的根因）：
@@ -21384,6 +21967,25 @@ class SaveDoc(object):
         if atype in ACTION_FLOAT_ARG_TYPES:
             buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', 0)
             buf[ACT_VAR_OFF:ACT_VAR_OFF + 4] = struct.pack('<f', float(arg))
+        elif atype in ACTION_RECT_TYPES:
+            # ★★ 2026-12-30：行为 40 的 4×int32 `TriggerRect`（默认全 0，rect 给了再写）
+            buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', 0)
+            buf[ACT_VAR_OFF:ACT_VAR_OFF + 4] = struct.pack('<I', 0)
+            if rect is not None:
+                _r = tuple(int(x) for x in rect)
+                if len(_r) != 4:
+                    raise ValueError('rect 需要 4 个整数 (X, Y, Width, Height)')
+                buf[RECT_FRAME_OFF:RECT_FRAME_OFF + 16] = struct.pack('<4i', *_r)
+            elif int(arg):
+                buf[RECT_FRAME_OFF:RECT_FRAME_OFF + 4] = struct.pack('<i', int(arg))
+        elif atype in ACTION_TEXT_TYPES:
+            # ★★ 2026-12-30：行为 11/103 的 `Text[32]`（CSF 标签名 @obj+129）
+            buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', 0)
+            buf[ACT_VAR_OFF:ACT_VAR_OFF + 4] = struct.pack('<I', 0)
+            if text:
+                _tb = str(text).strip().encode('ascii', 'ignore')[:TEXT_FRAME_SIZE - 1]
+                buf[TEXT_FRAME_OFF:TEXT_FRAME_OFF + TEXT_FRAME_SIZE] = \
+                    _tb.ljust(TEXT_FRAME_SIZE, b'\x00')
         else:
             buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', int(arg))
             if action_arg_is_164(atype):
@@ -21456,11 +22058,14 @@ class SaveDoc(object):
             #   `+0x44`（Z17 档实测 8/8 命中本档 Team 键），只是**没有路径点**。
             #   以前这里只认 SPAWN_ACTIONS ⇒ 添加 4/7 时 team 参数被**静默丢掉**、`+0x44` 写 0。
             if team is None:
-                raise RuntimeError('行为 %d 要挂作战小队：必须给 team（小队键 / 小队 ID / 名称）'
-                                   % atype)
-            tkey = self.team_key_of(team)
-            if not tkey:
-                raise RuntimeError('认不出小队 %r（可用小队 ID / 名称 / 键）' % (team,))
+                if atype not in ACTION_TEAM_VALUE_TYPES:
+                    raise RuntimeError('行为 %d 要挂作战小队：必须给 team（小队键 / 小队 ID / 名称）'
+                                       % atype)
+                tkey = 0
+            else:
+                tkey = self.team_key_of(team)
+                if not tkey:
+                    raise RuntimeError('认不出小队 %r（可用小队 ID / 名称 / 键）' % (team,))
             if atype in self.SPAWN_ACTIONS and waypoint is None:
                 if cell is None:
                     raise RuntimeError('行为 %d 还要给 waypoint（路径点号）或 cell=(x,y)' % atype)
@@ -21568,6 +22173,15 @@ class SaveDoc(object):
                         _kw['waypoint'] = _a0.get('waypoint')
                 if _a0.get('type') in ACTION_VALUE2_TYPES:
                     _kw['value2'] = _a0.get('value2')
+                # ★2026-12-30：行为 40 的矩形 / 11·103 的文本 / 104·105 的数值 + 小队
+                if _a0.get('type') in ACTION_RECT_TYPES and _a0.get('rect'):
+                    _kw['rect'] = _a0['rect']
+                if _a0.get('type') in ACTION_TEXT_TYPES:
+                    _kw['text'] = _a0.get('text') or ''
+                if _a0.get('type') in ACTION_TEAM_VALUE_TYPES:
+                    _kw['arg'] = _a0.get('arg') or 0
+                    if _a0.get('team'):
+                        _kw['team'] = _a0['team']
                 if _kw and _rows:
                     self.set_action(_rows[0], **_kw)
             except Exception as e:
@@ -21581,7 +22195,9 @@ class SaveDoc(object):
                                 waypoint=a.get('waypoint'),
                                 cell=a.get('cell'), team=a.get('team'),
                                 trigger=a.get('trigger'), tag=a.get('tag'),
-                                value2=(a.get('value2') if a['type'] in ACTION_VALUE2_TYPES else None))
+                                value2=(a.get('value2') if a['type'] in ACTION_VALUE2_TYPES else None),
+                                rect=(a.get('rect') if a['type'] in ACTION_RECT_TYPES else None),
+                                text=(a.get('text') if a['type'] in ACTION_TEXT_TYPES else None))
             except Exception as e:
                 warns.append('复制行为失败（类型 %s）：%s' % (a['type'], e))
         if d['disabled'] is not None:
@@ -21934,26 +22550,41 @@ class SaveDoc(object):
                             detached.append((bb.get('cx'), bb.get('cy')))
             except Exception:
                 _swallow()
-        # ② 计时表条目
+        # ② 三张标签登记表条目（LogicTags / MapTags / HouseTags，2026-12-31 改多表）
         timer = False
+        _tbl_hits = []          # [(count_pos, 旧 n)]
         if o['cell_key'] is not None:
-            tl = self.celltag_timer_list()
-            if tl and o['cell_key'] in tl['keys']:
-                i = tl['keys'].index(o['cell_key'])
-                spans.append((tl['list_pos'] + 4 * i, 4, '计时表'))
-                timer = True
+            ck = o['cell_key']
+            tbls = []
+            try:
+                tabs = self.tag_registry_tables() or {}
+                for _n in ('logic', 'map'):
+                    if tabs.get(_n):
+                        tbls.append(tabs[_n])
+            except Exception:
+                _swallow()
+            try:
+                tbls.extend((self.house_tags_tables() or {}).values())
+            except Exception:
+                _swallow()
+            for tl in tbls:
+                if ck in tl['keys']:
+                    i = tl['keys'].index(ck)
+                    spans.append((tl['list_pos'] + 4 * i, 4, '登记表'))
+                    _tbl_hits.append((tl['count_pos'], tl['n']))
+                    timer = True
         # ③ 降序删
         for start, size, _lab in sorted(spans, key=lambda x: -x[0]):
             if start + size > len(pl):
                 raise RuntimeError('删除区间越界，已中止（未改动存档）')
             del pl[start:start + size]
         self.invalidate_caches(rescan=True)
-        # ④ 计时表计数
-        if timer:
-            tl2 = self.celltag_timer_list()
-            if tl2:
-                pl[tl2['count_pos']:tl2['count_pos'] + 4] = struct.pack(
-                    '<I', len(tl2['keys']))
+        # ④ 登记表计数 −1（count 槽可能被**前面表**的元素删除顶得前移，按删除点修正）
+        for _cp, _oldn in _tbl_hits:
+            _shift = sum(sz for st, sz, _lab in spans if st <= _cp)
+            _np = _cp - _shift
+            if 0 <= _np and _np + 4 <= len(pl):
+                pl[_np:_np + 4] = struct.pack('<I', max(0, int(_oldn) - 1))
         # 组计数（tag/trig/node/cell 各 −1）
         for guid in (TRIG_TAGOBJ_GUID, TRIG_INSTANCE_GUID,
                      TRIG_NODE_GUID, TRIG_CELLGUID):

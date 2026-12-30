@@ -553,6 +553,11 @@
   "passed": 13,
   "status": "ok"
  },
+ "_selftest_tag_registry": {
+  "failed": 0,
+  "passed": 35,
+  "status": "ok"
+ },
  "_selftest_template": {
   "failed": 2,
   "passed": 11,
