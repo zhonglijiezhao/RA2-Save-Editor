@@ -111,8 +111,13 @@ def test_on(path, label):
     vet_ok, house_ok = True, True
     for inf, t, cx, cy, vet, h in placed:
         r = next(x for x in got if x['key'] == inf['key'])
-        if vet is not None and struct.unpack_from('<i', pl, r['off'] + doc.UNIT_VET_OFF[0])[0] != vet:
-            vet_ok = False
+        # ★S-2（2026-12-30 源码审核）：等级真值 = Experience（G+0x164 float 0/1/2）+
+        #   CurrentRanking（G+0x150 = 2-等级）
+        if vet is not None:
+            _exp = struct.unpack_from('<f', pl, r['off'] + doc.VET_EXP_OFF)[0]
+            _rank = struct.unpack_from('<i', pl, r['off'] + doc.VET_RANK_OFF)[0]
+            if _exp != float(vet) or _rank != 2 - vet:
+                vet_ok = False
         want_hk = doc.house_key_of(h) if h else None
         if want_hk:
             vals = [struct.unpack_from('<I', pl, r['off'] + fo)[0] for fo in doc.UNIT_HOUSE_OFF]
@@ -136,7 +141,7 @@ def test_on(path, label):
             if struct.unpack_from('<3i', pl, L+24) != (0,0,0) or struct.unpack_from('<d', pl, L+88)[0] != 1.0:
                 idle_ok = False
     check(idle_ok, '新单位均为原地待命出厂态（CurrentMission=GUARD，伴随 Destination/HeadTo 清零，速度/轨道初值正确）', stats)
-    check(vet_ok, 'veterancy 等级槽 (+0x150) 写入正确', stats)
+    check(vet_ok, 'veterancy 等级槽 (Experience +0x164 + CurrentRanking +0x150=2-vet) 写入正确', stats)
     check(house_ok, '指定所属方 House 双槽写入目标 House 自键', stats)
 
     # Logic 层与 Map 地面层都包含全部新键，且 count 各 +4

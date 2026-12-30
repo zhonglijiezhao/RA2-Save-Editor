@@ -93,6 +93,11 @@ class HousesPage(object):
         self.hs_attr_lbl = ttk.Label(attr, text='（先在列表里选中一个所属方）',
                                      foreground=ui_theme.T['muted'])
         self.hs_attr_lbl.pack(anchor='w', pady=(6, 0))
+        ttk.Label(attr, text='「玩家控制」= 地编 PlayerControl（源码只落 IsPlayerControl +0x201，'
+                             '不改 IsHuman +0x200）：任务模式（GAME_NORMAL）下把 AI 国家转人工控制有效；'
+                             '遭遇战的玩家由全局 PlayerPtr 决定，与这两个开关无关。',
+                  foreground=ui_theme.T['muted'], wraplength=880,
+                  justify='left').pack(anchor='w')
         ttk.Label(attr, text='起始资金 = 地编的 Credits（存档里存的是它 ×100）；'
                              '改它不会变游戏里现在的钱 —— 改钱请用上面的「修改选中」。',
                   foreground=ui_theme.T['muted'], wraplength=880,
@@ -171,6 +176,7 @@ class HousesPage(object):
                 '起始资金：%d → %d　　玩家控制：%s → %s\n\n'
                 '⚠ 「起始资金」是地编的 Credits（存档里存的是它 ×100），'
                 '改它**不会**改变游戏里现在的钱。\n'
+                '「玩家控制」只写地编 PlayerControl（IsPlayerControl），不改 IsHuman。\n'
                 '原档不会被覆盖，改完请「另存为新文件」。'
                 % (old['name'], old['iq'], iq, old['tech'], tech,
                    old['credits'], credits,

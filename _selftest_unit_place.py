@@ -112,9 +112,14 @@ try:
     e1rec = [r for r in d4.unit_records() if r['type'] == 'E1'][0]
     info = d4.set_unit_house(e1rec, 'Russians')
     chk(info['changed'] == 1, 'set_unit_house 生效')
-    for o in (352, 560):
-        chk(struct.unpack_from('<I', d4.plain, e1rec['off'] + o)[0] == tg,
-            '+%d 已写成 Russians 键' % o)
+    # ★S-8（2026-12-30 源码审核）：默认只写当前 Owner(+560)；InitialOwner(+352) 不动
+    chk(struct.unpack_from('<I', d4.plain, e1rec['off'] + 560)[0] == tg,
+        '+560（Owner）已写成 Russians 键')
+    chk(struct.unpack_from('<I', d4.plain, e1rec['off'] + 352)[0] == hk.get('Americans'),
+        '+352（InitialOwner）默认保持原值 Americans')
+    _i2 = d4.set_unit_house(e1rec, 'Americans', sync_initial=True)
+    chk(struct.unpack_from('<I', d4.plain, e1rec['off'] + 352)[0] == hk.get('Americans'),
+        'sync_initial=True 时 +352 一起写')
     chk(len(d4.plain) == len(SaveDoc(S).plain), '只改所属方不动文件长度')
 
     print('\n== G: 刷敌方单位（克隆 + 改主人）==')
@@ -333,11 +338,9 @@ try:
     chk('veterancy' in _r0, "unit_records 返回 veterancy 字段（%r）" % _r0.get('veterancy'))
     chk(_r0.get('veterancy') in (0, 1, 2), '原单位的等级在 0/1/2 内（%r）' % _r0.get('veterancy'))
 
-    # ★★§270（2026-10-25 玩家三档实测）：`+0x164` **不是**等级的镜像。
-    #   同一台 E1 在游戏里升到 0/1/2 级得到三份存档，逐字节对比：
-    #   **记录内只有 `+0x150` 这 1 个字节不同**，`+0x164` 三份全是 2.0f。
-    #   ⇒ 旧断言"全档 +0x164 恒等于 float(2−等级)"与实际不符，已删除；
-    #     现在的口径是：**写等级只写 +0x150，绝不动 +0x164**。
+    # ★★S-2（2026-12-30 源码审核推翻 §270 旧推论，见 docs/源码级审核-无源码推论专项-20261230.md）：
+    #   等级真值 = `Veterancy.Experience`（G+0x164 float 0/1/2）；`CurrentRanking`
+    #   （G+0x150 int）只是 `Remaining_Levels()` = 2-等级。写等级两个一起写（`_vet_write`）。
     _pl = d4.plain
     _pair, _odd = 0, 0
     for _r in d4.unit_records():
@@ -373,14 +376,10 @@ try:
         chk(_off is not None, '能找到新单位的记录起点')
         _v = _st.unpack_from('<i', _po, _off + 0x150)[0]
         _f = _st.unpack_from('<f', _po, _off + 0x164)[0]
-        # ★§270：只要求 +0x150 对；+0x164 必须**等于骨架自己的值**（= 没被动过）。
-        #   骨架的 +0x164 可能是 2.0 也可能是 0.0（不同档不同），所以不能写死期望值。
-        _sk = _inf.get('scaffold_key')
-        _src = [r for r in _d.unit_records() if r['key'] == _sk]
-        _f_exp = (_st.unpack_from('<f', _po, _src[0]['off'] + 0x164)[0] if _src else _f)
-        chk(_v == _vet and abs(_f - _f_exp) < 1e-6,
-            '等级 %d ⇒ +0x150=%d，+0x164 与骨架一致（%.1f）'
-            % (_vet, _v, _f_exp))
+        # ★S-2（2026-12-30 源码审核推翻 §270 旧推论）：真值 = Experience(+0x164 float 0/1/2)；
+        #   CurrentRanking(+0x150) = 2-等级（Remaining_Levels 缓存）。
+        chk(_v == 2 - _vet and abs(_f - _vet) < 1e-6,
+            '等级 %d ⇒ +0x164=%.1f、+0x150=%d（=2-等级）' % (_vet, _f, _v))
         # 往返：存盘再读回
         _p = os.path.join(tmp, 'vet%d.SAV' % _vet)
         _d.save(_p, backup=False)

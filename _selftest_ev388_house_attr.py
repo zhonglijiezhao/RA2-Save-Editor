@@ -66,7 +66,11 @@ chk(after['iq'] == 5 and after['tech'] == 9 and after['credits'] == 12345
     and after['player_ctrl'] is True,
     '四项写入后回读一致（实际 %d/%d/%d/%s）'
     % (after['iq'], after['tech'], after['credits'], after['player_ctrl']))
-chk(after['cur_player'] is True, '+0x200（当前玩家）与 +0x201 一起写')
+# ★S-5（2026-12-30 源码审核）：player_ctrl 只写 IsPlayerControl(+0x201)，
+#   +0x200 实为 IsHuman（人类玩家国家标志），必须保持原值不动。
+chk(after['cur_player'] == before['cur_player'],
+    '+0x200（IsHuman）保持原值不动（写前 %s / 写后 %s）'
+    % (before['cur_player'], after['cur_player']))
 # 只改一项不能碰别的
 d.set_house_attr('Alliance', iq=2)
 only = d.house_attr('Alliance')

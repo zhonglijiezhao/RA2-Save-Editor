@@ -22,7 +22,7 @@
       源码 object.cpp:1054 `Set_Health_Ratio` 写 Strength；地图初始化 `EstimatedHealth = Strength`。
       实测全库 1694/1694 建筑、653/653 单位两处相等。
   House（所属方）             建筑复用 `doc.set_building_owner`（+336/+544 键 +1344 序号 + 电力搬家）
-                              单位复用 `doc.set_unit_house`（ro+352/+560 House 键）
+                              单位复用 `doc.set_unit_house`（S-8：只写当前 Owner +560，+352 InitialOwner 默认不动）
   面向 PrimaryFacing         建筑 base+852(Desired)/+856(Start)/+860(RotationTimer)
                               单位 ro+924/+928/+932，并同写 SecondaryFacing ro+948/+952/+956
       源码 `Unlimbo`：TechnoClass 写 `PrimaryFacing.Set(dir)`，UnitClass 再写 `SecondaryFacing.Set(dir)`；
@@ -31,7 +31,8 @@
       `DirType` = `dir256 << 8`（dir256 = 面向序号 × 32，ModEnc：0 = game North = 屏幕东北，顺时针递增）。
       `FacingClass::Set` 同时写 Desired/Start 并清 RotationTimer（`Is_Rotating` 检查 timer，不清会按旧值插值）。
   AI 变卖 IsAllowedToSell    建筑 base+1704（u8 bool）—— 源码 building.cpp:6076 / 6336
-  耗能/工作 IsPoweredOn      建筑复用 `doc.building_power` / `doc.set_building_power`（1580/1684/1718 三处同写，已实测验收）
+  耗能/工作 IsOn            建筑复用 `doc.building_power` / `doc.set_building_power`
+                             （S-4 源码审核：写 IsOn 1580 + IsPoweredOn 1718，WasOnline 1684 不写）
   AI 修复 IsToRepair         建筑 base+1687（u8 bool）—— 源码 building.cpp:6078 / 6327（AI 自动修复条件之一）
   AI 重建 IsToRebuild = base+1686（地编标「无效」，玩家明确不做）
 """
@@ -242,7 +243,8 @@ def get_unit_options(doc, rec_off, tag_choices_list=None):
     cur_tag = _u32(pl, rec_off + U_TAG)
     hp = _i32(pl, rec_off + U_HP)
     maxhp = _max_strength(doc, r['type'])
-    hk = _u32(pl, rec_off + 352)
+    # ★S-8：当前所属 = Owner（+560）；+352 是 InitialOwner（初始归属，Captured 不改）
+    hk = _u32(pl, rec_off + 560) or _u32(pl, rec_off + 352)
     fraw = _u32(pl, rec_off + U_FACING_DES)
     return {
         'kind': 'unit',
@@ -345,7 +347,7 @@ def apply_building_options(doc, base, house_key=None, hp=None, facing_idx=None,
         pl[base + B_AI_SELL] = 1 if sellable else 0
         report.append('AI变卖 %d → %d' % (cur['sellable'], 1 if sellable else 0))
 
-    # 5) 耗能/工作（复用三处同写接口）
+    # 5) 耗能/工作（复用 IsOn+IsPoweredOn 写入接口，S-4）
     if power_on is not None and bool(power_on) != bool(cur['power_on']):
         r = doc.set_building_power(bool(power_on), base=base)
         report.append(r['note'])

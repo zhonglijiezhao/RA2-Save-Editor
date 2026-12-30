@@ -2254,7 +2254,7 @@ def unitowner(args):
         got = [(x['type'], x['x'], x['y'], x.get('house')) for x in c.unit_records()]
         _write_report('\n'.join([
             'UNITOWNER PASS', 'src: %s' % src, 'out: %s' % out,
-            '单位 %s @(%d,%d)　所属方 %s → %s（+352/+560 两份同改）'
+            '单位 %s @(%d,%d)　所属方 %s → %s（S-8：写 Owner +560 并清 Captured 账本）'
             % (r['type'], cx, cy, info['from'], info['house']),
             '明文长度: %d → %d（不变=%s）' % (n0, len(d.plain), n0 == len(d.plain)),
             '复检单位: %s' % got]))

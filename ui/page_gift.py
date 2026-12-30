@@ -1652,15 +1652,16 @@ class GiftPage(object):
         if (r['power'] or 0) > 0:
             lbl.config(text=head + '发电建筑（不适用）' + extra)
         elif r['on']:
-            lbl.config(text=head + '耗能/工作 = 1（通电）' + extra)
+            lbl.config(text=head + 'IsOn = 1（工作开关开）' + extra)
         else:
-            lbl.config(text=head + '耗能/工作 = 0（断电）' + extra)
+            lbl.config(text=head + 'IsOn = 0（工作开关关·断电）' + extra)
 
     def mv_set_power(self, on):
-        """把选中格建筑的「耗能/工作」写成 on（True=通电 / False=断电）。
+        """把选中格建筑的「耗能/工作」写成 on（True=工作 / False=断电）。
 
-        底层 `set_building_power()` 会**三个字节一起写**（+1580 HasPower /
-        +1684 WasOnline / +1718 StuffEnabled）—— 只写一个会被引擎按实时电力重算覆盖。
+        ★S-4（2026-12-30 源码审核）：底层 `set_building_power()` 按源码 Turn_On/Turn_Off
+        只写 **IsOn（+1580）+ IsPoweredOn（+1718）** 两处；WasOnline（+1684）是引擎
+        每帧自己同步的缓存，不手写。超频步兵≥2 进驻时 IsOn=0 仍可能算在线。
         """
         if not self.doc:
             messagebox.showwarning('提示', '请先打开一个存档')
@@ -1686,10 +1687,11 @@ class GiftPage(object):
         if not messagebox.askyesno(
                 '确认改「耗能/工作」',
                 '类型：%s\n位置：(%d,%d)\n当前：%d\n\n改为：%s%s\n\n'
-                '写三个联动字节（+1580 / +1684 / +1718）—— 只写一个会被引擎按电力重算覆盖。\n'
+                '写 IsOn(+1580) + IsPoweredOn(+1718) 两处（WasOnline 缓存留给引擎下一帧同步）。\n'
+                '⚠ 若有 ≥2 超频步兵进驻或电力未恢复，引擎 IsPowerOnline() 仍可能算在线。\n'
                 '原档不会被覆盖，改完请「另存为新文件」。'
                 % (cur['type'], b['x'], b['y'],
-                   cur['vals'].get(self.doc.BLD_HASPOWER_OFF, 0), tgt, extra)):
+                   cur['vals'].get(self.doc.BLD_ISON_OFF, 0), tgt, extra)):
             return
         try:
             r = self.doc.set_building_power(bool(on), base=b['base'])
@@ -1762,7 +1764,16 @@ class GiftPage(object):
           * `stuck`（534=1 但 6E4=0）⇒ 显示不全；修法 = `+0x6E4=1`。
           * `frozen`（534=0 但 10C=0）⇒ 显示不全；修法 = `+0x10C=2` + `+0xAC=18`。
           * `loop`（534=0 / 10C≠0 / AC=5）⇒ 一直播；修法 = `+0xAC=18`。
+        ★S-6（2026-12-30 源码审核）：本入口已下线（六态判据基于错位字段名，
+        见报告 S-6）；保留方法体仅作历史参考。
         """
+        messagebox.showinfo(
+            '「查卡楼」已下线',
+            '这个功能基于的"建造动画字段"经源码审核确认是错位命名（把 StageClass.Rate /\n'
+            'UpdateTimer 内部字段当成帧号/相位），它的"修复"建议不可靠。\n\n'
+            '若某栋楼模型残缺：用「放置 → ⚡ 触发法」让引擎原生重建一栋（行为 125：\n'
+            'ForceCreate + Grand_Opening，模型/动画完全由引擎生成），再删掉旧楼。')
+        return
         if not self.doc:
             messagebox.showwarning('提示', '请先打开一个存档')
             return
@@ -1893,7 +1904,18 @@ class GiftPage(object):
         `buildup`（动画没播完）是**合法中间态**，进游戏会自己播完整建造动画，
           修它反而会把动画弄没 ⇒ 明确劝退（什么都不用做，进游戏会自己播完）。
         `done` 不用说。
+
+        ★S-6（2026-12-30 源码审核）：本入口已下线；旧配方改的字段真名是
+        CurrentMission / QueuedMission / MissionStatus / UpdateTimer 内部字段 /
+        StageClass.Rate，**不是**帧号或相位，对模型残缺无效。
         """
+        messagebox.showinfo(
+            '「修完成态」已下线',
+            '这个功能的旧配方经源码审核确认改的是任务/计时器内部字段（不是"帧号/相位"），\n'
+            '修不了模型残缺（p593 六联对照实验已证）。\n\n'
+            '正确做法：用「建筑 → ⚡ 触发法」让引擎原生重建一栋（行为 125：\n'
+            'ForceCreate + Grand_Opening，模型/动画/账本完整），再把旧楼删掉。')
+        return
         if not self.doc:
             messagebox.showwarning('提示', '请先打开一个存档')
             return

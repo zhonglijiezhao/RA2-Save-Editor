@@ -1691,9 +1691,10 @@ class SaveDoc(object):
     def find_house_array(self):
         """定位「所属方记录数组」，返回 {阵营短名: 记录起点偏移}；找不到返回 {}。
 
-        每个记录起点 + MIRROR_DELTA 即该所属方的金钱（u24）。
-        实测依据：多档中各项 +MIRROR_DELTA 处的 u24 互不相同（如 10 / 10000），
-                  且与已知玩家金额吻合 ⇒ 数组平行、公式通用。
+        ⚠ S-11（2026-12-30 源码审核）：本函数**只用于槽号识别**（`house_slot_map()` 按
+        464 等距槽位反推 HousesType），**不再代表金钱镜像** —— 旧注释「记录起点 +
+        MIRROR_DELTA 即该所属方的金钱（u24）」是 P0-1 修正前的错误结论（当前金钱真值在
+        HouseClass 对象内 Credits 4 字节 int32）。
         先走精确链（名字顺序固定），失败再走宽松链（只要求 464 等距 + 首项是已知阵营）。
         """
         if getattr(self, '_house_arr', None):
@@ -3675,11 +3676,12 @@ class SaveDoc(object):
         → {'old','new','off'}。这是 §168 之后唯一能"救回丢账档"的写操作：
         引擎只认这个数，把它改成实际存活数后，剩下的对象每离场一次就 −1，
         减到 1 的那一次就会执行。
-        ⚠ 只改 4 字节、不动明文长度 ⇒ 不需要重压。防御：当前值必须是 0..64 的合理数。
+        ⚠ 只改 4 字节、不动明文长度 ⇒ 不需要重压。
+        ★S-9（2026-12-30 源码审核）：AttachCount 是普通 int（无 64 上限），范围放宽到 0..100000。
         """
         n = int(n)
-        if not 0 <= n <= 64:
-            raise ValueError('挂载数只能是 0..64')
+        if not 0 <= n <= 100000:
+            raise ValueError('挂载数只能是 0..100000')
         try:
             o = self.trigger_objects(sid)
         except Exception:
@@ -3691,7 +3693,7 @@ class SaveDoc(object):
         if p + 4 > len(self.plain):
             raise RuntimeError('CellTag 计数位置越界，已拒绝写入')
         old = int.from_bytes(self.plain[p:p + 4], 'little')
-        if old > 64:
+        if old > 100000:
             raise RuntimeError('CellTag 计数当前值 = %d（不合理）⇒ 定位可能出错，已拒绝写入'
                                % old)
         self.plain[p:p + 4] = struct.pack('<I', n)
@@ -3699,12 +3701,18 @@ class SaveDoc(object):
         return {'old': old, 'new': n, 'off': p}
 
     def repair_attach_leak(self, sid):
-        """把"丢账"档的挂载数改回**实际存活建筑数**（§168.4 推论 1 的落地）。
+        """把"丢账"档的挂载数改回**实际存活挂载对象数**（建筑 + 单位，`attach_overview` 扫描）。
+
+        ★S-9（2026-12-30 源码审核）：`live` 来自 `attach_live_count()`（其数据源
+        `attach_overview()` 的 `buildings` 列表同时收建筑与单位，`kind` 区分）。
+        计数上限已放宽（`set_attach_count` 0..100000），挂接 >64 不再被误拦。
+        若该标签还挂在**格**上（CellTag 挂格而非对象），`live` 会偏小 ⇒ 文本会提醒手动确认。
 
         → {'ok','old','live','new','text'}
           · ok=False 且 live==0 ⇒ 不可救：挂载对象全没了，再也不会有"离场"来触发它。
             这种情况只能把持久性改成 0（条件满足即执行），或重新挂接对象。
-          · ok=True ⇒ 计数已改成 live，剩下 live 次离场会依次 −1，最后一次执行。
+          · ok=True ⇒ 计数已改成 live：源码 SEMIPERSISTENT 在 `AttachCount==1` 时 Spring，
+            即剩下 live−1 次挂载被逐个解挂后，最后一次触发执行。
         """
         st = self.trigger_runtime_state(sid)
         remain, live = st.get('remain'), st.get('live')
@@ -3713,18 +3721,19 @@ class SaveDoc(object):
                     'text': '读不到这条触发的 CellTag 计数'}
         if live is None:
             return {'ok': False, 'old': remain, 'live': None, 'new': None,
-                    'text': '统计不到存活挂载建筑（标签挂的可能是单位/其它对象），请手动填数'}
+                    'text': '统计不到存活挂载对象（attach_overview 扫描失败），请手动填数'}
         if live <= 0:
             return {'ok': False, 'old': remain, 'live': 0, 'new': None,
-                    'text': '挂载建筑已经全部离场 ⇒ **救不回来**（不会再有离场来 −1）。'
+                    'text': '挂载对象已经全部离场 ⇒ 救不回来（不再有对象来减 AttachCount）。'
                             '请把持久性改成 0，或重新给这条触发挂接对象。'}
         if remain == live:
             return {'ok': True, 'old': remain, 'live': live, 'new': live,
                     'text': '计数本来就是 %d，与实际存活一致，无需修复' % live}
         r = self.set_attach_count(sid, live)
         return {'ok': True, 'old': r['old'], 'live': live, 'new': r['new'],
-                'text': '已把挂载数从 %d 改成实际存活数 %d ⇒ 剩下 %d 次离场会依次 −1，'
-                        '最后一次执行' % (r['old'], live, live)}
+                'text': '已把挂载数从 %d 改成实际存活数 %d（源码 SEMIPERSISTENT 在 AttachCount==1 时'
+                        '才 Spring；若标签还挂在格上/未-NULL 的格 CellTag，实际计数请手动核对）'
+                        % (r['old'], live)}
 
     def repeat_pitfall(self, sid, persistence=None, attached=None):
         """持久性选择的**坑**提示串（'' = 没问题）。
@@ -3766,28 +3775,27 @@ class SaveDoc(object):
         evs = [t for t in types if t in self.LOCAL_VAR_EVENTS]
 
         if cur == 1:
+            # ★S-9（2026-12-30 源码审核，tag.cpp:207-277）：SEMIPERSISTENT 源码精确语义：
+            #   · 仅当 AttachCount == 1 时 Spring + Mark_To_Delete（执行一次即销毁）；
+            #   · AttachCount > 1 时置 det：只有「触发者 object->Tag == 本标签」才解挂减 1
+            #     （或带 cell 匹配时清格标签）⇒ 触发者是挂载者时逐个剥离、剥到剩 1 才执行；
+            #     触发者不是挂载者（路人触发无主区域事件等）时计数不降 ⇒ 真的永不执行。
             if 1 in types and attached >= 2:
-                return ('⚠ 已知 BUG：持久性 1 + **进入事件（1）** 挂到 %d 个对象上 ⇒ '
-                        '条件全满足也**永不执行**。\n'
-                        '机制（ra2-decomp src/tag.cpp:222-265）：SEMIPERSISTENT 只在 '
-                        'AttachCount == 1 时才 Spring；挂多个时条件成立只会 det=true 把当前对象'
-                        '解挂（AttachCount -1，逐个解挂），剩 1 个时才可能执行 —— '
-                        '进入事件挂多个建筑时表现为永远轮不到执行。\n'
-                        '旧实测口径（§160/§161）：持久 1 等的是「CellTag 的**剩余挂载数减到 0**」，'
-                        '而只有挂载对象被摘除（离场）才会让它 -1；进入不会摘对象，'
-                        '计数恒为 %d ⇒ 永远到不了 0。\n'
-                        '社区通行写法：每栋各挂一条「持久 0 · 事件 1 进入 → 行为 56 设置局部变量 N」，'
-                        '再配一条**持久 0** 的汇总触发（N × 事件 36 局部变量被设置）去执行结果。'
-                        % (attached, attached))
+                return ('⚠ 持久性 1 + 进入事件（1）+ 挂 %d 个对象 —— 会不会执行要看「谁触发事件」：\n'
+                        '  · 触发者就是**挂载对象本人**：每满足一次它自己被解挂（AttachCount −1），'
+                        '逐个剥到只剩 1 个时执行并随即销毁触发；\n'
+                        '  · 触发者**不是挂载对象**（挂载楼之外的单位进入区域等）：源码只在 '
+                        'object->Tag == 本标签时才减计数 ⇒ 计数永远不变 ⇒ 真的永不执行。\n'
+                        '稳妥写法：每栋各挂一条「持久 0 · 事件 1 进入 → 行为 56 设置局部变量 N」，'
+                        '再配一条持久 0 的汇总触发（N × 事件 36 局部变量被设置）执行结果。'
+                        % attached)
             if attached == 0:
-                return ('持久性 1 等的是「CellTag 剩余挂载数减到 0」'
-                        '（§160/§161 实测：炸掉或卖掉 0/1/2 栋 ⇒ 计数 3/2/1，最后一个离场才归零执行）。\n'
-                        '这条触发挂接对象数 = **0** ⇒ 没有对象可以让它 -1 ⇒ **永不执行**'
-                        '（玩家实测：三个局部变量全满足仍不执行）。请留 0。')
+                return ('持久性 1（SEMIPERSISTENT）只在源码的 AttachCount == 1 时才执行'
+                        '（tag.cpp:222）。这条触发挂接对象数 = 0 ⇒ AttachCount 永远到不了 1 '
+                        '⇒ 永不执行。请重新挂接对象，或把持久性改成 0。')
             if 1 in types:
-                return ('持久性 1 + 进入事件（1）只挂了 1 个对象：计数只有 1、又不会被进入摘掉，'
-                        '**很可能也永不执行**（挂两个以上是已确认的 BUG）。建议改持久 0。'
-                        '当前剩余挂载数 = %d。' % attached)
+                # 挂 1 个对象时 AttachCount==1 ⇒ 条件满足即执行（源码正常路径），不必告警
+                return ''
             if evs and attached >= 0:
                 return ('持久性 1 + 局部变量事件（类型 %s）⇒ **永不触发**（§157 玩家实测，'
                         '局部变量全满足也不执行）。持久性请留 0。'
@@ -5919,10 +5927,9 @@ class SaveDoc(object):
         0x0B0, 0x0B4,              # 像素坐标
         0x0E0, 0x0E8,              # 格对象指针 / 格派生
         0x118, 0x128,              # 格对象指针
-        0x160, 0x198,              # House / 目标对象指针
+        0x160, 0x230, 0x198,       # InitialOwner(0x160) / Owner(0x230) / 目标对象指针
         0x224,                     # 所在格键
         0x268, 0x26C,              # 第二套坐标
-        0x352, 0x560,              # 所属方
         0x3A8, 0x3C0, 0x3DC,       # 指针 / 自键副本
         0x528, 0x558, 0x5B8, 0x5E8, 0x688,   # 各种对象指针
         0x658, 0x680,              # 目的地像素（真机是"当前任务点"，抄过来会乱飞）
@@ -6364,17 +6371,26 @@ class SaveDoc(object):
                     break
         if logic_cp is None:
             raise UnitUnavailable('未定位到 Logic 逻辑层列表，无法直写')
-        # Map 地面层：本档任一正常地面单位自键所在的另一段层列表
+        # Map 地面层：多个地面单位「键所在层向量」的众数（排除 Logic 层）。
+        # ★S-3：原来只看前 20 个单位的第一个非 Logic 命中 —— 单个 key 被数值截断就挑不到
+        #   （SAVE01BE 对 SLAV 全找 0 张表）。改多单位投票取众数，稳得多。
         map_cp = None
-        inf_r = [r for r in self.unit_records()
-                 if pl[r['off']+172] == 1 and pl[r['off']+168] == 2]
-        for r in inf_r[:20]:
-            for tb in self._key_tables(r['key']):
-                if tb['count_pos'] != logic_cp and tb['n'] > 0:
-                    map_cp = tb['count_pos']
+        try:
+            import collections as _c
+            inf_r = [r for r in self.unit_records()
+                     if pl[r['off'] + 172] == 1 and pl[r['off'] + 168] == 2]
+            votes = _c.Counter()
+            for r in inf_r[:60]:
+                for tb in self._key_tables(r['key']):
+                    if tb['count_pos'] != logic_cp and tb['n'] > 0:
+                        votes[tb['count_pos']] += 1
+                # 3 个地面单位都指向同一个槽 ⇒ 已是众数，提前收工（不给大档拖慢）
+                if votes and votes.most_common(1)[0][1] >= 3:
                     break
-            if map_cp is not None:
-                break
+            if votes:
+                map_cp = votes.most_common(1)[0][0]
+        except Exception:
+            map_cp = None
         if map_cp is None:
             raise UnitUnavailable('未定位到地面显示层列表，无法直写')
         return logic_cp, map_cp
@@ -6480,6 +6496,12 @@ class SaveDoc(object):
             if 0 <= _pmo <= blk_size - 4 and _pmo not in szoffs[self.SYNTH_INF_CLSID if is_inf else self.SYNTH_UNIT_CLSID][1]:
                 struct.pack_into('<I', blk, _pmo, 0)
         struct.pack_into('<I', blk, 16, uid)             # UniqueID (mem 16)
+        # ★S-1（格占用链）：新对象 Next（G+68 = this+48）= 目标格原链头（源码 Occupy_Down
+        #   头插）。直接拿新键覆盖 +248 会把原链上的对象整串脱链（实测跨格串链/脱链）。
+        _tgt_cell_s = self.cell_offsets().get((cx, cy))
+        _old_head_s = (struct.unpack_from('<I', pl, _tgt_cell_s + self.CELL_OCC_OFF)[0]
+                       if _tgt_cell_s is not None else 0)
+        struct.pack_into('<I', blk, self.OBJ_NEXT_OFF - 20, _old_head_s)
         blk[144] = 1                                     # IsActive
         blk[148] = 2                                     # Layer = LAYER_GROUND
         blk[152] = 1                                     # IsSubmittedToLayer（AI 开关）
@@ -6498,11 +6520,12 @@ class SaveDoc(object):
             mo = fho - 20
             if 0 <= mo <= blk_size - 4:
                 struct.pack_into('<I', blk, mo, ms)
-        # 等级只写 +0x150（§270 铁律：绝不动 +0x164）
-        vet_out = struct.unpack_from('<i', blk, self.UNIT_VET_OFF[0] - 20)[0]
+        # ★S-2（2026-12-30 源码审核）：等级写 `Experience`（G+0x164 float 0/1/2）并同步
+        #   `CurrentRanking`（G+0x150 = 2-等级）；裸块基准 = G+20 ⇒ g_off = -20
+        vet_out = self._vet_read(blk, -20)
         if veterancy is not None:
+            self._vet_write(blk, -20, veterancy)
             vet_out = int(veterancy)
-            struct.pack_into('<i', blk, self.UNIT_VET_OFF[0] - 20, vet_out)
 
         # 伴随 Loco：标准 CLSID + u32 众数裸块（本档该 Loco 样本不足 3 时用内置 Walk/Drive 模板）
         loco_cls_b = snap['loco_guid']
@@ -6625,11 +6648,20 @@ class SaveDoc(object):
             patches.append((lcp, 4, struct.pack('<I', old_n + 1)))
             patches.append((lcp + 4 + 4*old_n, 0, struct.pack('<I', unit_id)))
 
-        # 格占用者键（与克隆法一致：只写键，不碰标记字节）
-        if self.UNIT_CELL_OCC_MODE:
-            tgt_cell = self.cell_offsets().get((cx, cy))
-            if tgt_cell is not None:
-                patches.append((tgt_cell + self.CELL_OCC_OFF, 4, struct.pack('<I', unit_id)))
+        # 格占用（★S-1）：链头 → unit_id（新对象 Next 已在 blk 里接上原链头）、Flag 位
+        #   （载具 0x20 / 步兵 Spot_Index 位）与步兵 InfType（Owner 的 HousesType）
+        if self.UNIT_CELL_OCC_MODE and _tgt_cell_s is not None:
+            kb = struct.unpack_from('<I', pl, _tgt_cell_s + self.CELL_OCC_KIND_OFF)[0]
+            if is_inf:
+                _bit = 1 << self._cell_spot_index(128, 128)   # synth 落点居中（lx/ly 低字节 128）
+            else:
+                _bit = self.CELL_KIND_VEHICLE
+            patches.append((_tgt_cell_s + self.CELL_OCC_OFF, 4, struct.pack('<I', unit_id)))
+            patches.append((_tgt_cell_s + self.CELL_OCC_KIND_OFF, 4,
+                            struct.pack('<I', kb | _bit)))
+            if is_inf:
+                patches.append((_tgt_cell_s + self.CELL_INFTYPE_OFF, 4,
+                                struct.pack('<i', self._house_type_idx(tgt_hkey))))
 
         base_len = len(pl)
         new_pl = bytearray(pl)
@@ -6650,8 +6682,8 @@ class SaveDoc(object):
             'comp_locomotor_kind': loco_kind,
             'cell': (cx, cy), 'key': unit_id, 'template_key': unit_id,
             'house': tgt_hname, 'template_house': tgt_hname, 'house_changed': house_changed,
-            'veterancy': veterancy if veterancy is not None else None,
-            'veterancy_name': self.VET_NAMES.get(veterancy, '沿用众数默认') if veterancy is not None else '默认',
+            'veterancy': vet_out if vet_out in self.VET_NAMES else None,
+            'veterancy_name': self.VET_NAMES.get(vet_out, '未定义'),
             'inst_id': uid, 'loco': loco_kind, 'comp_from': 'synth:%s' % lhex[:8],
             'scaffold_type': t, 'scaffold_idle': True, 'scaffold_no_mission': True,
             'cell_nudge': _nudge,
@@ -7601,6 +7633,24 @@ class SaveDoc(object):
         keep = set(self.IMPORT_KEEP_LOCAL)
         # ★类型键/次类型键：脚手架已经是目标档的正确值，绝不能被参考档覆盖
         keep |= {0x6D4, 0x6D8}
+        # ★★S-10（2026-12-30 源码审核）：指针槽保护改按 `swizzle_slots.json` 的 offs 表 ——
+        #   记录（主记录 + 伴随）里每个 Swizzle 槽的位置 = 20 + this_offset（帧 G 基准），
+        #   这些槽**一律保留脚手架（本档）的值**，绝不抄参考档（会抄入参考档自键 ⇒
+        #   读档 Swizzle 找不到 → 0x6CF350 除零 Internal Error）。
+        #   不再靠数值区间猜"像不像指针"（真实自键有 0x0e0ce98 / 0x1f6a2a60 等区间外值）。
+        try:
+            _szd = {}
+            for _raw, _sz, _offs in self._swizzle_defs():
+                _szd.setdefault(_raw, _offs)
+            _mcls = bytes(self.plain[rec['off']:rec['off'] + 16])
+            _ccls = bytes(self.plain[rec['comp']:rec['comp'] + 16])
+            for _cls, _base in ((_mcls, 0), (_ccls, rec['size'])):
+                for _o in _szd.get(_cls, ()):
+                    _p = _base + 20 + _o
+                    if 0 <= _p < n_all:
+                        keep.add(_p)
+        except Exception:
+            _swallow()
         # ★目标档自己的全局槽也要保住：参考档这些槽多半是 0，抄过来会把目标档的
         #   全局值（新单位从同型号脚手架继承的正确值）冲成 0 —— 等于制造"跟同伴有差异"的怪单位。
         if slots != 'safe':
@@ -7633,16 +7683,15 @@ class SaveDoc(object):
             if alt:
                 self.plain[rec['off'] + 0xB8:rec['off'] + 0xB8 + 4] = struct.pack('<I', alt)
         # ★2026-10-24：`veterancy` 必须**在抄完之后**再写一次。
-        #   等级 `+0x150` 属于"同型号各实例一致"的槽（参考档里可能全是新兵）
-        #   ⇒ full 抄写会把它覆盖回参考档的值，调用方传的 veterancy 就白传了
-        #   （自检实踩：传 2 进来，落地仍是 0）。
-        # ★★§270（2026-10-25）：**只写 `+0x150`，不写 `+0x164`** ——
-        #   玩家三档实测（同一台 E1 在游戏里升到 0/1/2 级）证明记录里只有 `+0x150` 变，
-        #   `+0x164` 三份都是 2.0f；旧代码写 float(2-vet) 会让新单位显示新兵。
+        #   等级两个字段属于"同型号各实例一致"的槽（参考档里可能全是新兵）
+        #   ⇒ full 抄写会把它覆盖回参考档的值，调用方传的 veterancy 就白传了。
+        # ★★S-2（2026-12-30 源码审核）：等级真值 = `Veterancy.Experience`（R+0x164 float
+        #   0/1/2）+ `CurrentRanking`（R+0x150 = 2-等级）。旧注释「只写 +0x150，+0x164
+        #   恒 2.0f」是误读（操纵者三档实测时用的是被写坏的档，2.0f 那台本来就是精英）。
         if veterancy is not None:
             vv = int(veterancy)
             if vv in (0, 1, 2):
-                struct.pack_into('<i', self.plain, rec['off'] + 0x150, vv)
+                self._vet_write(self.plain, rec['off'], vv)
                 info = dict(info)
                 info['veterancy'] = vv
         for attr in ('_urecs', '_uoffs', '_occ', '_blds'):
@@ -7788,8 +7837,13 @@ class SaveDoc(object):
         off = self._tag_objs_by_key().get(k_tag)
         if off is None:
             return None
+        # ★S-7（2026-12-30 源码审核）：`_tag_objs_by_key()` 返回 TagTypeClass 的 CLSID
+        #   起点 G；源码 `Persistence` 在 this+156（0x9C）⇒ 存档位置 G+20+0x9C = **G+0xB0**。
+        #   旧代码直接 G+0x9C 落在 Name 字符串尾全 0 区，恒返回 0。
+        if off + 0xB4 > len(self.plain):
+            return None
         try:
-            return struct.unpack_from('<i', self.plain, off + 0x9C)[0]
+            return struct.unpack_from('<i', self.plain, off + 0xB0)[0]
         except Exception:
             return None
 
@@ -7990,27 +8044,43 @@ class SaveDoc(object):
     #   ★★2026-10-23（§196）补 `+0xC8`：全库 402 档统计，**所有 done 建筑无一例外
     #     `+0xC8 == -1`**（4294967295）；而"建造中"是 6 / 18 这类**帧号**。
     #     塔写成 done 但 `+0xC8` 还留在 18 ⇒ 引擎照第 18 帧画 ⇒ **无头**（T25_A 实测）。
+    # ★★★S-6（2026-12-30 源码审核）：这批键的真实成员名（base = G+72 = this+52）——
+    #   旧注释/常量把其中几个当成了「帧号 / 完成度相位」，源码核对后是错位的：
+    #     '+0xAC'(120)  → this+172  CurrentMission（MISSION_GUARD=5）
+    #     '+0xC8'(128)  → this+180  QueuedMission（写 -1 = MISSION_NONE）
+    #     '+0xBC'(136)  → this+188  MissionStatus（**不是** SuspendedMission）
+    #     '+0xD0'(156)  → this+208  UpdateTimer（TimerStruct this+200 起 12B）内部字段
+    #                     （不是"完成度相位"）
+    #     '+0x10C'(216) → this+268  StageClass.Rate（StageClass 在 this+248；原生恒 0）
+    #                     （不是"当前帧号"：真当前帧 Stage 在 this+248 = base+196）
+    #     '+0x534'(1280)→ this+1332 BState
+    #     '+0x6E4'(1712)→ this+1764 ActuallyPlacedOnMap
+    #   ⚠ 旧「跳到完成态 / 重播建造动画」配方与六态判据都建立在这批错位字段上；
+    #     p593 六联对照已证字节克隆楼改这些字段补不全模型（缺引擎原生初始化/动画挂接）。
+    #     残缺楼请走「触发法引擎原生建造」（行为 125：ForceCreate + Grand_Opening）。
+    #     以下 API 仅保留作历史实验/兼容，UI 入口已下线（S-6）。
     BLD_ANIM_OFF = {'+0xAC': 120, '+0xC8': 128, '+0xBC': 136, '+0xD0': 156,
                     '+0x10C': 216, '+0x534': 1280, '+0x6E4': 1712}
     BLD_ANIM_OFF_ALIAS = {'+0xFC': '+0x10C', '+0x6E0': '+0x6E4'}   # 旧标签兼容
-    # ★★★★★ 2026-11-17 定案：**建筑「耗能/工作」= BuildingClass::HasPower**
-    #   对应地编「建筑选项」第 10 栏（地图 `[Structures]` 第 10 个字段 `POWERED_ON`），
-    #   文档原话：「为 0 则不考虑耗电量，不能使用武器或生产单位，不播放工作动画；
-    #   **发电的还是正常发电**」。
-    #   实证（2026-11-17，`SAVE41BB.SAV` 两座 GAPILE，地图分别写 0 / 1，游戏自己存的档）：
-    #     base 帧 +1580（对象 +0x660）= **HasPower**      → 0 / 1 与地图逐一对上
-    #     base 帧 +1684（对象 +0x6C8）= **WasOnline**     → 同上（Update 的上次状态）
-    #     base 帧 +1718（对象 +0x6EA）= **StuffEnabled**  → 同上（Enable/DisableStuff 的状态）
-    #   玩家游戏内验收：「0 的那座兵营不能生产单位」（与文档一致）。
-    #   ★三处必须**一起写**：引擎每次 Update 比较 HasPower 与 WasOnline，不一致就调
-    #     UpdatePowered 按实时电力重算 ⇒ 只改 +1580 会被立刻抹平。
-    #     （两轮实测：只改 `+1580`、或只改地图 `POWERED_ON`，读档后都被拉回 1。）
-    #   ★只对**耗电建筑**有意义：GAPOWR/NAPOWR 是发电建筑、本身不吃电，引擎强制把它
-    #     算成 1 —— 同一张地图里两座电厂写 0/1，存档里是 **1/1**（`SAVE5AF1.SAV` 实测）。
-    BLD_HASPOWER_OFF = 1580        # base 帧 → 对象 +0x660
-    BLD_WASONLINE_OFF = 1684       # base 帧 → 对象 +0x6C8
-    BLD_STUFFENABLED_OFF = 1718    # base 帧 → 对象 +0x6EA
-    BLD_POWER_OFFS = (1580, 1684, 1718)
+    # ★★★S-4（2026-12-30 源码审核）：按 building.h 成员声明确认真名（base = G+72 = this+52）：
+    #     base+1580 = this+1632 = **IsOn**（Turn_On/Turn_Off 维护；地编 `POWERED_ON` 落点）
+    #     base+1684 = this+1736 = **WasOnline**（AI 每帧算出的"上一帧是否在线"缓存；
+    #                              Turn_On/Turn_Off 源码根本不写它，由下一帧 AI 自己同步）
+    #     base+1718 = this+1770 = **IsPoweredOn**（Power_On/Power_Off 与 IsOn 同时写：
+    #                              同步启用/禁用 LightSource / 激光栅栏 / 裂缝 / Powered 动画）
+    #   源码 `IsPowerOnline()` = `(IsOn || Overpowerers.Count() >= 2)` && EMPLock==0
+    #        && Strength != 0 && (非耗电 || House->Power_Fraction() >= 1.0 || 超频>=2) && ...
+    #    ⇒ ① 超频步兵 ≥2 时 IsOn=0 仍可能算在线；② 原生档大量 `(IsOn=1, WasOnline=0)`
+    #      是正常态（`NelOnline` 缓存还没被下一帧 AI 同步），旧代码把它当"中间态异常"误报。
+    #   写操作只动 IsOn + IsPoweredOn；WasOnline 不写（避免篡改 AI 的比较基准）。
+    #   发电建筑（GAPOWR 等）引擎强制算通电，写 0 可能不生效（旧实测 SAVE5AF1 见日志）。
+    BLD_ISON_OFF = 1580           # base 帧 → 对象 this+1632（旧名 HasPower，真名 IsOn）
+    BLD_WASONLINE_OFF = 1684      # base 帧 → 对象 this+1736（只读展示，不写）
+    BLD_ISPOWEREDON_OFF = 1718    # base 帧 → 对象 this+1770（旧名 StuffEnabled，真名 IsPoweredOn）
+    BLD_HASPOWER_OFF = BLD_ISON_OFF           # 旧名兼容别名
+    BLD_STUFFENABLED_OFF = BLD_ISPOWEREDON_OFF  # 旧名兼容别名
+    BLD_POWER_OFFS = (BLD_ISON_OFF, BLD_ISPOWEREDON_OFF)   # 写操作的两个字段
+    BLD_POWER_READ = (BLD_ISON_OFF, BLD_WASONLINE_OFF, BLD_ISPOWEREDON_OFF)
     # ★★★「动画已完成」标记 = 这两个值同时成立（8989 栋里**各自只有 1 栋**不同）：
     #     +0x10C == 0   +0x534 == 1
     #   ⚠ `+0xD0` **不能**当通用判据 —— 它在 GAPOWR 上是 100，但 ATESLA/GTGCAN 等
@@ -8348,28 +8418,42 @@ class SaveDoc(object):
     }
     # 血量（满血 = 规则里的 Strength；两份同改）
     UNIT_HP_OFF = (128, 132)
-    # ★2026-10-18 21:4x：**等级（Veterancy）** = 一对孪生字段
-    #   `+0x150` = int（0 新兵 / 1 老兵 / 2 精英；-1 见下）,
-    #   `+0x164` = float(2 − 等级)（0→2.0 / 1→1.0 / 2→0.0）。
-    #   证据（1394 个单位的全档不变量，**0 例违例**）：
-    #     +150=0 → +164=2.0f ×1100、+150=1 → 1.0f ×38、+150=2 → 0.0f ×245、
-    #     +150=-1 → 0.0f ×11（SLAV 等，疑似"未初始化/不参与"）。
-    #   为什么判定它是等级：整档 1394 条记录里，**只有这两列出现 0/1/2 三级取值且严格配对**
-    #   （E1 55 条里除它俩外没有任何字段呈 3 值分布）。
-    #   ⚠ 改等级必须**两个一起改**（引擎载入可能按其中之一重算另一个）。
-    #   ★★2026-10-18 21:43 **游戏内验收通过**（样本 `E:\YURI\等级矩阵_4个大兵.SAV`，
-    #     同一个档里 4 个大兵只有这两列不同）：玩家判读 =「0级一个、1级一个、三级二个」。
-    #     ⇒ ① **`+0x150` 就是 Veterancy**（0/1/2 依次对应 无星/一级/三级）；
-    #        ② **故意错配的那一个（150=2 但 164=2.0）照样显示三级** ⇒ 显示只看 `+0x150`。
-    #   ★★★2026-10-25 §270 玩家三档实测（`E1_等级0/1/2_*.SAV`，同一台 E1 @(211,291)
-    #     在游戏里升到三个等级）：**记录内只有 `+0x150` 这 1 个字节不同**，
-    #     `+0x164` 三份**全是 2.0f**。⇒ 结论修正：
-    #       · 写等级**只写 `+0x150`**；
-    #       · 旧代码"成对改写" `+0x164 = float(2−vet)`（精英→0.0）是**错的** ——
-    #         实测后果：新放的"精英"兵在游戏里显示**新兵**（写 0.0 反而被判成异常状态）。
-    #     `UNIT_VET_OFF[1]` 保留只为兼容老脚本，**不要再写它**。
-    UNIT_VET_OFF = (0x150, 0x164)
+    # ★★★S-2（2026-12-30 源码审核定案）：等级真值 = `Veterancy.Experience`
+    #   `R+0x164`（this+0x150，float）：0.0 新兵 / 1.0 老兵 / 2.0 精英
+    #   （`Is_Rookie` 0<=e<1、`Is_Veteran` 1<=e<2、`Is_Elite` e>=2；精英武器只看 e>=2.0f）。
+    #   `CurrentRanking` = `R+0x150`（this+0x13C，int）是 `Remaining_Levels()` 的缓存：
+    #   新兵 2 / 老兵 1 / 精英 0（"距满级还差几级"），引擎每帧 AI 按 Experience 重算覆写。
+    #   旧「只写 +0x150=等级」与「写 float(2-vet)」两套推论都被源码+实测推翻：
+    #   写错字段 ⇒ 请求老兵/精英全落地成新兵（Experience=0）。
+    #   统一走 `_vet_write()`（两个一起写：Experience=等级、CurrentRanking=2-等级）。
+    UNIT_VET_OFF = (0x150, 0x164)   # 保留给老脚本；[0]=CurrentRanking(2-vet)，[1]=Experience(0/1/2)
+    VET_RANK_OFF = 0x150
+    VET_EXP_OFF = 0x164
+    VET_EXP_BY_LEVEL = (0.0, 1.0, 2.0)
     VET_NAMES = {0: '新兵', 1: '老兵', 2: '精英'}
+
+    def _vet_read(self, buf, g_off):
+        """读单位等级（0/1/2），按源码 `Veterancy.Experience`（G+0x164 float）判定。
+        `g_off` = 帧起点 G 相对 buf 起点的偏移（synth 裸块传 -20，记录帧/plain 传 rec['off']）。"""
+        if g_off < 0 or g_off + self.VET_EXP_OFF + 4 > len(buf):
+            return None
+        try:
+            e = struct.unpack_from('<f', buf, g_off + self.VET_EXP_OFF)[0]
+        except struct.error:
+            return None
+        if e >= 2.0:
+            return 2
+        if e >= 1.0:
+            return 1
+        return 0
+
+    def _vet_write(self, buf, g_off, vet):
+        """写单位等级：`Experience`（G+0x164 float 0/1/2）+ `CurrentRanking`（G+0x150 = 2-等级）。"""
+        vet = int(vet)
+        if vet not in self.VET_NAMES:
+            raise ValueError('等级只能是 0（新兵）/1（老兵）/2（精英），收到 %r' % (vet,))
+        struct.pack_into('<f', buf, g_off + self.VET_EXP_OFF, self.VET_EXP_BY_LEVEL[vet])
+        struct.pack_into('<i', buf, g_off + self.VET_RANK_OFF, 2 - vet)
     CELL_GUID = bytes.fromhex('ce99bfc18c1ad2118175006008055bb5')     # CellClass
 
     def _cell_by_key(self):
@@ -8468,6 +8552,167 @@ class SaveDoc(object):
     OVERLAY_HARD_WALLS = ('CYCL', 'BARB', 'WOOD', 'FENC')
     CELL_KIND_VEHICLE = 0x20
     CELL_KIND_BUILDING = 0x80
+
+    # ★★★S-1（2026-12-30 源码审核）：格占用是**对象链表**（OccupierPtr + Next），不是单键槽。
+    #   源码 `CellClass::Load`（cell.cpp:2948）保留这两条链：格 `G+0xF8`（this+0xE4）
+    #   = `OccupierPtr`（链头，经 Swizzle），对象 `G+68`（this+0x30 = ObjectClass::Next，
+    #   经 Swizzle）；读档后引擎**不重建**它，完全按存档运行。
+    #   链增删（cell.cpp:1228 Occupy_Down / :1266 Occupy_Up）：
+    #     · 非建筑挂接 = 头插：object->Next = 旧链头; OccupierPtr = object；
+    #     · 建筑挂接 = 链非空时沿 Next 找到链尾尾插（object->Next = NULL），链空则当链头；
+    #     · 摘除：是链头 → OccupierPtr = object->Next；否则找前驱 optr->Next = object->Next；
+    #             最后清 object->Next = NULL。
+    #   Flag（G+0x138）：bit0..4 = 步兵 Spot_Index 位，bit5=Vehicle(0x20)，bit7=Building(0x80)。
+    #   InfType（G+0x68，int32 HousesType）：步兵置位时写 Owner().HeapID；清位后
+    #        `(Flag & 0x1C) == 0` 时写 HOUSE_NONE（-1）（infantry.cpp:3392/3406）。
+    OBJ_NEXT_OFF = 68          # ObjectClass::Next（G+20+0x30）
+    CELL_HEAD_OFF = 248        # OccupierPtr 链头（旧 CELL_OCC_OFF）
+    CELL_INFTYPE_OFF = 104     # CellClass::InfType（G+20+0x54），HousesType int32
+    CELL_BRIDGE_INFTYPE_OFF = 108
+    HOUSE_NONE_IDX = -1        # HOUSE_NONE = 0xFFFFFFFF
+
+    @staticmethod
+    def _cell_spot_index(fx, fy):
+        """源码 CellClass::Spot_Index（cell.cpp:2082）：中心 60 内 → 0；否则按 X/Y 象限 → 2/3/4
+        （`index|1` 分支实际不会出现 1）。`fx/fy` = lepton 格内低字节（0..255）。"""
+        dx, dy = int(fx) - 128, int(fy) - 128
+        if dx * dx + dy * dy < 3600:
+            return 0
+        idx = (1 if int(fx) > 128 else 0) | (2 if int(fy) > 128 else 0)
+        return 0 if idx == 0 else idx + 1
+
+    def _cell_chain_gmap(self, pl=None):
+        """自键 → 对象帧起点 G（追踪占链 Next 用）：单位主体 + 建筑主体 + Terrain。"""
+        pl = self.plain if pl is None else pl
+        out = {}
+        for r in self.unit_records():
+            out[r['key']] = r['off']
+        try:
+            for b in self.buildings():
+                g = b['base'] - 72
+                out[struct.unpack_from('<I', pl, g + 16)[0]] = g
+        except Exception:
+            _swallow()
+        try:
+            for t in self.terrain_objects():
+                if t.get('key'):
+                    out.setdefault(t['key'], t['off'])
+        except Exception:
+            _swallow()
+        return out
+
+    def _cell_chain_push(self, pl, cell_off, key, gmap, is_building=False, bridge=False):
+        """按源码 `Occupy_Down` 把 key 挂进该格占用链（建筑尾插 / 其余头插）。"""
+        head_off = cell_off + (self.CELL_BRIDGE_OCC_OFF if bridge else self.CELL_HEAD_OFF)
+        head = struct.unpack_from('<I', pl, head_off)[0]
+        g_self = gmap.get(key)
+        if g_self is None:
+            return {'ok': False, 'note': '找不到对象 %#x 的帧起点，无法维护 Next' % key}
+        if head == key:
+            return {'ok': True, 'note': '已是该格链头（未重复挂接）', 'head_before': head, 'head_after': head}
+        if is_building and head:
+            cur, prev, seen = head, None, set()
+            while cur and cur not in seen:
+                seen.add(cur)
+                g = gmap.get(cur)
+                if g is None:
+                    return {'ok': False, 'note': '格占用链上有未知对象 %#x，拒绝改链' % cur}
+                prev = g
+                nxt = struct.unpack_from('<I', pl, g + self.OBJ_NEXT_OFF)[0]
+                if not nxt:
+                    break
+                cur = nxt
+            struct.pack_into('<I', pl, prev + self.OBJ_NEXT_OFF, key)
+            struct.pack_into('<I', pl, g_self + self.OBJ_NEXT_OFF, 0)
+            return {'ok': True, 'note': '建筑尾插到 %#x 之后（链头不变 %#x）' % (cur, head),
+                    'head_before': head, 'head_after': head}
+        struct.pack_into('<I', pl, g_self + self.OBJ_NEXT_OFF, head)
+        struct.pack_into('<I', pl, head_off, key)
+        return {'ok': True, 'note': '头插：Next=%#x，链头 → %#x' % (head, key),
+                'head_before': head, 'head_after': key}
+
+    def _cell_chain_unlink(self, pl, cell_off, key, gmap, bridge=False):
+        """按源码 `Occupy_Up` 把 key 从该格占用链上摘下（链头改写 Next / 前驱 Next 改写）。"""
+        head_off = cell_off + (self.CELL_BRIDGE_OCC_OFF if bridge else self.CELL_HEAD_OFF)
+        head = struct.unpack_from('<I', pl, head_off)[0]
+        if head == 0:
+            return {'ok': False, 'note': '该格占用链为空（+248=0）', 'head_before': 0}
+        g_self = gmap.get(key)
+        nxt_self = (struct.unpack_from('<I', pl, g_self + self.OBJ_NEXT_OFF)[0]
+                    if g_self is not None else 0)
+        if head == key:
+            struct.pack_into('<I', pl, head_off, nxt_self)
+            if g_self is not None:
+                struct.pack_into('<I', pl, g_self + self.OBJ_NEXT_OFF, 0)
+            return {'ok': True, 'note': '摘链头：链头改为 Next=%#x' % nxt_self,
+                    'head_before': head, 'head_after': nxt_self}
+        cur, seen = head, set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            g = gmap.get(cur)
+            if g is None:
+                return {'ok': False, 'note': '链上有未知对象 %#x，未改' % cur,
+                        'head_before': head}
+            nxt = struct.unpack_from('<I', pl, g + self.OBJ_NEXT_OFF)[0]
+            if nxt == key:
+                struct.pack_into('<I', pl, g + self.OBJ_NEXT_OFF, nxt_self)
+                if g_self is not None:
+                    struct.pack_into('<I', pl, g_self + self.OBJ_NEXT_OFF, 0)
+                return {'ok': True, 'note': '从前驱 %#x 摘除（前驱 Next → %#x）' % (cur, nxt_self),
+                        'head_before': head, 'head_after': head}
+            cur = nxt
+        return {'ok': False, 'note': '链上找不到 %#x' % key, 'head_before': head}
+
+    def _cell_flag_set(self, pl, cell_off, rec, fx, fy, on, owner_idx=None, bridge=False):
+        """按源码 Set/Clear_Occupy_Bit 置/清 Flag 位；步兵同时维护 InfType。"""
+        # 注：Flag 在格 G+0x138 = CELL_OCC_KIND_OFF(312)；不要用已占用的旧名 CELL_FLAG_OFF(-8)
+        foff = cell_off + (self.CELL_ALT_OCC_KIND_OFF if bridge else self.CELL_OCC_KIND_OFF)
+        ioff = cell_off + (self.CELL_BRIDGE_INFTYPE_OFF if bridge else self.CELL_INFTYPE_OFF)
+        flag = struct.unpack_from('<I', pl, foff)[0]
+        cls = rec.get('class')
+        if cls == 'infantry':
+            spot = self._cell_spot_index(fx, fy)
+            bit = 1 << spot
+            if on:
+                after = flag | bit
+                struct.pack_into('<I', pl, foff, after)
+                if owner_idx is not None:
+                    struct.pack_into('<i', pl, ioff, int(owner_idx))
+            else:
+                after = flag & ~bit & 0xFFFFFFFF
+                struct.pack_into('<I', pl, foff, after)
+                if not (after & 0x1C):
+                    struct.pack_into('<i', pl, ioff, self.HOUSE_NONE_IDX)
+            return {'before': flag, 'after': after, 'bit': bit, 'spot': spot}
+        bit = (self.CELL_KIND_VEHICLE if cls == 'vehicle' else
+               (self.CELL_KIND_BUILDING if cls in ('building', 'bld') else None))
+        if bit is None:
+            return {'before': flag, 'after': flag, 'bit': None}
+        after = (flag | bit) if on else (flag & ~bit & 0xFFFFFFFF)
+        if after != flag:
+            struct.pack_into('<I', pl, foff, after)
+        return {'before': flag, 'after': after, 'bit': bit}
+
+    def _house_type_idx(self, hkey):
+        """House 对象键 → HousesType 国家序号（写 CellClass::InfType 用；认不出返回 -1）。"""
+        try:
+            nm = self._house_key_names().get(hkey)
+            if nm:
+                idx = self.country_index_map().get(nm)
+                if idx is None:
+                    idx = self.country_index_map().get(self.norm_house(nm))
+                if idx is not None:
+                    return int(idx)
+        except Exception:
+            _swallow()
+        return self.HOUSE_NONE_IDX
+
+    def _unit_owner_idx(self, pl, g_off):
+        """单位记录 Owner（G+560 = House 对象键）→ HousesType 国家序号（写 InfType 用）。"""
+        try:
+            return self._house_type_idx(struct.unpack_from('<I', pl, g_off + 560)[0])
+        except Exception:
+            return self.HOUSE_NONE_IDX
 
     # ===== §281 Terrain 对象（树 / 石头 / 路牌 / 花…）=====
     #   玩家（2026-10-26 11:41）给了「什么也没有、只有三棵树」的档 `SAVE0029.SAV` 用来定案。
@@ -9131,10 +9376,14 @@ class SaveDoc(object):
             · `+1392/+1394`          —— u16 格坐标
             · `+0x56C`/`+0x570`      —— 两个 u16 (x,y) 副本槽
               （§232 那个"工程师上不了 FV"就是 `+0x570` 被固化成 (0,0)）
-            · 格对象 `+248`          —— 占用者自键：新格写自己，旧格若指向自己则清 0
-        ★§275：`+248`（占用键）与 `+0x138`（占用种类掩码：载具 0x20 / 建筑 0x80 / 步兵 1..0x10）
-          **必须一起维护** —— 只写 `+248` 会在旧格留下"看不见的墙"（玩家实测）。
-          `+308`（`CELL_OCC_FLAG_OFF`）仍然不写（当年"写全 308/312 把克隆弄崩"的教训）。
+            · 格对象占用链（`+248` OccupierPtr 链头 + 对象 `+68` Next，**按源码链表维护**）
+        ★★S-1（2026-12-30 源码审核）：`+248` 是**链表头**（OccupierPtr），对象 `+68` 是 Next：
+          挂新格 = 头插（`object.Next = 旧链头; 链头 = object`），摘旧格 = 链头则改写成
+          `object.Next`、否则改前驱的 Next（源码 Occupy_Down/Occupy_Up）；只覆盖/清 0 链头
+          会跨格串链/脱链（实测）。
+        ★§275：`+0x138`（Flag：载具 0x20 / 建筑 0x80 / 步兵 Spot_Index 位 0..4）必须一起维护。
+          步兵按自己 lepton 子格的 `Spot_Index` 置位，并写 InfType（`+104`）= Owner 的
+          HousesType；清位后 `(Flag & 0x1C)==0` 时 InfType 置 -1（HOUSE_NONE）。
         ⚠ 目标格必须在地图的格对象表里（否则引擎读档会把它挪走）。
         """
         cx, cy = int(cx), int(cy)
@@ -9159,43 +9408,45 @@ class SaveDoc(object):
         if fix_pos_slots:
             for off in self.POS_SLOTS:
                 struct.pack_into('<HH', pl, o + off, cx, cy)
-        # ---- 格归属（`+248` 键 + `+0x138` 占用种类掩码，两者缺一不可，见 §275）----
+        # ★★★S-1（2026-12-30 源码审核）：格归属 = 对象链表 OccupierPtr(+248) + Next(+68)，
+        #   按源码 Occupy_Up / Occupy_Down 维护；Flag 位按 Set/Clear_Occupy_Bit；
+        #   步兵按自己的 lepton 子格 Spot_Index 置位并写 InfType(+104)（不再挑"第一个空 bit"）。
         key = struct.unpack_from('<I', pl, o + 16)[0]
         cofs = self.cell_offsets()
         written = cleared = False
         kind_ops = []
+        chain_ops = []
         tgt = cofs.get((cx, cy))
-        if tgt is not None:
-            struct.pack_into('<I', pl, tgt + self.CELL_OCC_OFF, key)
-            written = True
-            kp = tgt + self.CELL_OCC_KIND_OFF
-            kb = struct.unpack_from('<I', pl, kp)[0]
-            if rec.get('class') == 'vehicle':
-                bit = self.CELL_KIND_VEHICLE
-            else:
-                bit = next((1 << n for n in range(5) if not (kb & (1 << n))), None)
-            if bit is not None and not (kb & bit):
-                struct.pack_into('<I', pl, kp, kb | bit)
-                kind_ops.append({'cell': (cx, cy), 'before': kb, 'after': kb | bit})
-        if old and isinstance(old[0], int):
-            oldc = cofs.get((old[0], old[1]))
-            if oldc is not None and oldc != tgt:
-                if struct.unpack_from('<I', pl, oldc + self.CELL_OCC_OFF)[0] == key:
-                    struct.pack_into('<I', pl, oldc + self.CELL_OCC_OFF, 0)
-                    cleared = True
-                # ★§275：旧格的占用掩码也要清，否则那格变成"看不见的墙"
-                kp = oldc + self.CELL_OCC_KIND_OFF
-                kb = struct.unpack_from('<I', pl, kp)[0]
-                _bit, _note = self._kind_bit_of(rec, kb)
-                if _bit and (kb & _bit):
-                    struct.pack_into('<I', pl, kp, kb & ~_bit & 0xFFFFFFFF)
-                    kind_ops.append({'cell': (old[0], old[1]), 'before': kb,
-                                     'after': kb & ~_bit & 0xFFFFFFFF})
+        oldc = cofs.get((old[0], old[1])) if (old and isinstance(old[0], int)) else None
+        gmap = self._cell_chain_gmap(pl)
+        gmap.setdefault(key, o)
+        owner_idx = (self._unit_owner_idx(pl, o)
+                     if rec.get('class') == 'infantry' else None)
+        # ⚠ 顺序必须是「先摘旧、后挂新」：挂新会改写自己的 Next（Occupy_Down），
+        #   若先挂就把原链的 Next 覆盖掉了（实测把旧链后继写成 0，后继整串脱链）。
+        if oldc is not None and oldc != tgt:
+            ru = self._cell_chain_unlink(pl, oldc, key, gmap)
+            chain_ops.append(dict(ru, op='unlink', cell=old))
+            cleared = bool(ru.get('ok'))
+            # ★§275：旧格的占用掩码也要清，否则那格变成"看不见的墙"
+            fo = self._cell_flag_set(pl, oldc, rec, fx, fy, False)
+            if fo.get('bit') and (fo['before'] & fo['bit']):
+                kind_ops.append({'cell': old, 'before': fo['before'],
+                                 'after': fo['after'], 'bit': fo.get('bit')})
+        if tgt is not None and tgt != oldc:
+            rp = self._cell_chain_push(pl, tgt, key, gmap, is_building=False)
+            chain_ops.append(dict(rp, op='push', cell=(cx, cy)))
+            written = bool(rp.get('ok'))
+            fo = self._cell_flag_set(pl, tgt, rec, fx, fy, True, owner_idx=owner_idx)
+            kind_ops.append({'cell': (cx, cy), 'before': fo['before'],
+                             'after': fo['after'], 'bit': fo.get('bit')})
         self.plain = pl
         self._blds = None
+        self._occ_memo = None
         return {'key': key, 'from': old, 'to': (cx, cy), 'cell_key': nk,
                 'occ_written': written, 'old_cleared': cleared,
-                'kind_ops': kind_ops, 'pos_slots': fix_pos_slots}
+                'kind_ops': kind_ops, 'chain_ops': chain_ops,
+                'pos_slots': fix_pos_slots}
 
     def move_units_at(self, src_cell, dst_cell, fix_pos_slots=True):
         """把**源格上的所有单位**一起挪到目标格 → dict。
@@ -9328,9 +9579,12 @@ class SaveDoc(object):
           2. 屏幕坐标（R+1616/1620，原值非 0 才写）：X += 30*(dx-dy)，Y += 15*(dx+dy)；
           3. 左角 lepton 镜像（R+1632/1636，原值接近 x*256 才写）：按差值平移；
           4. Z 三处（R+184/624/1640）：`lv_delta != 0` 时加 `lv_delta * 416`（跨台地层高度差）；
-          5. 楼 `ANIM_SLOTS` 引用的全部动画对象坐标（g+0xB0/0xB4）按 `dx*256/dy*256` 平移；
-          6. 格占用：先清掉指向本楼 key 的全部旧格槽（4 字段清 0），再把新地基 WxH
-             写成 `+0xF8=key` + 参照本楼原格槽的 `+0xF0/+0x114` + `+0x138` 含 `0x80` Building 位。
+          5. 楼 `BLD_ANIMS_ALL`（源码 `BuildingClass::Anims` 21 槽）引用的全部动画对象坐标
+             （g+0xB0/0xB4）按 `dx*256/dy*256` 平移；
+          6. 格占用（★S-1 源码审核）：旧地基格按源码 `Occupy_Up` **摘链**并只清 Flag 的
+             `0x80`（Building）位；新地基格按 `Occupy_Down` 建筑分支（链非空→链尾尾插）挂链
+             并置 `0x80` 位。**绝不**清/写 `+0xF0`（`OccupiedBy` 国家掩码）与
+             `+0x114`（`OccupyHeightsCoveringMe`），也不拿旧格众数去覆盖新格。
 
         失败（落点不合法）在写任何字节之前抛 `RuntimeError`，存档保持不变。
         """
@@ -9373,15 +9627,6 @@ class SaveDoc(object):
                     extra_slots.append(p)
                 p += self.CELL_STRUCT_STRIDE
         clear_set = sorted(set(old_slots) | set(extra_slots))
-        import collections as _coll
-        f0_bank, f114_bank, k138_bank = _coll.Counter(), _coll.Counter(), _coll.Counter()
-        for s in old_slots:
-            f0_bank[struct.unpack_from('<I', pl, s + 0xF0)[0]] += 1
-            f114_bank[struct.unpack_from('<I', pl, s + 0x114)[0]] += 1
-            k138_bank[struct.unpack_from('<I', pl, s + self.CELL_OCC_KIND_OFF)[0]] += 1
-        tmpl_f0 = (f0_bank.most_common(1)[0][0] if f0_bank else 0) or 1
-        tmpl_f114 = f114_bank.most_common(1)[0][0] if f114_bank else 0
-        tmpl_k138 = (k138_bank.most_common(1)[0][0] if k138_bank else 0)
 
         # ---- ② 建筑自身位置字段（差值平移）----
         px0, py0 = struct.unpack_from('<ii', pl, R + self.BLD_POS_X_R)
@@ -9412,7 +9657,7 @@ class SaveDoc(object):
             amap.setdefault(k, g)
         seen_anim = set()
         anims_moved = 0
-        for off in self.ANIM_SLOTS:
+        for off in self.BLD_ANIMS_ALL:
             v = struct.unpack_from('<I', pl, R + off)[0]
             if not v or v not in amap:
                 continue
@@ -9426,21 +9671,31 @@ class SaveDoc(object):
             struct.pack_into('<i', pl, g + self.ANIM_CELLY_OFF, ay + dy * 256)
             anims_moved += 1
 
-        # ---- ④ 格占用：先清旧、后写新 ----
+        # ---- ④ 格占用（★S-1）：先按 Occupy_Up 摘旧链，再按 Occupy_Down 建筑分支挂新链 ----
+        #   链操作必须「先全部摘、再全部挂」：若新旧地基有重叠格，先挂会让摘链时读到新 Next。
+        gmap = self._cell_chain_gmap(pl)
+        gmap.setdefault(key, R)
+        xy_of_slot = {v: k for k, v in co.items()}
+        bld_rec = {'class': 'building'}
+        chain_ops, flag_ops = [], []
         for s in clear_set:
-            for fo in self.CELL_STRUCT_CLEAR:
-                struct.pack_into('<I', pl, s + fo, 0)
-        kind_after = (tmpl_k138 & ~0x3F) | self.CELL_OCC_BUILDING_BIT
+            ru = self._cell_chain_unlink(pl, s, key, gmap)
+            chain_ops.append(dict(ru, op='unlink', cell=xy_of_slot.get(s)))
+            fo = self._cell_flag_set(pl, s, bld_rec, 0, 0, False)
+            if fo.get('bit') and (fo['before'] & fo['bit']):
+                flag_ops.append({'cell': xy_of_slot.get(s), 'op': 'clear',
+                                 'before': fo['before'], 'after': fo['after']})
         new_n = 0
         for i in range(w):
             for j in range(h):
                 s = co.get((nx + i, ny + j))
                 if s is None:
                     continue
-                struct.pack_into('<I', pl, s + 0xF0, tmpl_f0)
-                struct.pack_into('<I', pl, s + self.CELL_OCC_OFF, key)
-                struct.pack_into('<I', pl, s + 0x114, tmpl_f114)
-                struct.pack_into('<I', pl, s + self.CELL_OCC_KIND_OFF, kind_after)
+                rp = self._cell_chain_push(pl, s, key, gmap, is_building=True)
+                chain_ops.append(dict(rp, op='push', cell=(nx + i, ny + j)))
+                fo = self._cell_flag_set(pl, s, bld_rec, 0, 0, True)
+                flag_ops.append({'cell': (nx + i, ny + j), 'op': 'set',
+                                 'before': fo['before'], 'after': fo['after']})
                 new_n += 1
 
         self.plain = pl
@@ -9457,6 +9712,7 @@ class SaveDoc(object):
         return {'moved': True, 'from': (ox, oy), 'to': (nx, ny), 'type': b['type'],
                 'w': w, 'h': h, 'key': key, 'anims_moved': anims_moved,
                 'cells_written': new_n, 'slots_cleared': len(clear_set),
+                'chain_ops': chain_ops, 'flag_ops': flag_ops,
                 'lv_delta': lv_delta}
 
     def unit_key_refs(self, rec):
@@ -9680,48 +9936,47 @@ class SaveDoc(object):
                 if r.get('cell'):
                     cells_to_clear.add(tuple(r['cell']))
             clear_layers = {}                    # (cx,cy) -> {'occ' / 'bridge'}
+            # ★S-1（2026-12-30 源码审核）：+248/+252 是**链表头**，必须按 Occupy_Up 摘链
+            #   （链头→写 Next；否则改前驱 Next）；直接写 0 会把链上后面的对象全部脱链。
+            gmap = self._cell_chain_gmap(pl)
+            gmap.setdefault(key, off)
             for (cx, cy) in sorted(cells_to_clear):
                 co = cofs.get((cx, cy))
                 if co is None:
                     continue
-                for lname, poff in (('occ', self.CELL_OCC_OFF),
+                for lname, poff in (('occ', self.CELL_HEAD_OFF),
                                     ('bridge', self.CELL_BRIDGE_OCC_OFF),
                                     ('jumpjet', self.CELL_JUMPJET_OFF)):
                     if co + poff + 4 > len(pl):
                         continue
-                    if struct.unpack_from('<I', pl, co + poff)[0] == key:
+                    if struct.unpack_from('<I', pl, co + poff)[0] != key:
+                        continue
+                    if lname == 'jumpjet':
                         struct.pack_into('<I', pl, co + poff, 0)
                         cell_cleared += 1
-                        if lname != 'jumpjet':
+                    else:
+                        ru = self._cell_chain_unlink(pl, co, key, gmap,
+                                                     bridge=(lname == 'bridge'))
+                        if ru.get('ok'):
+                            cell_cleared += 1
                             clear_layers.setdefault((cx, cy), set()).add(lname)
-            # ★★§275：**占用种类掩码（+0x138）必须一起清**。玩家实测：只清 +248 的话，
-            #   删掉的车格子照样"占着"，别的单位开不过去（一辆看不见的车）。
-            #   载具位固定 0x20；步兵位只有在"该格只置了这一位"时才敢认（多步兵不猜）。
-            #   ★P2-3：只清「确实清过该层占用指针」的格/层（避免误清相邻单位/别的层的位）。
+            # ★★§275：**占用种类掩码（+0x138）必须一起清**（按 Set/Clear_Occupy_Bit 语义：
+            #   步兵位按自己的 Spot_Index，清后 Flag&0x1C==0 时 InfType 置 HOUSE_NONE）。
+            _fx = pl[off + self.UNIT_LEPTON_X[0]] & 0xFF
+            _fy = pl[off + self.UNIT_LEPTON_X[0] + 4] & 0xFF
             for (cx, cy) in sorted(clear_layers):
                 co = cofs.get((cx, cy))
                 if co is None:
                     continue
-                for lname, koff in (('occ', self.CELL_OCC_KIND_OFF),
-                                    ('bridge', self.CELL_ALT_OCC_KIND_OFF)):
+                for lname in ('occ', 'bridge'):
                     if lname not in clear_layers[(cx, cy)]:
                         continue
-                    p = co + koff
-                    if p + 4 > len(pl):
-                        continue
-                    kb = struct.unpack_from('<I', pl, p)[0]
-                    bit, note = self._kind_bit_of(rec, kb)
-                    if bit and (kb & bit):
-                        after = kb & ~bit & 0xFFFFFFFF
-                        struct.pack_into('<I', pl, p, after)
+                    fo = self._cell_flag_set(pl, co, rec, _fx, _fy, False,
+                                             bridge=(lname == 'bridge'))
+                    if fo.get('bit') and (fo['before'] & fo['bit']):
                         kind_cleared.append({'cell': (cx, cy), 'layer': lname,
-                                             'before': kb, 'after': after})
-                    elif bit is None and note:
-                        kind_cleared.append({'cell': (cx, cy), 'layer': lname,
-                                             'before': kb, 'after': kb,
-                                             'skipped': note
-                                             if (kb & self.CELL_KIND_INF_MASK)
-                                             else '该格没有对应位'})
+                                             'before': fo['before'], 'after': fo['after'],
+                                             'bit': fo['bit']})
 
         # ---- ④ 删记录（主体 + 伴随）+ 组计数 −1 ----
         if keep_companion:
@@ -9872,8 +10127,10 @@ class SaveDoc(object):
                             if v in types:
                                 tk = v
                                 break
-                    _vk = struct.unpack_from('<i', pl, ro + self.UNIT_VET_OFF[0])[0] \
-                        if size > self.UNIT_VET_OFF[0] + 4 else -1
+                    # ★S-2：等级读 `Veterancy.Experience`（ro+0x164 float），不是
+                    #   `CurrentRanking`（ro+0x150，那是 2-等级 的"剩余级数"缓存）
+                    _vk = (self._vet_read(pl, ro)
+                           if size > self.VET_EXP_OFF + 4 else None)
                     # ★★§269（2026-10-25）：**坐标读取加兜底** —— 原来只按 `+224` 格键查
                     #   `_cell_by_key()`，查不到就把 x/y 记成 None。实测本档 55 台这样"无坐标"，
                     #   包括玩家要删的那台盟军基地车 AMCV：
@@ -9895,7 +10152,7 @@ class SaveDoc(object):
                     out.append({'type': types.get(tk, '?%08x' % (tk or 0)), 'class': cls,
                                 'off': ro, 'size': size, 'comp': co, 'comp_size': csize,
                                 # 等级：-1 / 越界一律给 None（引擎原生档里 SLAV 等出现过 -1）
-                                'veterancy': _vk if _vk in self.VET_NAMES else None,
+                                'veterancy': _vk if _vk in self.VET_NAMES else None,     # 0/1/2（Experience 判定）
                                 'comp_guid': bytes(pl[co:co + 16]),
                                 'loco': self.COMP_GUID_LOCO.get(bytes(pl[co:co + 16]), '?'),
                                 'key': struct.unpack_from('<I', pl, ro + 16)[0],
@@ -9911,11 +10168,14 @@ class SaveDoc(object):
                                 #   与 `obj_options.U_FACING_DES`（改单位朝向落点）同一偏移，改完即所见。
                                 'facing': (struct.unpack_from('<H', pl, ro + 924)[0]
                                            if size > 926 else 0),
-                                'house_key': struct.unpack_from('<I', pl, ro + self.UNIT_HOUSE_OFF[0])[0]
-                                if size > self.UNIT_HOUSE_OFF[0] + 4 else 0,
+                                # ★S-8：当前所属 = Owner（+560）；+352 是 InitialOwner（初始归属）
+                                'house_key': struct.unpack_from('<I', pl, ro + self.UNIT_HOUSE_OFF[1])[0]
+                                if size > self.UNIT_HOUSE_OFF[1] + 4 else 0,
                                 'house': hname.get(
-                                    struct.unpack_from('<I', pl, ro + self.UNIT_HOUSE_OFF[0])[0]
-                                    if size > self.UNIT_HOUSE_OFF[0] + 4 else 0)})
+                                    struct.unpack_from('<I', pl, ro + self.UNIT_HOUSE_OFF[1])[0]
+                                    if size > self.UNIT_HOUSE_OFF[1] + 4 else 0),
+                                'initial_owner': struct.unpack_from('<I', pl, ro + self.UNIT_HOUSE_OFF[0])[0]
+                                if size > self.UNIT_HOUSE_OFF[0] + 4 else 0})
         return out
 
     # ★★★ 2026-10-17 定案：单位实例的**所属方** = 记录 `+352` / `+560` 两份 House 对象键。
@@ -9924,7 +10184,10 @@ class SaveDoc(object):
     #     敌方 APOC +352/+560 = 0x0EEC5178 = YuriCountry
     #   两张「指针表」是**全局**对象登记表（同一张表里同时含 E1 与 APOC 的键），
     #   ⇒ 改所属方**不用**动指针表；阵营布置表里本来就没有单位条目（只有建筑/Special）。
-    UNIT_HOUSE_OFF = (352, 560)
+    # ★S-8（2026-12-30 源码审核）：`+352` = InitialOwner（this+332，初始归属），
+    #   `+560` = Owner（this+540，当前所属）。源码 Captured 只改 Owner；改归属用
+    #   `set_unit_house()`（默认只写 Owner，并清 Target/OldTeam/Team + 排 MISSION_GUARD）。
+    UNIT_HOUSE_OFF = (352, 560)   # [0]=InitialOwner(+352)  [1]=Owner(+560)
 
     def _unit_group_count_pos(self, off):
         """给定一条单位主体记录的起点 `off`，返回它所属**组的计数位置**（= 组首 − 4）。
@@ -10215,11 +10478,23 @@ class SaveDoc(object):
             return max(cnt, key=cnt.get)
         return None
 
-    def set_unit_house(self, unit, house):
-        """把某个单位实例的**所属方**改成目标阵营（`+352`/`+560` 两份同改）。
+    def set_unit_house(self, unit, house, sync_initial=False):
+        """把某个单位实例的**所属方**改成目标阵营（源码 `Captured` 口径：写 Owner + 清账本）。
 
         `unit` = `unit_records()` 里的 dict（用其 `off`）或记录自键（int）。
-        返回 {'house','house_key','off','from','changed'}；认不出阵营则抛 ValueError。
+        返回 {'house','house_key','off','from','changed','cleaned','warnings'}。
+
+        ★S-8（2026-12-30 源码审核）：
+          · 默认**只写当前 Owner**（帧 `+560` = this+540）；`InitialOwner`（`+352` =
+            this+332）是"初始归属"，源码 `Captured` **不改**它 ⇒ `sync_initial=True` 才同改。
+          · 源码 `TechnoClass::Captured`（techno.cpp:4755）/`FootClass::Captured`
+            （foot.cpp:2969）还会：`Assign_Target(NULL)` 清 Target（`+712`）、
+            清 `OldTeam`（`+1096`）、`QueueMission(MISSION_GUARD, true)`（排队任务 `+200` = 5）、
+            旧主 `House->IsHuman` 时 `Team->Remove(this,...)` 清 `Team`（`+1512`）。
+            这里做**零长度可做**的部分：清 Target / OldTeam / Team、
+            QueuedMission 排 MISSION_GUARD(5)，恢复 `Owner(+560)`。
+          · ⚠ 旧小队成员链（TeamClass::Member/Total 计数）未做手术（需改小队对象内部表），
+            清 Team 指针时会在 warnings 里说明 —— 小队账本需要时请到小队页另行处理。
         """
         tgt = self.house_key_of(house)
         if not tgt:
@@ -10234,15 +10509,35 @@ class SaveDoc(object):
                 raise ValueError('找不到自键 %#x 的单位记录' % unit)
             off = cand[0]['off']
         pl = bytearray(self.plain)
-        old = struct.unpack_from('<I', pl, off + self.UNIT_HOUSE_OFF[0])[0]
-        for o in self.UNIT_HOUSE_OFF:
-            struct.pack_into('<I', pl, off + o, tgt)
+        old = struct.unpack_from('<I', pl, off + self.UNIT_HOUSE_OFF[1])[0]
+        nm = self._house_key_names()
+        if int(old == tgt) and not sync_initial:
+            return {'off': off, 'house': nm.get(tgt, house), 'house_key': tgt,
+                    'from': nm.get(old, '0x%08X' % old), 'changed': 0,
+                    'cleaned': [], 'warnings': []}
+        cleaned, warns = [], []
+        if old != tgt:
+            # ---- 按源码 Captured 清理（旧主 != 新主）----
+            for fr, label in ((712, 'Target'), (1096, 'OldTeam'), (1512, 'Team')):
+                v = struct.unpack_from('<I', pl, off + fr)[0]
+                if v:
+                    struct.pack_into('<I', pl, off + fr, 0)
+                    cleaned.append('%s=%#x→0' % (label, v))
+                    if label == 'Team':
+                        warns.append('已清 Team 指针，但旧小队成员链/计数（TeamClass::Member/Total）未改——'
+                                     '若该单位原属作战小队，请到小队页核对账本')
+            qm = struct.unpack_from('<i', pl, off + 200)[0]   # QueuedMission（this+180）
+            if qm != 5:                                        # MISSION_GUARD
+                struct.pack_into('<i', pl, off + 200, 5)
+                cleaned.append('QueuedMission %d→5(MISSION_GUARD)' % qm)
+        struct.pack_into('<I', pl, off + self.UNIT_HOUSE_OFF[1], tgt)   # Owner
+        if sync_initial:
+            struct.pack_into('<I', pl, off + self.UNIT_HOUSE_OFF[0], tgt)   # InitialOwner
         self.plain = pl
         self._blds = None
-        nm = self._house_key_names()
         return {'off': off, 'house': nm.get(tgt, house), 'house_key': tgt,
                 'from': nm.get(old, '0x%08X' % old),
-                'changed': int(old != tgt)}
+                'changed': int(old != tgt), 'cleaned': cleaned, 'warnings': warns}
 
 
     TYPE_GROUP_INF = bytes.fromhex('d8338bae1c06d211aca4006008055bb5')   # InfantryTypeClass 型别组
@@ -11292,10 +11587,33 @@ class SaveDoc(object):
                     if KEY_LO <= v <= KEY_HI and v not in valid:
                         share[o] = share.get(o, 0) + 1
             universal = {o for o, c in share.items() if c >= need}
+        # ★★S-10（2026-12-30 源码审核）：指针槽保护改按 `swizzle_slots.json` 定位 ——
+        #   这些槽读档时必被 Swizzle，槽里任何非本档合法键（不再用数值区间猜"像不像指针"）
+        #   都要清 0。非槽位置仍走旧启发式（值域内 + 非本档键 + 非全员共有）。
+        slot_offs = set()
+        try:
+            _szd = {}
+            for _raw, _sz, _offs in self._swizzle_defs():
+                _szd.setdefault(_raw, _offs)
+            for _cls, _base in ((bytes(blob[0:16]), 0),
+                                (bytes(blob[src['size']:src['size'] + 16]), src['size'])):
+                for _o in _szd.get(_cls, ()):
+                    _p = _base + 20 + _o
+                    if 0 <= _p <= n - 4:
+                        slot_offs.add(_p)
+        except Exception:
+            slot_offs = set()
         # ---- 清 ----
         n_clean = 0
+        for o in sorted(slot_offs):
+            if o in never or o in universal:
+                continue
+            v = struct.unpack_from('<I', blob, o)[0]
+            if v and (o in force_clear or v not in valid):
+                struct.pack_into('<I', blob, o, 0)
+                n_clean += 1
         for o in range(0, n - 3, 4):
-            if o in never:
+            if o in never or o in slot_offs:
                 continue
             v = struct.unpack_from('<I', blob, o)[0]
             if o in force_clear or (KEY_LO <= v <= KEY_HI and v not in valid
@@ -11319,9 +11637,9 @@ class SaveDoc(object):
         实测账目：步兵 +1909 B（1893 记录+伴随 / 8 阵营表 / 4+4 指针表）。
         ⚠ 只能克隆**档内已有**的同类型单位（跨类型会借错子对象，尚未验证）。
 
-        `veterancy`（2026-10-18 新增）：0=新兵 / 1=老兵 / 2=精英；`None` = **沿用模板的等级**
-        （默认行为，等于旧版）。非 None 时把记录 `+0x150`(int) 与 `+0x164`(float 2−n)
-        **成对改写** —— 这两个字段在全档 1394 个单位里严格孪生，必须一起改。
+        `veterancy`（0=新兵 / 1=老兵 / 2=精英；`None` = **沿用模板的等级**）。
+        非 None 时按源码写 `Veterancy.Experience`（G+0x164 float 0/1/2）并同步
+        `CurrentRanking`（G+0x150 = 2-等级）—— 见 `_vet_write()`（S-2 修复）。
         """
         # ★2026-10-28 修：原来 `warnings = []` 在函数中段（约 8966 行）才初始化，
         #   而前面"缺移动方式模板"的 else 分支（约 8890 行）就已经 append ⇒ 那条分支
@@ -11430,23 +11748,14 @@ class SaveDoc(object):
         _scaffold_type = src['type']
         pl = bytearray(self.plain)
         old_key = src['key']
-        # ---- 指针表 ----
-        # ★2026-10-17 21:1x：**少于 2 张表就拒绝写入**。
-        #   加载器的「指针修复归并器」要求 A⊆B（A 表的键必须在 B 表里），
-        #   只往一张表里加键 ⇒ 引擎不认领这个对象（单位在游戏里看不见，或读档弹框）。
-        #   以前只是 warning 仍然照写 —— 大任务档（表有 5189 条）就踩这个坑，改成硬拒绝。
-        tabs = self._key_tables(old_key)
-        if len(tabs) < 2:
-            raise UnitUnavailable(
-                '这份存档里只找到 %d 张全局指针表（正常要 2 张），'
-                '新单位的键无处登记 ⇒ 引擎不会认领它（游戏里看不见 / 读档可能弹框）。\n'
-                '已知情况：超大任务档的指针表条目数远超旧上限，结构可能不止"两张小表"。\n'
-                '安全起见这里**拒绝写入**。要放单位请换一份普通存档，'
-                '或把这份档发给作者排查表结构。' % len(tabs))
-        used = set()
-        for tb in tabs:
-            for k in range(tb['n']):
-                used.add(struct.unpack_from('<I', pl, tb['first'] + 4 * k)[0])
+        # ---- 对象容器登记（★S-3，2026-12-30 源码审核）----
+        #   源码**不存在**「两张全局指针表 A⊆B 归并断言」：旧代码按数值区间猜段
+        #   `_key_tables` + `len(tabs)>=2` 硬门槛会在正常档误拒（SAVE01BE 实测
+        #   「只找到 0 张全局指针表」），还会把 key 插进 `House->Buildings` 等专属向量
+        #   （引擎遍历时当 BuildingClass 强转读错位字段）。
+        #   新单位登记 = 源码容器：主组（本函数末尾插入记录 + 组计数）+ Logic 层 + 地面
+        #   显示层 —— 与玩家已实测通过的 `add_unit_by_synth` 同一套 `_synth_find_layers`。
+        used = set(r0['key'] for r0 in recs)
         new_key = (old_key + 0x8000) & 0xFFFFFFFF
         while new_key in used or pl.find(struct.pack('<I', new_key)) >= 0:
             new_key += 4
@@ -11629,19 +11938,27 @@ class SaveDoc(object):
             if tgt_cell is not None:
                 old_occ = struct.unpack_from('<I', pl, tgt_cell + self.CELL_OCC_OFF)[0]
                 if old_occ and old_occ != src['key']:
-                    warnings.append('目标格 (%d,%d) 原本已被 %#010x 占用，已覆盖' % (cx, cy, old_occ))
+                    warnings.append('目标格 (%d,%d) 原本已被 %#010x 占用（按 Occupy_Down 头插到其前，不脱链）'
+                                    % (cx, cy, old_occ))
+                # ★S-1：新对象 Next（G+68）= 原链头 —— 源码 Occupy_Down 头插，绝不顶掉原链。
+                struct.pack_into('<I', blob, self.OBJ_NEXT_OFF,
+                                 0 if old_occ == src['key'] else old_occ)
                 cell_ops.append((tgt_cell + self.CELL_OCC_OFF, 'write',
-                                 struct.pack('<I', new_key), '格子占用键'))
-                if self.UNIT_CELL_OCC_MODE == 'full':
-                    src_cell = cofs.get((src['x'], src['y'])) if src.get('x') is not None else None
-                    if src_cell is not None:
-                        flag = pl[src_cell + self.CELL_OCC_FLAG_OFF:src_cell + self.CELL_OCC_FLAG_OFF + 4]
-                        kind = pl[src_cell + self.CELL_OCC_KIND_OFF:src_cell + self.CELL_OCC_KIND_OFF + 4]
-                    else:
-                        flag = struct.pack('<I', 0x0001FFFF)
-                        kind = struct.pack('<I', 0x08 if src['class'] == 'infantry' else 0x20)
-                    cell_ops.append((tgt_cell + self.CELL_OCC_FLAG_OFF, 'write', bytes(flag), '格子占用标记'))
-                    cell_ops.append((tgt_cell + self.CELL_OCC_KIND_OFF, 'write', bytes(kind), '格子占用类型'))
+                                 struct.pack('<I', new_key), '格子占用链头'))
+                # ★S-1：Flag 位（载具 0x20 / 步兵按自己的 Spot_Index）与步兵 InfType
+                if src['class'] == 'infantry':
+                    _bit = 1 << self._cell_spot_index(fx, fy)
+                    _oidx = self._unit_owner_idx(blob, 0)
+                else:
+                    _bit = (self.CELL_KIND_VEHICLE if src['class'] == 'vehicle'
+                            else self.CELL_KIND_BUILDING)
+                    _oidx = None
+                _kb = struct.unpack_from('<I', pl, tgt_cell + self.CELL_OCC_KIND_OFF)[0]
+                cell_ops.append((tgt_cell + self.CELL_OCC_KIND_OFF, 'write',
+                                 struct.pack('<I', _kb | _bit), '格子占位'))
+                if _oidx is not None:
+                    cell_ops.append((tgt_cell + self.CELL_INFTYPE_OFF, 'write',
+                                     struct.pack('<i', _oidx), '格 InfType'))
             else:
                 warnings.append('找不到格 (%d,%d) 的格对象 ⇒ 未写格子占用' % (cx, cy))
         # ---- 记录 +408 ----
@@ -11656,22 +11973,22 @@ class SaveDoc(object):
             for _o in self.UNIT_HP_OFF:
                 struct.pack_into('<I', blob, _o, hp)
         # ---- 等级（Veterancy）----
-        # 默认 None = **原样继承模板**（旧行为）。指定时成对改 `+0x150`(int) 与 `+0x164`(float)。
-        vet_out = struct.unpack_from('<i', blob, self.UNIT_VET_OFF[0])[0]
+        # 默认 None = **原样继承模板**（旧行为）。指定时按源码写 `Experience`（G+0x164
+        # float 0/1/2）+ `CurrentRanking`（G+0x150 = 2-等级）。
+        # ★★S-2（2026-12-30 源码审核）：旧「只写 +0x150」会把老兵/精英全写成新兵
+        #   （引擎每帧 AI 按 Experience 重算 CurrentRanking，精英武器也只看 Experience>=2）。
+        vet_out = self._vet_read(blob, 0)
         if veterancy is not None:
             vet = int(veterancy)
             if vet not in self.VET_NAMES:
                 raise ValueError('等级只能是 0（新兵）/1（老兵）/2（精英），收到 %r' % (veterancy,))
-            struct.pack_into('<i', blob, self.UNIT_VET_OFF[0], vet)
-            # ★★§270：**绝不能动 `+0x164`** —— 玩家三档实测证明那里三份都是 2.0f，
-            #   而旧代码写 float(2-vet)（精英→0.0）会让新单位在游戏里显示**新兵**。
+            old_vet = vet_out
+            self._vet_write(blob, 0, vet)
             vet_out = vet
-            if vet != struct.unpack_from('<i', pl, src['off'] + self.UNIT_VET_OFF[0])[0]:
+            if vet != old_vet:
                 warnings.append('等级已改为 %s（模板是 %s）'
                                 % (self.VET_NAMES[vet],
-                                   self.VET_NAMES.get(
-                                       struct.unpack_from('<i', pl, src['off'] + self.UNIT_VET_OFF[0])[0],
-                                       '未定义')))
+                                   self.VET_NAMES.get(old_vet, '未定义')))
         # ---- 阵营对象表 ----
         # 2026-10-17 实测：任务图里单位**本来就不在** House 的对象清单里（清单只有建筑/Special），
         # 所以"找不到条目"是常态、不算错；只有"地图初始布置"式的档里才会命中。
@@ -11716,12 +12033,31 @@ class SaveDoc(object):
             ops.append((roster_ops[0], 'insert',
                         struct.pack('<I', tkey) + struct.pack('<HH', cy, cx), '阵营表'))
             ops.append((roster_ops[1], 'bump', None, '阵营表计数'))
-        for tb in tabs:
-            ops.append((tb['first'] + 4 * tb['n'], 'insert', newb, '指针表'))
-            ops.append((tb['count_pos'], 'bump', None, '指针表计数'))
+        # ★S-3：登记进源码容器（Logic 层 + 地面显示层），不再盲插猜出来的「指针表」
+        _lcp, _mcp = None, None
+        try:
+            _lcp, _mcp = self._synth_find_layers()
+        except Exception:
+            _lcp, _mcp = None, None
+        if _lcp is None or _mcp is None:
+            for tb in self._key_tables(old_key):     # 兜底：旧启发式，只取前两个不同槽
+                if tb['count_pos'] in (_lcp, _mcp):
+                    continue
+                if _lcp is None:
+                    _lcp = tb['count_pos']
+                elif _mcp is None:
+                    _mcp = tb['count_pos']
+        for _cp, _lay in ((_lcp, 'Logic 层'), (_mcp, '地面显示层')):
+            if _cp is None:
+                continue
+            _old_n = struct.unpack_from('<I', pl, _cp)[0]
+            ops.append((_cp + 4 + 4 * _old_n, 'insert', newb, _lay))
+            ops.append((_cp, 'bump', None, _lay + '计数'))
         ops.extend(cell_ops)
-        if len(tabs) < 2:
-            warnings.append('只找到 %d 张指针表（通常 2 张）——新单位可能不被引擎认领' % len(tabs))
+        _n_tables = sum(1 for _c in (_lcp, _mcp) if _c is not None)
+        if _n_tables < 2:
+            warnings.append('只定位到 %d 个对象层容器（正常 2：Logic 层 + 地面显示层）——'
+                            '新单位可能不被引擎认领' % _n_tables)
         ops.sort(key=lambda o: (-o[0], 0 if o[1] == 'bump' else 1))
         base = len(pl)
         for pos, kind, data, _nm in ops:
@@ -11766,7 +12102,7 @@ class SaveDoc(object):
                 # ★§246：清掉了多少个"模板残留的外来运行期指针"（打掉就崩的总根）。
                 #   干净骨架出来的是 0；数字大说明这个档里同型号大多在"执行任务中"。
                 'foreign_ptrs': _n_foreign,
-                'delta': len(pl) - base, 'replaced': nrep, 'tables': len(tabs),
+                'delta': len(pl) - base, 'replaced': nrep, 'tables': _n_tables,
                 'warnings': warnings,
                 'note': '同类型克隆：武器/动画等子对象与模板一致'}
 
@@ -12030,10 +12366,16 @@ class SaveDoc(object):
         不播放工作动画**；但**发电建筑照样发电**。
         ★玩家 2026-11-17 游戏内验收：`POWERED_ON=0` 的兵营「不能生产单位」。
 
-        返回 `{base, type, on, vals, mixed, power, text}`：
-          · `on`   —— 以 `+1580`（HasPower）为准；
-          · `vals` —— 三个联动字节（+1580/+1684/+1718）的当前值；
-          · `mixed`—— 三者不一致 = 引擎跑到一半的中间态（写的时候会一起抹平）；
+        ★S-4（2026-12-30 源码审核）：
+          · `+1580` 真名 **IsOn**（Turn_On/Turn_Off 维护，地编 POWERED_ON 落点）；
+          · `+1684` 是 **WasOnline**（AI 每帧算的"上一帧在线"缓存，原生大量 IsOn=1 而
+            WasOnline=0，不是异常，也不该手写）；
+          · `+1718` 是 **IsPoweredOn**（Power_On/Off 与 IsOn 同写，控灯/激光栅栏/Powered 动画）。
+          真通电看源码 `IsPowerOnline()` = (IsOn || 超频步兵>=2) && 电量够 && 未断电 ...
+
+        返回 `{base, type, on, vals, power, text}`：
+          · `on`   —— 以 `+1580`（IsOn）为准；
+          · `vals` —— 三个字节（IsOn/WasOnline/IsPoweredOn）的当前值（只读展示）；
           · `power`—— rules 里该类型的 `Power=`（正=发电），用于提示"改了没用"。
         """
         base = int(base)
@@ -12043,14 +12385,13 @@ class SaveDoc(object):
         if vt != self.BLD_VTABLE:
             raise RuntimeError('base=0x%08X 处不是设施建筑（vtable=%08X，期望 %08X）'
                                % (base, vt, self.BLD_VTABLE))
-        vals = dict((o, self.plain[base + o]) for o in self.BLD_POWER_OFFS)
+        vals = dict((o, self.plain[base + o]) for o in self.BLD_POWER_READ)
         nm = '?'
         for b in self.buildings():
             if b['base'] == base:
                 nm = b['type']
                 break
-        on = bool(vals[self.BLD_HASPOWER_OFF])
-        mixed = len(set(vals.values())) > 1
+        on = bool(vals[self.BLD_ISON_OFF])
         try:
             pw = self.power_of(nm)
         except Exception:
@@ -12059,22 +12400,22 @@ class SaveDoc(object):
             txt = ('⚡ %s 是**发电**建筑（Power=%+d）：引擎会强制把它算成"通电"，'
                    '这里改不动它（实测两座电厂写 0/1，存档里是 1/1）。' % (nm, pw))
         elif on:
-            txt = '✅ 耗能/工作 = 1（通电，可生产/可开火）'
+            txt = '✅ IsOn = 1（工作开关开：可生产/可开火）'
         else:
-            txt = ('⛔ 耗能/工作 = 0（断电）：不能生产单位、不能用武器、不播工作动画'
+            txt = ('⛔ IsOn = 0（工作开关关）：不能生产单位、不能用武器、不播工作动画'
                    '（发电建筑照样发电）')
-        if mixed:
-            txt += '\n⚠ 三个联动字节不一致（%s）—— 这是中间态，写一次就会统一。' % (
-                '/'.join(str(vals[o]) for o in self.BLD_POWER_OFFS))
-        return {'base': base, 'type': nm, 'on': on, 'vals': vals, 'mixed': mixed,
+        txt += ('\n· 只读状态：WasOnline(缓存)=%d、IsPoweredOn=%d —— 由引擎按实时电力/超频自动刷新，'
+                '与 IsOn 不同属正常；超频步兵≥2 进驻时 IsOn=0 仍可能在线。'
+                % (vals[self.BLD_WASONLINE_OFF], vals[self.BLD_ISPOWEREDON_OFF]))
+        return {'base': base, 'type': nm, 'on': on, 'vals': vals,
                 'power': pw, 'text': txt}
 
     def set_building_power(self, on, base=None, cx=None, cy=None, key=None, idx=None):
         """把一栋建筑的「耗能/工作」写成 on（True=工作 / False=断电）。
 
-        ★**三个字节一起写**（`+1580` HasPower / `+1684` WasOnline / `+1718` StuffEnabled）：
-          引擎每次 Update 会比较 HasPower 与 WasOnline，不一致就调 UpdatePowered
-          按实时电力重算 ⇒ 只写一个会被立刻覆盖（2026-11-17 两轮实测）。
+        ★S-4（2026-12-30 源码审核）：对齐源码 `Turn_On` / `Turn_Off`，写
+        **IsOn（+1580）+ IsPoweredOn（+1718）两处**；**不写 WasOnline（+1684）** ——
+        那是 AI 每帧自己同步的缓存，源码开关函数不碰它（手写反而篡改比较基准）。
         定位优先级 `base` > `key`（记录 +0 = 自键）> `(cx,cy)` > `idx`（0 基，同 `buildings()`）。
         返回 `{base, type, old, new, power, note}`。
         """
@@ -12106,25 +12447,28 @@ class SaveDoc(object):
         vt = struct.unpack_from('<I', pl, g - 52)[0]
         if vt != self.BLD_VTABLE:
             raise RuntimeError('base=0x%08X 处不是设施建筑（vtable=%08X）' % (g, vt))
-        old = pl[g + self.BLD_HASPOWER_OFF]
+        old = pl[g + self.BLD_ISON_OFF]
         for o in self.BLD_POWER_OFFS:
             pl[g + o] = want
         try:
             pw = self.power_of(b['type'])
         except Exception:
             pw = 0
-        note = ('%s @(%d,%d)：耗能/工作 %d → %d（+1580/+1684/+1718 三处同写）'
+        note = ('%s @(%d,%d)：耗能/工作 %d → %d（IsOn/IsPoweredOn 同写，WasOnline 留给引擎）'
                 % (b['type'], b['x'], b['y'], old, want))
+        if not on:
+            note += '；⚠ 若该楼有≥2 超频步兵进驻或电力未恢复，引擎 IsPowerOnline() 仍可能为真'
         if pw and pw > 0:
             note += '；⚠ 发电建筑，引擎会强制算成通电，可能不生效'
         return {'base': g, 'type': b['type'], 'old': old, 'new': want,
                 'power': pw, 'note': note}
 
     def anim_phase_default(self, type_key, base=None):
-        """取「同类型建筑」的 `+0xD0` 众数，当完成度缺省值（§169 in-game 定案）。
+        """[历史实验·已停用 S-6] 取同类型建筑 `+0xD0`（= this+208，UpdateTimer 内部字段）众数。
 
-        为什么不硬编码 100：`+0xD0` 的正常值随建筑类型变 —— GAPOWR=100，ATESLA=14/15/16。
-        唯一可靠的取法是**在同一存档里找同类建筑的众数**（坏的那栋自己是少数派）。
+        ⚠ S-6（2026-12-30 源码审核）：`+0xD0` **不是"完成度相位"**，它是
+        `UpdateTimer`（TimerStruct）内部字段；旧注释「GAPOWR=100 / ATESLA=14/15/16 是相位」
+        属黑箱误读。函数仅保留作历史实验，UI 已不再调用。
         → {'phase': int|None, 'src': 'peers'|'whitelist'|'none', 'n': 同类样本数}
         """
         import collections
@@ -12149,7 +12493,15 @@ class SaveDoc(object):
         return {'phase': None, 'src': 'none', 'n': 0}
 
     def repair_building_anim(self, base, force=False, phase=None, full=False):
-        """把「显示不全 / 一直播」的建筑修好（§170 十四档定稿，in-game 已验）→ dict。
+        """[历史实验·已停用 S-6] 旧「修显示不全/一直播」配方（in-game 旧实验记录）→ dict。
+
+        ★★S-6（2026-12-30 源码审核）：本函数写的字段真名是
+        `CurrentMission / QueuedMission / MissionStatus / UpdateTimer 内部字段 /
+        StageClass.Rate / BState / ActuallyPlacedOnMap` —— 不是"帧号/相位"。
+        p593 六联对照已证：字节克隆楼不论怎么调这些字段都补不全模型；UI 入口已下线。
+        模型残缺请用「触发法引擎原生建造」（行为 125）重建后删旧楼。
+
+        旧行为备忘（仅作历史参考）：
 
         ★六态语义见 `building_anim_state()`：`stuck / frozen / loop / half` 需要修。
           * `'half'`    ⇒ 把 `+0x6E4` 改回 **0**（§193.13 玩家 T21 实测：三塔全 0 ⇒ 全都有头）
@@ -12207,7 +12559,15 @@ class SaveDoc(object):
         self._live_len = None
 
     def make_building_buildup(self, base, full=True, ac=None, fresh=False):
-        """让一栋建筑**重播一遍完整建造动画**（§170 十四档 + §171 四档，in-game 定稿）→ dict。
+        """[历史实验·已停用 S-6] 旧「重播建造动画 / 刚放下」配方（in-game 旧实验记录）→ dict。
+
+        ★★S-6（2026-12-30 源码审核）：本函数写的字段真名见 `BLD_ANIM_OFF` 注释
+        （CurrentMission / QueuedMission / MissionStatus / UpdateTimer 内部字段 /
+        StageClass.Rate / BState / ActuallyPlacedOnMap）——「+0xD0 是相位」「+0x10C 是
+        当前帧」都属黑箱误读；字节克隆楼改这些字段补不全模型（p593 已证）。
+        UI 已下线；新楼请走「触发法引擎原生建造」或 synth 直写。
+
+        旧行为备忘（仅作历史参考）：
 
         `fresh=True`（**2026-10-23 §195 起，「直接落成」走这条**）
             ⇒ 写「**刚放下**」态 `AC=-1 / BC=0 / 10C=0 / 534=1 / 6E4=0`（`+0xD0` 不写，沿用模板）。
@@ -13667,8 +14027,14 @@ class SaveDoc(object):
     HOUSE_ALLIES_OFF = 0x1EC      # u32 位掩码（本版只读不写）
     HOUSE_CREDITS0_OFF = 0x1F0    # int32 起始资金（= 地编 Credits × 100）
     HOUSE_EDGE_OFF = 0x1F4        # int32 enum（North=0）
-    HOUSE_CURPLAYER_OFF = 0x200   # u8：当前玩家（本机）
-    HOUSE_PLAYERCTRL_OFF = 0x201  # u8：人类控制（地编「玩家控制」）
+    # ★S-5（2026-12-30 源码审核）：house.h 成员顺序对齐 —— `+0x200` 是 **IsHuman**
+    #   （是否"人类玩家国家"标志，源码 AI 分支/超武防守/Captured 清小队等都读它），
+    #   `+0x201` 是 **IsPlayerControl**（地编 INI `PlayerControl=` 的唯一落点，
+    #   house.cpp:4075 `IsPlayerControl = ini.Get_Bool(name, "PlayerControl", false)`）。
+    #   旧代码把 +0x200 叫「当前玩家」并和 +0x201 一起写 ⇒ 把 AI 国家标成人类国家。
+    HOUSE_ISHUMAN_OFF = 0x200      # u8：IsHuman（人类玩家国家标志）
+    HOUSE_CURPLAYER_OFF = HOUSE_ISHUMAN_OFF   # 旧名兼容别名，勿当「当前玩家」用
+    HOUSE_PLAYERCTRL_OFF = 0x201  # u8：IsPlayerControl（地编「玩家控制」）
     HOUSE_ATTR_LIMITS = {'iq': (0, 5), 'tech': (0, 10), 'credits': (0, 2147483647)}
 
     def house_obj_off(self, house):
@@ -13702,7 +14068,8 @@ class SaveDoc(object):
         """读一个所属方的地编属性 → `{key,name,off,iq,tech,credits,player_ctrl}`。
 
         `credits` 是**起始资金**（地编 `Credits=` × 100），改它不影响当前金钱。
-        `player_ctrl` 读的是 `+0x201`（人类控制）；`+0x200`（当前玩家）正常档里与它一致。
+        `player_ctrl` 读的是 `+0x201`（IsPlayerControl，地编 `PlayerControl=`）；
+        `cur_player` 读 `+0x200`（实为 **IsHuman** 人类玩家国家标志，S-5 更名，键名保留兼容）。
         """
         key = self.resolve_house(house)
         if key is None:
@@ -13726,8 +14093,11 @@ class SaveDoc(object):
         """写地编「所属方」的四个属性（`None` = 该项不动）。
 
         范围：IQ 0–5 / 科技等级 0–10 / 起始资金 0–2147483647（int32 上限，即"21 亿"）。
-        `player_ctrl` 会**同时写** `+0x201`（人类控制）与 `+0x200`（当前玩家）——
-        正常存档里两者总是一致，只改一个会造出"人类控制但不是当前玩家"的怪状态。
+        `player_ctrl` **只写** `+0x201`（IsPlayerControl）—— 地编 INI `PlayerControl=`
+        源码只写这一个字段（house.cpp:4075/4173），`IsHuman`（`+0x200`）保持原值不动
+        （把它对 AI 国家强改 1 会触发 `IsHuman` 专属分支：AI 挂起/超武防守/改归属清小队等）。
+        对任务模式（GAME_NORMAL）AI 国家由 AI 转人工控制有效；遭遇战的"玩家"由全局
+        `PlayerPtr` 决定，与这两个 bool 无关。
         返回 `{'key','name','old','new','note'}`。
         """
         key = self.resolve_house(house)
@@ -13760,7 +14130,7 @@ class SaveDoc(object):
         struct.pack_into('<i', pl, o + self.HOUSE_TECH_OFF, want['tech'])
         struct.pack_into('<i', pl, o + self.HOUSE_CREDITS0_OFF, want['credits'])
         pl[o + self.HOUSE_PLAYERCTRL_OFF] = 1 if want['player_ctrl'] else 0
-        pl[o + self.HOUSE_CURPLAYER_OFF] = 1 if want['player_ctrl'] else 0
+        # ★S-5：不写 +0x200（IsHuman），保持原值（源码 PlayerControl= 只落 IsPlayerControl）
         ch = []
         for nm, label in (('iq', 'IQ'), ('tech', '科技等级'),
                           ('credits', '起始资金'), ('player_ctrl', '玩家控制')):

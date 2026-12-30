@@ -1574,11 +1574,22 @@ class TriggerEditor(tk.Toplevel):
                                      '（玩家）' if h['is_player'] else '')
                         for h in hs]
                 vals.append('-1 任意所属方')
+                # ★S-11（2026-12-30 源码审核，TActionClass::FindHouseByIndex
+                #   src/taction.cpp:2490 / house2.cpp:145）：还有两类源码支持的特殊值：
+                #   `8997 (0x2325)` → 触发所属方（trig->Get_House()）；
+                #   `4475..4482 (0x117b..0x1182)` → 多人玩家槽 A~H（FindByPlayerAt）。
+                #   注意：-2/-3 是 INI 文本层 <random> 标记，FindHouseByIndex 对它们返回 NULL，
+                #   不作为行为国家参数推荐。
+                extra = [(8997, '触发所属方（同上触发者国家）')] + [
+                    (4475 + i, '多人玩家槽 %s' % chr(ord('A') + i)) for i in range(8)]
+                vals += ['%d %s' % (k, lab) for k, lab in extra]
                 combo['values'] = vals
                 if cur is not None:
                     lab = next((v for v, h in zip(vals, hs) if h['idx'] == cur), None)
                     if lab is None and cur == -1:
-                        lab = vals[-1]
+                        lab = '-1 任意所属方'
+                    if lab is None:
+                        lab = next((('%d %s' % (k, l)) for k, l in extra if k == cur), None)
                     if lab is None:
                         lab = '%d（表里没这一项）' % cur      # 模型加了阵营：原样显示，别吞掉
                         combo['values'] = vals + [lab]

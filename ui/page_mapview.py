@@ -338,9 +338,10 @@ class MapViewPage(object):
                                   lambda *a: self.mv_ev.set(self._mv_ev_var.get()))
         st_obj = ttk.Style(self)
         st_obj.configure('MvInline.TButton', padding=(6, 1))
+        # ★S-6（2026-12-30 源码审核）：下线「修完成态」「查卡楼」两个黑箱入口
+        #   （旧配方改的是 CurrentMission/QueuedMission/MissionStatus/UpdateTimer 内部字段/
+        #    Stage.Rate，不是"帧号/相位"；p593 起残缺楼统一走「触发法」引擎原生重建）。
         for _txt, _tip_txt, _cmd in (
-                ('修完成态', '修成完成态（选中格）：旧楼补完成态动画', self.mv_fix_anim),
-                ('查卡楼', '扫描全档卡住的建筑', self.mv_scan_anim),
                 ('补动画', '补齐建筑动画 (anim)', self.mv_add_anim),
                 ('通电', '通电（选中格）：开启建筑耗能/工作', lambda: self.mv_set_power(True)),
                 ('断电', '断电（选中格）：关闭建筑耗能/工作', lambda: self.mv_set_power(False)),
@@ -357,8 +358,7 @@ class MapViewPage(object):
         for _ev in ('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'):
             _m3.add_radiobutton(label='事件：' + _ev, value=_ev, variable=self._mv_ev_var)
         _m3.add_separator()
-        _m3.add_command(label='⏩ 修成完成态（选中格）', command=self.mv_fix_anim)
-        _m3.add_command(label='🔍 扫描全档卡住的建筑', command=self.mv_scan_anim)
+        # ★S-6：修完成态 / 查卡楼 已下线（模型残缺请用「触发法」引擎原生重建）
         _m3.add_command(label='✨ 补齐建筑动画(anim)', command=self.mv_add_anim)
         _m3.add_separator()
         _m3.add_command(label='⚡ 通电（选中格）', command=lambda: self.mv_set_power(True))
