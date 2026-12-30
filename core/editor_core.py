@@ -6247,10 +6247,12 @@ class SaveDoc(object):
         '4527584a3998d111b70900a024ddafd1': True,    # DropPod
         '4327584a3998d111b70900a024ddafd1': False,   # Tunnel
     }
-    # 首批已游戏内全绿验证的移动方式：Walk 步兵、Drive 载具（其余 Loco 暂不冒进，走旧逻辑）
+    # 已确认结构支持的移动方式：Walk 步兵、Drive 载具（玩家实测全绿）+ Hover 悬浮地面载具（SAPC 两栖运兵车等，
+    # `In_Which_Layer` 返回 LAYER_GROUND=2，无 haspiggy 尾，已补真实 Hover 众数伴随模板）
     SYNTH_ENABLED_LOCO = {
         '4427584a3998d111b70900a024ddafd1',   # Walk
         '4127584a3998d111b70900a024ddafd1',   # Drive
+        '4227584a3998d111b70900a024ddafd1',   # Hover
     }
     # 跨档正常地面样本（步兵 21 / 载具 12）算出的 u32 众数裸块（zlib+base85），用于本档正常样本不足时兜底
     _SYNTH_BUILTIN_B85 = {
@@ -6258,6 +6260,12 @@ class SaveDoc(object):
         'veh': "c-kw7sb>fQVjm!O0pfdW1Q^(tMliquG8+$=@~9oB*nc1ZnR9`i0gM@eY(}UWMl5DAfyE;j8dfrZF$}Om%>tW;1ST;vFmy9R*nDVa@krFc?O|lZ?iW@hHoAM}{6_%vFkwPdd*H%GepHbU_NX)_=mom_{^SA%X<`DIjCdggl=^DGv<VQmK>Y~wE2e)??PVmwd=5+@QHFs8NbW~ZN2CCpdU3`Plx+dT4iIKqZayLnIiQL&U=ha$e(gqz4`4cHf~9%9c?`EaIJ-b1nGr{J0n-(Jbx7#};zuqZelw9Yact!VBffG5OZo@P;m8-rWf3gydYKXO8aT|vmqr)~xIu|wC6TG=gFSM%zyNx<;8KInjUYJ|AWbR$j|1RyFVT64lyVO_WdOxNZn(kf$d4RX*xZIUZw@9lh$bXXO*XZ{2XB0lP-oG|4FJg#-3b",
         'walk': "c-muNzy?0pW2X^-ABX{JK?9u",
         'drive': "c-muNzy?0pLm3VbO2PqM1wWKdE!MRNI`{yp{(^nG%X2S@@N4$}|NpP&z+y503a1TO",
+        'hover': "c-lL$wvOS?nmUFH4}Xb*Fe4)a0}}&oaHfcXL8zR8p%Tch=YtAz!DJuUqtYMjPkxg48)NXn9^D)O$(s~y",
+    }
+    SYNTH_LOCO_BUILTIN_KEY = {
+        '4427584a3998d111b70900a024ddafd1': 'walk',
+        '4127584a3998d111b70900a024ddafd1': 'drive',
+        '4227584a3998d111b70900a024ddafd1': 'hover',
     }
     _swizzle_szoffs_cache = None
     _synth_builtin_raw_cache = None
@@ -6371,7 +6379,7 @@ class SaveDoc(object):
         """
         t = str(type_name).strip().upper()
         if not self.can_synth_unit(t):
-            raise UnitUnavailable('型号 %s 暂不支持纯源码直写（当前限 Walk 步兵 / Drive 载具）' % t)
+            raise UnitUnavailable('型号 %s 暂不支持纯源码直写（当前支持 Walk 步兵 / Drive 载具 / Hover 悬浮载具）' % t)
         cx, cy = int(cx), int(cy)
         lim = self.coord_limit()
         if not (0 <= cx < lim[0] and 0 <= cy < lim[1]):
@@ -6488,13 +6496,20 @@ class SaveDoc(object):
                 break
             pos = j + 1
             if j + 20 + lsize <= len(pl):
-                lb = bytes(pl[j+20:j+20+lsize])
-                lsamples.append(struct.unpack('<%dI' % (lsize // 4), lb))
-        if len(lsamples) >= 3:
+                # 只取像是真伴随帧的样本（首 4 字节为静态 vptr），排除普通数据里的 CLSID 字节巧合
+                v0 = struct.unpack_from('<I', pl, j + 20)[0]
+                if 0x00400000 <= v0 <= 0x00C00000:
+                    lb = bytes(pl[j+20:j+20+lsize])
+                    lsamples.append(struct.unpack('<%dI' % (lsize // 4), lb))
+        if len(lsamples) >= 1:
             lblk = bytearray(self._synth_u32_mode(lsamples))
+        elif lhex in self.SYNTH_LOCO_BUILTIN_KEY:
+            # ★只取同类型 Loco 的内置模板，严禁跨类型拿 Drive 块塞 Hover（尺寸不同会流错位）
+            lblk = bytearray(self._synth_builtin_raw(self.SYNTH_LOCO_BUILTIN_KEY[lhex]))
         else:
-            lblk = bytearray(self._synth_builtin_raw('walk' if lhex == '4427584a3998d111b70900a024ddafd1' else 'drive'))
-            lblk = lblk[:lsize]
+            raise UnitUnavailable('本档无该移动方式伴随样本且无内置模板（%s）' % lhex[:8])
+        lblk = (bytes(lblk) + b'\x00' * lsize)[:lsize]
+        lblk = bytearray(lblk)
         for mo in szoffs[loco_cls_b][1]:
             if 0 <= mo <= lsize - 4:
                 struct.pack_into('<I', lblk, mo, 0)
@@ -6515,17 +6530,41 @@ class SaveDoc(object):
         unit_recs = [r for r in recs if r['class'] != 'infantry']
         logic_cp, map_cp = self._synth_find_layers()
         patches = []
+        # 主向量组插入（Save_Vector = [count][帧×count]，组内紧挨下一组 count，Put_All 固定顺序）：
+        #   非空组：组 count 在首记录 CLSID 帧起点 st−4；
+        #   空组：只是一个 4B 的 0，位于下一组 count 前 4 字节（Units 空→UnitTypes count−4；
+        #         Infantry 空→BuildingTypes count−4），写入前强校验候选位置值==0，否则拒绝。
         if is_inf:
-            if not inf_recs:
-                raise UnitUnavailable('本档 Infantry 主组为空，直写暂不支持从零建主组')
-            inf_cp = min(r['off'] for r in inf_recs) - 4
-            patches.append((inf_cp, 4, struct.pack('<I', struct.unpack_from('<I', pl, inf_cp)[0] + 1)))
+            if inf_recs:
+                inf_cp = min(r['off'] for r in inf_recs) - 4
+                cnt_val = struct.unpack_from('<I', pl, inf_cp)[0]
+            else:
+                bt_cls = bytes.fromhex('db338bae1c06d211aca4006008055bb5')   # BuildingTypeClass
+                bt_st = pl.find(bt_cls)
+                bt_cp = (bt_st - 4) if bt_st > 4 else -1
+                if bt_cp < 0 or struct.unpack_from('<I', pl, bt_cp)[0] == 0:
+                    raise UnitUnavailable('未定位到 BuildingTypes 组以放置空 Infantry 组')
+                inf_cp = bt_cp - 4
+                cnt_val = struct.unpack_from('<I', pl, inf_cp)[0]
+                if cnt_val != 0:
+                    raise UnitUnavailable('空 Infantry 组 count 校验不成立（%d），拒绝写入' % cnt_val)
+            patches.append((inf_cp, 4, struct.pack('<I', cnt_val + 1)))
             patches.append((inf_cp + 4, 0, frame))
         else:
-            if not unit_recs:
-                raise UnitUnavailable('本档 Units 主组为空，直写暂不支持从零建主组')
-            unit_cp = min(r['off'] for r in unit_recs) - 4
-            patches.append((unit_cp, 4, struct.pack('<I', struct.unpack_from('<I', pl, unit_cp)[0] + 1)))
+            if unit_recs:
+                unit_cp = min(r['off'] for r in unit_recs) - 4
+                cnt_val = struct.unpack_from('<I', pl, unit_cp)[0]
+            else:
+                idx = self.unit_type_index()
+                ut_offs = [v['off'] for v in idx.values() if v.get('class') == 'vehicle']
+                if not ut_offs:
+                    raise UnitUnavailable('本档 UnitTypes 组为空，无法定位空 Units 组')
+                ut_cp = min(ut_offs) - 4
+                unit_cp = ut_cp - 4
+                cnt_val = struct.unpack_from('<I', pl, unit_cp)[0]
+                if cnt_val != 0:
+                    raise UnitUnavailable('空 Units 组 count 校验不成立（%d），拒绝写入' % cnt_val)
+            patches.append((unit_cp, 4, struct.pack('<I', cnt_val + 1)))
             patches.append((unit_cp + 4, 0, frame))
 
         for lcp in (logic_cp, map_cp):
@@ -6549,7 +6588,9 @@ class SaveDoc(object):
             if hasattr(self, attr):
                 setattr(self, attr, None)
 
-        loco_kind = 'Walk' if lhex == '4427584a3998d111b70900a024ddafd1' else 'Drive'
+        loco_kind = {'4427584a3998d111b70900a024ddafd1': 'Walk',
+                     '4127584a3998d111b70900a024ddafd1': 'Drive',
+                     '4227584a3998d111b70900a024ddafd1': 'Hover'}.get(lhex, lhex[:8])
         return {
             'method': 'synth_direct',
             'mode': '源码直写（零骨架）',

@@ -59,8 +59,9 @@ def test_on(path, label):
             house = None
 
     placed = []
+    sapc_t = 'SAPC' if doc.can_synth_unit('SAPC') else 'HTNK'
     specs = [
-        ('GGI', True, None, 2),     # 步兵、精英 veterancy=2
+        (sapc_t, True, None, 2),     # 若支持 Hover 则直接测 SAPC 两栖运兵车
         ('HTNK', False, house, 1),  # 载具、指定 house、老兵 veterancy=1
         ('GGI', True, None, None),
         ('HTK' if doc.can_synth_unit('HTK') else 'HTNK', False, None, 0),
@@ -159,7 +160,7 @@ def test_on(path, label):
 
 if __name__ == '__main__':
     tot = [0, 0]
-    for p in (r'D:/YURI/SAVE01BE_修改.SAV', r'D:/YURI/SAVE6EC4.SAV'):
+    for p in (r'D:/YURI/SAVE01BE_修改.SAV', r'D:/YURI/SAVE6EC4.SAV', r'D:/YURI/SAVE2C3E.SAV'):
         if os.path.exists(p):
             s = test_on(p, p)
             tot[0] += s[0]; tot[1] += s[1]
