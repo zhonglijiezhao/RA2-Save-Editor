@@ -9836,6 +9836,15 @@ class SaveDoc(object):
         if not (1000 <= size <= 5000 and 60 <= csize <= 400):
             raise RuntimeError('记录尺寸异常（size=%d comp_size=%d），拒绝删除' % (size, csize))
         key = struct.unpack_from('<I', pl, off + 16)[0]
+        # ★S-8b（2026-12-30）：若该单位挂在活动小队里，先按源码 TeamClass::Remove 摘除
+        #   （零长度写入，偏移不变）。必须放在 unit_key_refs() 之前 —— 小队成员链里指向
+        #   本键的那一处会被 unit_key_refs 归为 other 而误拒删除；先摘干净再体检。
+        team_detach = None
+        try:
+            team_detach = self.detach_unit_from_team({'off': off})
+        except Exception as _e:
+            team_detach = {'cleaned': [], 'warnings': ['小队摘除失败：%s' % _e]}
+        pl = bytearray(self.plain)
         refs = self.unit_key_refs(rec)
         others = [r for r in refs if r['kind'] == 'other']
         foreign = [r for r in refs if r['kind'] in ('foreign_unit', 'foreign_bld')]
@@ -10014,7 +10023,8 @@ class SaveDoc(object):
                 'kind_cleared': kind_cleared,
                 'kept_companion': bool(keep_companion),
                 'comp_zeroed': comp_zeroed,
-                'cleared_refs': cleared_refs, 'refs': refs}
+                'cleared_refs': cleared_refs, 'refs': refs,
+                'team_detach': team_detach}
 
     def soft_remove_unit(self, rec, clear_cell=True, clear_foreign=True,
                          clear_comp_refs=True):
@@ -10478,6 +10488,255 @@ class SaveDoc(object):
             return max(cnt, key=cnt.get)
         return None
 
+    # ================= ★S-8b（2026-12-30）活动小队（TeamClass）成员摘除 =================
+    #   源码 `TeamClass::Remove`（team.cpp:704-780）：从 Member 链表摘 node、Total--、
+    #   Quantity[typeindex]--、清单位侧 Team/Member/SuspendedMission/SuspendedNavCom/
+    #   SuspendedTarCom、IsDroppedFromTeam=true；本端字段经真实存档实测确认：
+    #     活动 TeamClass 帧（CLSID cf2d270e…，180B，以 [count][帧×count] 成组）：
+    #       G+16 自键 / G+56 TeamType 键 / G+64 House / G+92 Total / G+96 Risk
+    #       G+104 Member(成员链头) / G+156..179 Quantity[6]（按 TaskForce 槽位）
+    #     单位帧 G：+1512 Team / +1516 Member(next) / +196 SuspendedMission /
+    #       +716 SuspendedTarCom / +1468 SuspendedNavCom / +1693 IsInitiated /
+    #       +1740 IsDroppedFromTeam（MOVED: this+1720）
+    #   ⚠ TeamTypeClass（工具 team_types()，268B）是"小队定义"，不是活动小队，不动。
+    TEAM_LIVE_CLSID = bytes.fromhex('cf2d270e0f9cd111b70900a024ddafd1')
+    TEAM_LIVE_SIZE = 180
+    TEAM_F_KEY = 16
+    TEAM_F_TYPE = 56
+    TEAM_F_HOUSE = 64
+    TEAM_F_TOTAL = 92
+    TEAM_F_RISK = 96
+    TEAM_F_MEMBER = 104
+    TEAM_F_QUANT = 156
+    TEAM_TF_OFF = 0xF8          # TeamTypeClass 帧里的 TaskForce 键
+    TF_F_COUNT = 0xB0           # TaskForce 帧：种类数
+    TF_F_MEMBERS = 0xB8         # 每 8B = [数量 u32, 类型键 u32]
+    U_TEAM_OFF = 1512
+    U_MEMBER_OFF = 1516
+    U_SUSP_MISSION_OFF = 196    # this+176 SuspendedMission（-1 = MISSION_NONE）
+    U_SUSP_TAR_OFF = 716        # this+696 SuspendedTarCom
+    U_SUSP_NAV_OFF = 1468       # this+1448 SuspendedNavCom
+    U_IS_INITIATED_OFF = 1693   # this+1673
+    U_DROPPED_FROM_TEAM_OFF = 1740   # this+1720 IsDroppedFromTeam
+    T_UNIT_TYPEKEY_INF = 1748
+    T_UNIT_TYPEKEY_VEH = 1752
+
+    def live_team_objects(self):
+        """活动小队对象（`TeamClass` 实例）→ [{off,key,type_key,house_key,total,head}]。"""
+        memo = getattr(self, '_liveteams', None)
+        if memo is not None and memo[0] == len(self.plain):
+            return [dict(x) for x in memo[1]]
+        pl = bytes(self.plain)
+        out, q = [], 0
+        while True:
+            i = pl.find(self.TEAM_LIVE_CLSID, q)
+            if i < 0:
+                break
+            q = i + 1
+            if i + self.TEAM_LIVE_SIZE > len(pl):
+                continue
+            out.append({'off': i,
+                        'key': struct.unpack_from('<I', pl, i + self.TEAM_F_KEY)[0],
+                        'type_key': struct.unpack_from('<I', pl, i + self.TEAM_F_TYPE)[0],
+                        'house_key': struct.unpack_from('<I', pl, i + self.TEAM_F_HOUSE)[0],
+                        'total': struct.unpack_from('<i', pl, i + self.TEAM_F_TOTAL)[0],
+                        'head': struct.unpack_from('<I', pl, i + self.TEAM_F_MEMBER)[0]})
+        self._liveteams = (len(pl), out)
+        return [dict(x) for x in out]
+
+    def _team_type_of(self, ttype_key):
+        """按自键找 TeamTypeClass（`team_types()` 行）；找不到 None。"""
+        try:
+            for t in self.team_types():
+                if t.get('key') == ttype_key:
+                    return t
+        except Exception:
+            _swallow()
+        return None
+
+    def _taskforce_info(self, tf_key):
+        """TaskForceClass 帧（CLSID 1e34de61…，232B）→ {off,key,count,members:[(qty,type_key)]}。"""
+        pl = bytes(self.plain)
+        q = 0
+        while True:
+            i = pl.find(self.TF_CLS, q)
+            if i < 0:
+                return None
+            q = i + 1
+            if i + self.TF_SIZE > len(pl):
+                continue
+            if struct.unpack_from('<I', pl, i + 16)[0] != tf_key:
+                continue
+            n = struct.unpack_from('<I', pl, i + self.TF_F_COUNT)[0]
+            n = max(0, min(int(n), 12))
+            mem = []
+            for k in range(n):
+                p = i + self.TF_F_MEMBERS + 8 * k
+                if p + 8 > len(pl):
+                    break
+                qty, ty = struct.unpack_from('<II', pl, p)
+                mem.append((qty, ty))
+            return {'off': i, 'key': tf_key, 'count': n, 'members': mem}
+
+    def detach_unit_from_team(self, unit):
+        """按源码 `TeamClass::Remove` 把一个单位从**活动小队**里摘除（零长度写入）。
+
+        `unit` = `unit_records()` 里的 dict / 记录自键 int（也接受帧偏移 int）。
+        做：摘 Member 链表（头/前驱改写）、`Total--`、`Quantity[typeindex]--`
+        （typeindex 走 TeamType→TaskForce→Members[].Class 类型键匹配）、
+        单位侧清 `Team/Member/SuspendedMission=-1/SuspendedTarCom/SuspendedNavCom`、
+        `IsDroppedFromTeam=1`、必要时恢复新链头 `IsInitiated=1`。
+        不做：Risk（-96，需规则重算）、Zone/ClosestMember（引擎运行期重算）、
+        单位 AttachedTag 的 Attach_Tag(NULL)（牵涉标签计数）——只在 warnings 说明。
+        返回 dict（见末尾）。
+        """
+        res = {'key': None, 'team_key': 0, 'team_off': None, 'member_of_chain': False,
+               'unlinked_from': None, 'next': 0, 'total_before': None, 'total_after': None,
+               'quantity_idx': None, 'quantity_after': None, 'cleaned': [], 'warnings': []}
+        recs = self.unit_records()
+        rec = None
+        if isinstance(unit, dict):
+            off = int(unit['off'])
+            rec = next((r for r in recs if r['off'] == off), None) or unit
+        elif isinstance(unit, int):
+            rec = next((r for r in recs if r['key'] == unit), None)
+            if rec is None:
+                rec = next((r for r in recs if r['off'] == unit), None)
+            if rec is None:
+                raise ValueError('找不到单位（key/off=%#x）' % unit)
+            off = rec['off']
+        else:
+            raise ValueError('unit 只接受 dict / int')
+        pl = bytearray(self.plain)
+        key = struct.unpack_from('<I', pl, off + 16)[0]
+        res['key'] = key
+        team_key = struct.unpack_from('<I', pl, off + self.U_TEAM_OFF)[0]
+        res['team_key'] = team_key
+        if not team_key:
+            return res          # 不在小队：安静返回（不告警，避免每次改归属都弹提示）
+        team = next((t for t in self.live_team_objects() if t['key'] == team_key), None)
+        if team is None:
+            res['warnings'].append('找不到活动小队对象 %#x（已在内存副本外/已删？）⇒ 只清单位侧 Team 指针'
+                                   % team_key)
+            struct.pack_into('<I', pl, off + self.U_TEAM_OFF, 0)
+            struct.pack_into('<I', pl, off + self.U_MEMBER_OFF, 0)
+            self.plain = pl
+            self._liveteams = None
+            return res
+        toff = team['off']
+        res['team_off'] = toff
+        gmap = {r['key']: r['off'] for r in recs}
+        # ---- ① 摘 Member 链表 ----
+        head = struct.unpack_from('<I', pl, toff + self.TEAM_F_MEMBER)[0]
+        prev, cur, seen = None, head, set()
+        found = False
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur == key:
+                found = True
+                break
+            g = gmap.get(cur)
+            if g is None:
+                break
+            prev = cur
+            cur = struct.unpack_from('<I', pl, g + self.U_MEMBER_OFF)[0]
+        nxt = struct.unpack_from('<I', pl, off + self.U_MEMBER_OFF)[0]
+        res['next'] = nxt
+        res['member_of_chain'] = found
+        if found:
+            if prev is None:
+                struct.pack_into('<I', pl, toff + self.TEAM_F_MEMBER, nxt)
+                res['unlinked_from'] = 'head'
+                res['cleaned'].append('小队 Member 链头 %#x→%#x' % (key, nxt))
+            else:
+                gp = gmap.get(prev)
+                if gp is None:
+                    res['warnings'].append('前驱 %#x 找不到记录，未能改写其 Member' % prev)
+                else:
+                    struct.pack_into('<I', pl, gp + self.U_MEMBER_OFF, nxt)
+                    res['unlinked_from'] = 'after:%#x' % prev
+                    res['cleaned'].append('小队 Member 链：前驱 %#x 的 next %#x→%#x'
+                                          % (prev, key, nxt))
+        else:
+            res['warnings'].append('该单位的 Team 指向此小队，但小队 Member 链上找不到它（账本本已不一致）'
+                                   '⇒ 未动链，只改计数/单位侧')
+        # ---- ② 计数：Total--、Quantity[typeindex]-- ----
+        total = struct.unpack_from('<i', pl, toff + self.TEAM_F_TOTAL)[0]
+        res['total_before'] = total
+        new_total = max(0, total - 1)
+        struct.pack_into('<i', pl, toff + self.TEAM_F_TOTAL, new_total)
+        res['total_after'] = new_total
+        res['cleaned'].append('小队 Total %d→%d' % (total, new_total))
+        # typeindex：TeamType(TaskForce 键) → TaskForce.Members[].Class == 本机类型键
+        ttype = self._team_type_of(team['type_key'])
+        tf = self._taskforce_info(ttype['tf_key']) if (ttype and ttype.get('tf_key')) else None
+        is_inf = (rec.get('class') == 'infantry') if rec else False
+        tk_off = self.T_UNIT_TYPEKEY_INF if is_inf else self.T_UNIT_TYPEKEY_VEH
+        utk = struct.unpack_from('<I', pl, off + tk_off)[0] if off + tk_off + 4 <= len(pl) else 0
+        idx = None
+        if tf:
+            for i, (_q, ty) in enumerate(tf['members']):
+                if ty == utk:
+                    idx = i
+                    break
+        if idx is None and (utk == 0 or tf is None):
+            res['warnings'].append('解析不到 TaskForce 成员槽（TeamType/TaskForce/类型键缺失）'
+                                   '⇒ Quantity 未改，仅改了 Total')
+        elif idx is None:
+            res['warnings'].append('TaskForce 成员表里没有类型键 %#x ⇒ Quantity 未改' % utk)
+        else:
+            res['quantity_idx'] = idx
+            qp = toff + self.TEAM_F_QUANT + 4 * idx
+            q = struct.unpack_from('<i', pl, qp)[0]
+            nq = max(0, q - 1)
+            struct.pack_into('<i', pl, qp, nq)
+            res['quantity_after'] = nq
+            res['cleaned'].append('小队 Quantity[%d] %d→%d' % (idx, q, nq))
+        # ---- ③ 单位侧（源码 Remove 的字段动作）----
+        for fr, label, val in (
+                (self.U_TEAM_OFF, 'Team', 0),
+                (self.U_MEMBER_OFF, 'Member', 0),
+                (self.U_SUSP_MISSION_OFF, 'SuspendedMission', -1),
+                (self.U_SUSP_TAR_OFF, 'SuspendedTarCom', 0),
+                (self.U_SUSP_NAV_OFF, 'SuspendedNavCom', 0)):
+            if fr + 4 > len(pl):
+                continue
+            old = struct.unpack_from('<i' if val == -1 else '<I', pl, off + fr)[0]
+            if old != val:
+                struct.pack_into('<i' if val == -1 else '<I', pl, off + fr, val)
+                res['cleaned'].append('单位 %s %#x→%#x' % (label, old & 0xFFFFFFFF, val & 0xFFFFFFFF))
+        if off + self.U_DROPPED_FROM_TEAM_OFF < len(pl):
+            if pl[off + self.U_DROPPED_FROM_TEAM_OFF] != 1:
+                pl[off + self.U_DROPPED_FROM_TEAM_OFF] = 1
+                res['cleaned'].append('单位 IsDroppedFromTeam 0→1')
+        # 源码：若链上已无 IsInitiated 成员且链非空 ⇒ 新链头 IsInitiated=1
+        new_head = struct.unpack_from('<I', pl, toff + self.TEAM_F_MEMBER)[0]
+        if found and new_head and new_head in gmap:
+            hg = gmap[new_head]
+            has_init = False
+            c2 = new_head
+            seen2 = set()
+            while c2 and c2 not in seen2:
+                seen2.add(c2)
+                g2 = gmap.get(c2)
+                if g2 is None:
+                    break
+                if g2 + self.U_IS_INITIATED_OFF < len(pl) and pl[g2 + self.U_IS_INITIATED_OFF]:
+                    has_init = True
+                    break
+                c2 = struct.unpack_from('<I', pl, g2 + self.U_MEMBER_OFF)[0]
+            if not has_init and hg + self.U_IS_INITIATED_OFF < len(pl) \
+                    and not pl[hg + self.U_IS_INITIATED_OFF]:
+                pl[hg + self.U_IS_INITIATED_OFF] = 1
+                res['cleaned'].append('新链头 %#x IsInitiated→1' % new_head)
+        # ---- ④ 说明没做的部分（只提示）----
+        if found:
+            res['warnings'].append('Risk（小队+96）/ Zone 未按源码重算，仅作 AI 评估用，不影响读档')
+        self.plain = pl
+        self._liveteams = None
+        self._blds = None
+        return res
+
     def set_unit_house(self, unit, house, sync_initial=False):
         """把某个单位实例的**所属方**改成目标阵营（源码 `Captured` 口径：写 Owner + 清账本）。
 
@@ -10493,8 +10752,10 @@ class SaveDoc(object):
             旧主 `House->IsHuman` 时 `Team->Remove(this,...)` 清 `Team`（`+1512`）。
             这里做**零长度可做**的部分：清 Target / OldTeam / Team、
             QueuedMission 排 MISSION_GUARD(5)，恢复 `Owner(+560)`。
-          · ⚠ 旧小队成员链（TeamClass::Member/Total 计数）未做手术（需改小队对象内部表），
-            清 Team 指针时会在 warnings 里说明 —— 小队账本需要时请到小队页另行处理。
+          · ★S-8b（2026-12-30）：若它在活动小队里，先调 `detach_unit_from_team()`
+            按源码 `TeamClass::Remove` 摘除（成员链表 / Total / Quantity / 单位侧
+            Team·Member·Suspended* / IsDroppedFromTeam），再清 Target/OldTeam、
+            QueuedMission 排 MISSION_GUARD(5)，最后写 Owner(+560)。
         """
         tgt = self.house_key_of(house)
         if not tgt:
@@ -10516,16 +10777,22 @@ class SaveDoc(object):
                     'from': nm.get(old, '0x%08X' % old), 'changed': 0,
                     'cleaned': [], 'warnings': []}
         cleaned, warns = [], []
+        det = None
         if old != tgt:
             # ---- 按源码 Captured 清理（旧主 != 新主）----
-            for fr, label in ((712, 'Target'), (1096, 'OldTeam'), (1512, 'Team')):
+            # ★S-8b：小队成员先按 TeamClass::Remove 摘除（链表 + Total + Quantity + 单位侧）
+            try:
+                det = self.detach_unit_from_team({'off': off})
+            except Exception as _e:
+                det = {'cleaned': [], 'warnings': ['小队摘除失败：%s' % _e]}
+            pl = bytearray(self.plain)     # detach 替换过 self.plain（零长度，偏移不变）
+            cleaned += det.get('cleaned') or []
+            warns += det.get('warnings') or []
+            for fr, label in ((712, 'Target'), (1096, 'OldTeam')):
                 v = struct.unpack_from('<I', pl, off + fr)[0]
                 if v:
                     struct.pack_into('<I', pl, off + fr, 0)
                     cleaned.append('%s=%#x→0' % (label, v))
-                    if label == 'Team':
-                        warns.append('已清 Team 指针，但旧小队成员链/计数（TeamClass::Member/Total）未改——'
-                                     '若该单位原属作战小队，请到小队页核对账本')
             qm = struct.unpack_from('<i', pl, off + 200)[0]   # QueuedMission（this+180）
             if qm != 5:                                        # MISSION_GUARD
                 struct.pack_into('<i', pl, off + 200, 5)
@@ -10537,7 +10804,8 @@ class SaveDoc(object):
         self._blds = None
         return {'off': off, 'house': nm.get(tgt, house), 'house_key': tgt,
                 'from': nm.get(old, '0x%08X' % old),
-                'changed': int(old != tgt), 'cleaned': cleaned, 'warnings': warns}
+                'changed': int(old != tgt), 'cleaned': cleaned, 'warnings': warns,
+                'team_detach': det}
 
 
     TYPE_GROUP_INF = bytes.fromhex('d8338bae1c06d211aca4006008055bb5')   # InfantryTypeClass 型别组

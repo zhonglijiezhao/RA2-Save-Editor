@@ -16,6 +16,7 @@ from core.editor_core import SaveDoc    # noqa: E402
 
 S1 = r'D:\YURI\SAVE01BE.SAV'
 S2 = r'D:\YURI\ALL01UMD.sav'
+S9 = r'D:\YURI\SAVE0029.SAV'
 
 OK = FAIL = 0
 
@@ -218,6 +219,81 @@ if os.path.exists(S2):
             chk(False, 'add_unit_by_clone 抛错：%s' % e)
 else:
     print('SKIP S-1/S-3：缺 %s' % S2)
+
+print('\n== S-8b 活动小队成员摘除（TeamClass::Remove） ==')
+if os.path.exists(S9):
+    def _team_inv(doc, tk):
+        t = next((x for x in doc.live_team_objects() if x['key'] == tk), None)
+        if t is None:
+            return None
+        urecs = {r['key']: r for r in doc.unit_records()}
+        cur = struct.unpack_from('<I', doc.plain, t['off'] + 104)[0]
+        n, seen = 0, set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            n += 1
+            if cur not in urecs:
+                break
+            cur = struct.unpack_from('<I', doc.plain, urecs[cur]['off'] + 1516)[0]
+        tot = struct.unpack_from('<i', doc.plain, t['off'] + 92)[0]
+        q = struct.unpack_from('<6i', doc.plain, t['off'] + 156)
+        return {'n': n, 'total': tot, 'qty': q, 'sumq': sum(q)}
+
+    d9 = SaveDoc(S9)
+    t9 = next((x for x in d9.live_team_objects() if x['total'] >= 3 and x['head']), None)
+    chk(t9 is not None, '找到含≥3成员的活动小队（SAVE0029）')
+    if t9:
+        tk9 = t9['key']
+        inv0 = _team_inv(d9, tk9)
+        chk(inv0['n'] == inv0['total'] == inv0['sumq'],
+            '初始不变量 链长==Total==ΣQuantity（%s）' % inv0)
+        urecs = {r['key']: r for r in d9.unit_records()}
+        head = struct.unpack_from('<I', d9.plain, t9['off'] + 104)[0]
+        u_head = urecs[head]
+        r = d9.detach_unit_from_team(u_head)
+        chk(r['member_of_chain'] and r['unlinked_from'] == 'head', '摘链头成功')
+        chk(struct.unpack_from('<I', d9.plain, t9['off'] + 104)[0] == r['next'],
+            '链头改为被摘者的 next')
+        chk(r['total_after'] == inv0['total'] - 1, 'Total −1')
+        inv1 = _team_inv(d9, tk9)
+        chk(inv1['n'] == inv1['total'] == inv1['sumq'], '摘后不变量保持（%s）' % inv1)
+        chk(struct.unpack_from('<I', d9.plain, u_head['off'] + 1512)[0] == 0, '单位 Team=0')
+        chk(struct.unpack_from('<I', d9.plain, u_head['off'] + 1516)[0] == 0, '单位 Member=0')
+        chk(struct.unpack_from('<i', d9.plain, u_head['off'] + 196)[0] == -1,
+            'SuspendedMission=-1')
+        chk(d9.plain[u_head['off'] + 1740] == 1, 'IsDroppedFromTeam=1')
+        rest = [x for x in d9.unit_records()
+                if struct.unpack_from('<I', d9.plain, x['off'] + 1512)[0] == tk9]
+        if rest:
+            u2 = rest[0]
+            r2 = d9.set_unit_house(u2, 'Russians')
+            chk(r2.get('changed') == 1, 'set_unit_house 改所属方成功')
+            chk(struct.unpack_from('<I', d9.plain, u2['off'] + 1512)[0] == 0,
+                'set_unit_house 后 Team=0')
+            inv2 = _team_inv(d9, tk9)
+            chk(inv2['n'] == inv2['total'] == inv2['sumq'],
+                'set_unit_house 后小队账本一致（%s）' % inv2)
+        rest2 = [x for x in d9.unit_records()
+                 if struct.unpack_from('<I', d9.plain, x['off'] + 1512)[0] == tk9]
+        if rest2:
+            rr = d9.remove_unit(rest2[0])
+            chk((rr.get('team_detach') or {}).get('member_of_chain'),
+                'remove_unit 先摘小队链（不再因 other 引用被拒）')
+            inv3 = _team_inv(d9, tk9)
+            chk(inv3['n'] == inv3['total'] == inv3['sumq'],
+                'remove_unit 后小队账本一致（%s）' % inv3)
+        tmp9 = os.path.join(tempfile.gettempdir(), '_s8b_team.SAV')
+        d9.save(tmp9, backup=False)
+        dr = SaveDoc(tmp9)
+        inv4 = _team_inv(dr, tk9)
+        chk(inv4['n'] == inv4['total'] == inv4['sumq'],
+            '存盘回读后小队账本一致（%s）' % inv4)
+        try:
+            os.remove(tmp9)
+        except Exception:
+            pass
+else:
+    print('SKIP S-8b：缺 %s' % S9)
 
 print('\n== S-10 / S-11 静态项 ==')
 try:
