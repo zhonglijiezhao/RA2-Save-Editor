@@ -2203,16 +2203,16 @@ def entity_sprite_image(vfs, tdef, mp, row, kind='unit', terrain=None, lv0=0,
         if shadow:
             x0 = ax + shadow['x'] - shp['w'] // 2 - bx0
             y0 = ay + shadow['y'] - shp['h'] // 2 - by0
-            for j, i, _rgb in _frame_mask_runs(shadow):
+            # _frame_mask_runs 返回 (j, i0, i1) 列半开区间（与 _blit_shadow 一致，不是 rgb 字节串）
+            for j, i0, i1 in _frame_mask_runs(shadow):
                 yy = y0 + j
                 if yy < 0 or yy >= bh:
                     continue
-                for px in range(i, i + len(_rgb) // 3):
-                    if 0 <= px < bw:
-                        o = (yy * bw + px) * 4
-                        if rgba[o + 3] == 0:
-                            rgba[o] = rgba[o + 1] = rgba[o + 2] = 0
-                            rgba[o + 3] = a_shad
+                for col in range(max(0, i0), min(bw - x0, i1)):
+                    o = (yy * bw + x0 + col) * 4
+                    if rgba[o + 3] == 0:
+                        rgba[o] = rgba[o + 1] = rgba[o + 2] = 0
+                        rgba[o + 3] = a_shad
         if body:
             x0 = ax + body['x'] - shp['w'] // 2 - bx0
             y0 = ay + body['y'] - shp['h'] // 2 - by0

@@ -1304,30 +1304,35 @@ class GiftPage(object):
         #   状态栏与信息栏的「✅ 放置成功」已由上方 _mv_announce_place 设置，不再覆盖。
         return True
 
-    def mv_place(self):
-        """地图页：在点选的格子里放一栋建筑。
-
-        ★2026-10-17：**不要求挂地图**（玩家要求）——
-          触发法只吃「格子 + 路径点」，直接落成只吃「格子」；地图只用于看地形/看占用。
-          挂不挂地图、匹配不匹配，都不再阻止放置（匹配与否只在打开地图时提示）。
-        """
+    def mv_place(self, cell=None, quiet=False, force_direct=False):
+        """地图页：放一栋建筑。cell 指定落点；quiet 静默不弹窗并返回 bool；
+        force_direct=True（手持建筑放置）强制走「直接落成」以即时贴出模型，不走写触发。"""
+        self._last_place_warnings = []
         if not self.doc:
-            messagebox.showwarning('提示', '请先打开一个存档')
-            return
+            if not quiet:
+                messagebox.showwarning('提示', '请先打开一个存档')
+            return False
         st = self.mv_state
-        sel = st.get('sel')
+        sel = (cell[0], cell[1]) if cell else st.get('sel')
         if not sel:
-            messagebox.showwarning('提示', '请先在地图/网格上点选一个格子')
-            return
-        tname = self._picked_place_type('bld')
+            if not quiet:
+                messagebox.showwarning('提示', '请先在地图/网格上点选一个格子')
+            return False
+        sel = (int(sel[0]), int(sel[1]))
+        tname = self._picked_place_type('bld', quiet=quiet)
         if not tname:
-            return
+            return False
         lim = self.doc.coord_limit()
         if not (0 <= sel[0] < lim[0] and 0 <= sel[1] < lim[1]):
+            if quiet:
+                return False
             messagebox.showerror('失败', '格子 (%d,%d) 超出坐标范围（0..%d / 0..%d）'
                                  % (sel[0], sel[1], lim[0] - 1, lim[1] - 1))
-            return
-        via = bool(getattr(self, 'mv_via', None) and self.mv_via.get())
+            return False
+        via = False if force_direct else bool(getattr(self, 'mv_via', None) and self.mv_via.get())
+        if quiet and not force_direct and via:
+            # 连刷/手持若被显式指定走触发法也不支持：quiet 统一保证即时可见走直接落成
+            via = False
         # ---- 先判可用性：不可用时说清原因，并且在另一条路可用时直接问要不要换 ----
         if via:
             ok, why, _diag = self.doc.trigger_readiness()
@@ -1338,6 +1343,9 @@ class GiftPage(object):
             other_ok, _, _ = self.doc.trigger_readiness()
             other_name = '⚡ 触发法'
         if not ok:
+            if quiet:
+                self._gift_log('[建筑放置不可用(静默)] %s: %s' % (tname, why))
+                return False
             self.status.set('无法放置')
             tip = ('%s 不可用：\n\n%s\n\n' % ('⚡ 触发法' if via else '直接落成', why))
             if other_ok:
@@ -1352,7 +1360,7 @@ class GiftPage(object):
                     except Exception:
                         _swallow()
                 else:
-                    return
+                    return False
             else:
                 messagebox.showerror(
                     '这份存档放不了建筑',
@@ -1361,7 +1369,7 @@ class GiftPage(object):
                           '· 一个触发/事件对象都没有 ⇒ 也写不了触发。\n\n'
                           '最快的办法：进游戏里随便盖一栋建筑（或让地图带一个触发器）存一次档，\n'
                           '再拿那份档来加建筑。')
-                return
+                return False
         self.status.set('正在放置 %s @(%d,%d)…' % (tname, sel[0], sel[1]))
         self.update_idletasks()
         house = self._picked_house('mv_house')
@@ -1387,13 +1395,17 @@ class GiftPage(object):
                                                     comp_mode='zero', new_state=False,
                                                     buildup='fresh')
         except Exception as e:
+            if quiet:
+                self._gift_log('[建筑放置失败(静默)] %s @(%d,%d): %s' % (tname, sel[0], sel[1], e))
+                return False
             self.status.set('放置失败')
             messagebox.showerror('放置失败', str(e))
-            return
-        try:
-            self.mv_via.set(via)          # 分支可能被上面的"换一种方式"改过
-        except Exception:
-            _swallow()
+            return False
+        if not force_direct and not quiet:
+            try:
+                self.mv_via.set(via)          # 分支可能被上面的"换一种方式"改过
+            except Exception:
+                _swallow()
         if via:
             # 触发法：引擎读档后才造，建筑列表里暂时没有它 ⇒ 不要重绘建筑层
             _wd = info.get('warnings') or []
@@ -1412,7 +1424,7 @@ class GiftPage(object):
                         % (info.get('waypoint'), _evname,
                            ('\n⚠ ' + '；'.join(_wd)) if _wd else '')),
                 label=tname, kind='pending')
-            return
+            return True
         # ★修复：原来只清了 gdata，漏清 bdata（_mv_blds 缓存）⇒ 真图下新建筑贴图不刷新
         self._mv_invalidate_entities_cache(bld=True)
         _tips = []
@@ -1461,7 +1473,9 @@ class GiftPage(object):
                     '已在地图上实时标出（绿圈处），可继续放置。')
                    + '修改在内存中（未落盘），完成后点左上角「原地保存」或「另存为…」落盘。\n'
                    + '\n'.join('· ' + _t for _t in _tips[:4]),
-            label=tname, kind='bld', sprite_ok=_bspr)
+            label=tname, kind='bld', sprite_ok=_bspr,
+            from_brush=quiet)
+        return True
 
     def _mv_sel_bld(self):
         """选中格上的建筑 dict + 它在建筑组里的序号；失败返回 (None, None, 原因)。"""

@@ -14437,7 +14437,11 @@ class SaveDoc(object):
                 if not (3 <= c <= 4096) or cs + 4 + 4 * c > len(pl) or i >= c:
                     continue
                 ks = [struct.unpack_from('<I', pl, cs + 4 + 4 * j)[0] for j in range(c)]
-                if not all(0x01000000 <= k <= 0x20000000 for k in ks):
+                # ★2026-12-30：上限统一为 0x90000000（与 6354/10616 行口径一致）。
+                #   原写死 0x20000000 会把「已被 add_unit_by_synth 登记过 0x7e000001 段单位键」
+                #   的两张全局对象表整张排除，只剩阵营清单 ⇒ 连放/先放单位再放建筑必报
+                #   「没找到全局建筑登记表（候选全是阵营清单）」。
+                if not all(0x01000000 <= k <= 0x90000000 for k in ks):
                     continue
                 same = sum(1 for k in ks if k in kset)
                 if same >= max(4, int(0.6 * len(kset))):

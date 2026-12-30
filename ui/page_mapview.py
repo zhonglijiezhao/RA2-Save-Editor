@@ -301,7 +301,10 @@ class MapViewPage(object):
         # ★2026-10-17：写建筑记录载荷 +336/+544 的 House 键
         self.mv_house = ttk.Combobox(r, width=13, state='readonly')
         self.mv_house.pack(side='left', padx=(5, 0))
-        ttk.Button(r, text='放置', command=self.mv_place).pack(side='left', padx=(8, 0))
+        # ★2026-12-30（玩家定案）：点「放置」把模型粘到鼠标上，单击/双击地面放，右键/Esc 收回
+        self.btn_bld_arm = ttk.Button(r, text='放置', width=5,
+                                      command=lambda: self.mv_arm_place('bld'))
+        self.btn_bld_arm.pack(side='left', padx=(8, 0))
         ttk.Button(r, text='删除建筑',
                    command=self.mv_delete).pack(side='left', padx=(4, 0))
         ttk.Button(r, text='改所属方',
@@ -350,6 +353,7 @@ class MapViewPage(object):
         # 不再往 tk.Menu 里 pack 子控件（Windows 下原生菜单项才能稳定显示与勾选）。
         _m3.add_checkbutton(label='⚡ 触发法（引擎自己造）', variable=self.mv_via,
                             onvalue=True, offvalue=False)
+        _m3.add_command(label='⚡ 立即按当前方式放到选中格（不挂鼠标）', command=self.mv_place)
         for _ev in ('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'):
             _m3.add_radiobutton(label='事件：' + _ev, value=_ev, variable=self._mv_ev_var)
         _m3.add_separator()
@@ -383,8 +387,9 @@ class MapViewPage(object):
                                      values=UNIT_VET_CHOICES)
         self.mv_u_vet.current(1)
         self.mv_u_vet.pack(side='left', padx=(5, 0))
-        ttk.Button(r, text='放单位',
-                   command=self.mv_putunit).pack(side='left', padx=(6, 0))
+        self.btn_u_arm = ttk.Button(r, text='放单位', width=5,
+                                    command=lambda: self.mv_arm_place('unit'))
+        self.btn_u_arm.pack(side='left', padx=(6, 0))
         # ★2026-12-30 地编式连刷：鼠标带半透明模型预览走，左键点哪放哪，右键/Esc 结束
         self.btn_brush = ttk.Button(r, text='连刷', width=5, command=self.mv_toggle_brush)
         self.btn_brush.pack(side='left', padx=(4, 0))
@@ -402,6 +407,8 @@ class MapViewPage(object):
         _m.add_command(label='规则目录…', command=self.mv_pick_rules)
         _m.add_command(label='🖌 鼠标带模型连刷（左键放 / Esc 停）',
                        command=self.mv_toggle_brush)
+        _m.add_command(label='⚡ 立即放到当前选中格（不挂鼠标）',
+                       command=lambda: self.mv_putunit())
         _m.add_command(label='🧹 清除地图上的放置标记',
                        command=self._mv_clear_placed_marks)
         # ★2026-12-26（玩家「全屏下菜单向右排列」）：低频菜单按钮靠行尾
@@ -2968,31 +2975,51 @@ class MapViewPage(object):
             self._mv_brush_draw_ghost(bst['cell'])
 
     # ---------------- 连刷（方案 B） ---------------- #
+    def mv_arm_place(self, kind='unit'):
+        """「放单位」/建筑「放置」按钮入口：把当前选中的型号模型粘到鼠标上。
+
+        每次点击都按当前下拉框型号刷新手持对象（方便换型号后直接再点按钮切换），
+        在地图上单击或双击地面放置，右键或 Esc 收回鼠标。
+        """
+        if getattr(self, '_mv_brush_st', None) and self._mv_brush_st.get('on'):
+            self._mv_brush_stop('重新手持')
+        self._mv_brush_start(kind=kind)
+
     def mv_toggle_brush(self):
-        """「连刷」按钮开关切换。"""
+        """「连刷」按钮开关：开启/关闭单位手持放置。"""
         bst = getattr(self, '_mv_brush_st', None) or {}
         if bst.get('on'):
             self._mv_brush_stop()
         else:
-            self._mv_brush_start()
+            self._mv_brush_start(kind='unit')
 
-    def _mv_brush_start(self):
+    def _mv_brush_start(self, kind='unit'):
         if not self.doc:
-            messagebox.showwarning('连刷单位', '请先打开一个存档')
+            messagebox.showwarning('放置', '请先打开一个存档')
             return False
-        tname = self._picked_place_type('unit')
+        kind = 'bld' if kind == 'bld' else 'unit'
+        tname = self._picked_place_type(kind, quiet=False)
         if not tname:
-            self.status.set('先在单位下拉框选好要连刷的型号，再点「连刷」')
-            messagebox.showwarning('连刷单位', '请先在「单位」下拉框选好要连刷的型号。')
+            msg = ('请先在「建筑」下拉框选好要放置的建筑型号。' if kind == 'bld'
+                   else '请先在「单位」下拉框选好要连刷的型号。')
+            self.status.set(msg)
+            messagebox.showwarning('放置', msg)
             return False
-        house = self._picked_house('mv_u_house')
-        # 预生成真车预览贴图（同时暖缓存，首次若慢只慢这一下）
+        house = self._picked_house('mv_house') if kind == 'bld' else self._picked_house('mv_u_house')
+        fp = (1, 1)
+        if kind == 'bld':
+            try:
+                fp = tuple(int(v) for v in (self.doc.foundation_of(tname) or (1, 1)))
+            except Exception:
+                fp = (1, 1)
         self._mv_brush_st = {
-            'on': True, 'tname': tname, 'house': house, 'cell': None,
-            'placed': 0, 'skipped': 0, 'warns': [],
+            'on': True, 'kind': kind, 'tname': tname, 'house': house, 'fp': fp,
+            'cell': None, 'placed': 0, 'skipped': 0, 'warns': [], 'recent_cells': set(),
         }
         try:
-            self.btn_brush.config(text='连刷中')
+            self.btn_brush.config(text='连刷中' if kind == 'unit' else '连刷')
+            self.btn_u_arm.config(text='手持中' if kind == 'unit' else '放单位')
+            self.btn_bld_arm.config(text='放置中' if kind == 'bld' else '放置')
         except Exception:
             _swallow()
         try:
@@ -3000,12 +3027,21 @@ class MapViewPage(object):
             self.mv_canvas.focus_set()
         except Exception:
             _swallow()
-        tip = ('连刷已开启：鼠标移到地图格上会出现半透明 %s，左键点哪放哪（可连续点）；'
-               '右键单击或按 Esc 结束连刷。' % tname)
+        # 预暖一次模型贴图缓存，让鼠标上的 ghost 立即出现
+        try:
+            self._mv_spr_photo(tname, 'vehicle' if kind == 'unit' else 'building',
+                               0, 0, house=house or '', facing=0,
+                               kind='building' if kind == 'bld' else 'unit', alpha=0.62)
+        except Exception:
+            _swallow()
+        how = '直接落成（即时显示模型）' if kind == 'bld' else ''
+        tip = ('已粘到鼠标上：移动地图鼠标出现 %s 预览，单击或双击地面放置（可连续放），'
+               '右键或按 Esc 收回鼠标。%s' % (tname, ('方式：' + how) if how else ''))
         self.status.set(tip)
         self.mv_info.config(text='🖌 ' + tip, foreground=ui_theme.T['ok'])
-        self._gift_log('[连刷开始] 型号 %s（所属方 %s）' % (tname, house or '沿用'))
-        # 如果鼠标当前已悬停在画布内，立刻补一次 ghost
+        self._gift_log('[手持放置开始] %s 型号 %s（所属方 %s，地基 %sx%s）'
+                       % ('建筑' if kind == 'bld' else '单位', tname, house or '沿用', fp[0], fp[1]))
+        # 若鼠标当前已在画布上，立刻让模型出现在鼠标所在格
         try:
             w = self.mv_canvas.winfo_containing(*self.mv_canvas.winfo_pointerxy())
             if w is self.mv_canvas:
@@ -3027,21 +3063,21 @@ class MapViewPage(object):
         try:
             self.mv_canvas.delete('brush_ghost')
             self.mv_canvas.config(cursor='')
-        except Exception:
-            _swallow()
-        try:
             self.btn_brush.config(text='连刷')
+            self.btn_u_arm.config(text='放单位')
+            self.btn_bld_arm.config(text='放置')
         except Exception:
             _swallow()
         if was_on:
             n, sk = int(bst.get('placed') or 0), int(bst.get('skipped') or 0)
-            msg = ('连刷结束：本次成功放置 %d 台 %s（跳过 %d 个占用/不可放格）。'
+            unit_lbl = ' 栋 ' if bst.get('kind') == 'bld' else ' 台 '
+            msg = ('已收回鼠标（放置结束）：本次成功放置 %d%s%s（跳过 %d 个占用/不可放位置）。'
                    '修改已写入内存（未落盘），完成后点左上角「原地保存」或「另存为…」'
-                   % (n, bst.get('tname') or '', sk))
+                   % (n, unit_lbl, bst.get('tname') or '', sk))
             self.status.set(msg)
             self.mv_info.config(text='✅ ' + msg, foreground=ui_theme.T['ok'])
-            self._gift_log('[连刷结束] %s（原因：%s）%s'
-                           % (msg, reason or '手动停止',
+            self._gift_log('[放置结束] %s（原因：%s）%s'
+                           % (msg, reason or '手动结束',
                               ('｜警告汇总：' + '；'.join(bst['warns'][:6])) if bst.get('warns') else ''))
 
     def _mv_brush_esc(self, event=None):
@@ -3051,20 +3087,27 @@ class MapViewPage(object):
         return None
 
     def _mv_brush_cell_ok(self, x, y):
-        """不弹窗的轻量可放判定（仅给连刷画红/绿框和跳过用）。"""
-        try:
-            if self.doc.cell_taken(int(x), int(y)):
-                return False, '格子已被占用'
-        except Exception:
-            _swallow()
-        try:
-            o = self.doc.cell_ovl_blocked(int(x), int(y),
-                                          ini_path=self._mv_rules_path(),
-                                          map_path=(self.mv_state or {}).get('path'))
-            if o:
-                return False, '有挡路覆盖物 %s' % (o.get('name') or o)
-        except Exception:
-            _swallow()
+        """不弹窗的轻量可放判定（含建筑整个地基范围多格检查）。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        fw, fh = bst.get('fp') or (1, 1)
+        for dx in range(int(fw)):
+            for dy in range(int(fh)):
+                gx, gy = int(x) + dx, int(y) + dy
+                if (gx, gy) in (bst.get('recent_cells') or ()):
+                    return False, '本次刚在该格放过'
+                try:
+                    if self.doc.cell_taken(gx, gy):
+                        return False, '格子 (%d,%d) 已被占用' % (gx, gy)
+                except Exception:
+                    _swallow()
+                try:
+                    o = self.doc.cell_ovl_blocked(gx, gy,
+                                                  ini_path=self._mv_rules_path(),
+                                                  map_path=(self.mv_state or {}).get('path'))
+                    if o:
+                        return False, '(%d,%d) 有挡路覆盖物 %s' % (gx, gy, o.get('name') or o)
+                except Exception:
+                    _swallow()
         return True, ''
 
     def _mv_brush_draw_ghost(self, xy):
@@ -3084,29 +3127,37 @@ class MapViewPage(object):
         col = '#00E676' if ok else '#FF5252'
         tname = bst.get('tname') or ''
         house = bst.get('house') or ''
-        # 1) 半透明模型跟随（真模型贴图；无素材的型号退化为轻量圆点）
+        is_bld = bst.get('kind') == 'bld'
+        fw, fh = bst.get('fp') or (1, 1)
+        # 1) 半透明模型跟随（单位或建筑真实模型贴图）
         self._mv_place_sprite_on_canvas(
-            'brush_ghost', hx, hy, tname, house=house, facing=0, kind='unit', alpha=0.62)
-        # 2) 落点框（真图用 2:1 菱形，其它视图用方框）
+            'brush_ghost', hx, hy, tname, house=house, facing=0,
+            cls='building' if is_bld else 'vehicle',
+            kind='building' if is_bld else 'unit', alpha=0.62)
+        # 2) 地基全部格子的绿/红框（建筑几格就画几格菱形框）
         try:
-            if self._mv_tm_on() and self.mv_state.get('tm'):
-                z = int(self.mv_state['tm'].get('zoom') or 1)
-                cx, cy = self._mv_tm_c(hx, hy)
-                pts = (cx, cy - 15 * z, cx + 30 * z, cy, cx, cy + 15 * z, cx - 30 * z, cy)
-                c.create_polygon(*pts, outline=col, fill='', width=2, tags=('brush_ghost',))
-            else:
-                s = self._mv_scale_now()
-                ux, uy = self._mv_cell(hx, hy)
-                sx = s * self._mv_xscale()
-                x0, y0 = ux * sx, uy * s
-                c.create_rectangle(x0, y0, x0 + sx, y0 + s, outline=col, width=2,
-                                   tags=('brush_ghost',))
+            for dx in range(int(fw)):
+                for dy in range(int(fh)):
+                    gx, gy = hx + dx, hy + dy
+                    if self._mv_tm_on() and self.mv_state.get('tm'):
+                        z = int(self.mv_state['tm'].get('zoom') or 1)
+                        cx, cy = self._mv_tm_c(gx, gy)
+                        pts = (cx, cy - 15 * z, cx + 30 * z, cy, cx, cy + 15 * z, cx - 30 * z, cy)
+                        c.create_polygon(*pts, outline=col, fill='', width=2, tags=('brush_ghost',))
+                    else:
+                        s = self._mv_scale_now()
+                        ux, uy = self._mv_cell(gx, gy)
+                        sx = s * self._mv_xscale()
+                        x0, y0 = ux * sx, uy * s
+                        c.create_rectangle(x0, y0, x0 + sx, y0 + s, outline=col, width=2,
+                                           tags=('brush_ghost',))
             c.tag_raise('brush_ghost')
         except Exception:
             _swallow()
-        st_tip = ('连刷中 [%s]：已放 %d 台（跳过 %d）｜当前格 (%d,%d)%s｜左键放，右键/Esc 结束'
+        kind_txt = '建筑' if is_bld else '单位'
+        st_tip = ('鼠标放置中 [%s]：已放 %d（跳过 %d）｜落点 (%d,%d)%s｜单击/双击放，右键/Esc 收回鼠标'
                   % (tname, int(bst.get('placed') or 0), int(bst.get('skipped') or 0),
-                     hx, hy, '' if ok else '（不可放：被占用/有墙）'))
+                     hx, hy, '' if ok else '（不可放：地基占用/有墙）'))
         self.status.set(st_tip)
 
     def _mv_brush_motion(self, event):
@@ -3122,7 +3173,6 @@ class MapViewPage(object):
             self._mv_brush_draw_ghost(xy)
 
     def _mv_brush_place_at(self, event):
-        bst = self._mv_brush_st
         try:
             xy = self._mv_event_cell(event)
         except Exception:
@@ -3132,29 +3182,33 @@ class MapViewPage(object):
         return self._mv_brush_place_cell(int(xy[0]), int(xy[1]))
 
     def _mv_brush_place_cell(self, x, y):
-        """连刷单次落子：调 quiet 版 mv_putunit，被占用/不可放直接跳过不弹窗。"""
+        """手持模式单次落子（单位或建筑）：被占用/不可放直接跳过，全程不弹窗。"""
         bst = self._mv_brush_st
         ok, why = self._mv_brush_cell_ok(x, y)
         if not ok:
             bst['skipped'] = int(bst.get('skipped') or 0) + 1
             self._mv_brush_draw_ghost((x, y))
             return False
+        is_bld = bst.get('kind') == 'bld'
         ok_put = False
         try:
-            r = self.mv_putunit(cell=(int(x), int(y)), quiet=True)
-            ok_put = bool(r)
+            if is_bld:
+                ok_put = bool(self.mv_place(cell=(int(x), int(y)), quiet=True, force_direct=True))
+            else:
+                ok_put = bool(self.mv_putunit(cell=(int(x), int(y)), quiet=True))
         except Exception as e:
-            self._gift_log('[连刷异常] (%d,%d)：%s' % (x, y, e))
+            self._gift_log('[手持放置异常] (%d,%d)：%s' % (x, y, e))
             ok_put = False
         if ok_put:
             bst['placed'] = int(bst.get('placed') or 0) + 1
+            bst.setdefault('recent_cells', set()).add((int(x), int(y)))
             for w in (getattr(self, '_last_place_warnings', None) or [])[:2]:
                 s = '%s@(%d,%d)' % (w, int(x), int(y))
                 if s not in bst['warns']:
                     bst['warns'].append(s)
         else:
             bst['skipped'] = int(bst.get('skipped') or 0) + 1
-        # 刷新 ghost（新放的车已在 placed_spr 层，ghost 保持跟随鼠标在新格可继续放下一个）
+        # ghost 保持在鼠标所在格（如果落点被 nudge 挪到别处，模型已贴在真实落点，原格若未被占仍可放）
         self._mv_brush_draw_ghost((x, y))
         return ok_put
 
@@ -5562,6 +5616,8 @@ class MapViewPage(object):
     def mv_open_options_at_click(self, event):
         """画布 <Double-1>：选中该格；格上有建筑弹「建筑选项」，有单位弹「单位选项」。"""
         if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
+            # 双击地面也能放置：尝试放一次（同格刚放过的会被 recent_cells 自动跳过，不叠车）
+            self._mv_brush_place_at(event)
             return 'break'
         try:
             self.mv_click(event)
