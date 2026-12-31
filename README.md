@@ -7,9 +7,9 @@
 - 平台：Windows（Python + tkinter，纯标准库，**不需要装任何第三方库**）
 - 语言：界面与文档为中文
 - 许可：**MIT**（见 [LICENSE](LICENSE)；游戏素材声明见 [NOTICE.md](NOTICE.md)）
-- 当前版本：**v2.0.1**（内部构建 `p624`）
+- 当前版本：**v2.0.2**（内部构建 `p627`）
 - **下载（最新）**：https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/latest
-- 本版直达：[v2.0.1](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/tag/v2.0.1)
+- 本版直达：[v2.0.2](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/tag/v2.0.2)
 
 ---
 
@@ -58,7 +58,7 @@
 
 ### 3.1 直接用打包好的 exe（不需要 Python）
 
-1. 到 [Releases](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/latest) 下载 `RA2SaveEditor-v2.0.1-win64.zip`
+1. 到 [Releases](https://github.com/zhonglijiezhao/RA2-Save-Editor/releases/latest) 下载 `RA2SaveEditor-v2.0.2-win64.zip`
 2. 解压到**任意**目录（zip 内直接是 `RA2存档编辑器.exe` 和 `_internal` 文件夹；不要只解压出 exe —— 必须连 `_internal` 文件夹一起解压）
 3. 双击 `RA2存档编辑器.exe`
 4. **先备份存档**：把 `C:\Users\你\AppData\...` 或游戏目录 `save\` 里的 `.SAV` 复制一份

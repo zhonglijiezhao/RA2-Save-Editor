@@ -63,7 +63,7 @@ class TriggerEditor(tk.Toplevel):
         self.transient(app)
         # ★2026-10-27：以前写死 880x740，实测内容要 989x813 ⇒ 底部「保存/关闭」整排被裁掉
         #   （玩家截图里根本看不到保存按钮）。改到 `_build()` 之后按内容自适应。
-        self.minsize(780, 640)
+        self.minsize(780, 560)
         self._sids = []
         self._cur = None
         self._new_mode = bool(new)      # 新建模式：下拉先摆成"空白新触发"的默认值
@@ -90,18 +90,76 @@ class TriggerEditor(tk.Toplevel):
         #   ⇒ 尺寸放到 idle 里再量一次，否则底部「保存/关闭」那排会被裁掉。
         self.after_idle(self._fit_window)
 
+    def _work_area(self):
+        """屏幕工作区（不含任务栏）`(left, top, width, height)`，取不到退回屏幕尺寸。"""
+        try:
+            import ctypes
+
+            class _RECT(ctypes.Structure):
+                _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long),
+                            ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+            r = _RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0) and r.right > r.left:
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+        except Exception:
+            _swallow()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        return 0, 0, sw, max(400, sh - 64)
+
     def _fit_window(self):
-        """按内容把窗口缩放到“至少装得下所有控件”（底部保存/关闭按钮永不被裁）。"""
+        """按内容调整窗口尺寸，同时保证窗口不超出屏幕工作区。
+
+        ★2026-12-31 玩家截图：「新建触发」窗口底边超出屏幕下沿，最后一排
+        「✔ 保存该触发 / 💾 保存到文件 / 关闭」完全看不到。以前只按 reqheight 撑大，
+        也不管窗口左上角 y 坐标；现在宽高都钳在工作区内，并把窗口位置收回工作区。
+        配合底部按钮栏先 `pack(side='bottom')`，按钮永远钉在窗口内可见。
+        """
         try:
             self.update_idletasks()
-            self.geometry('%dx%d' % (max(880, self.winfo_reqwidth()),
-                                     max(740, self.winfo_reqheight())))
+            wx, wy, ww, wh = self._work_area()
+            # geometry 的宽高是**客户区**尺寸，外框还要加上标题栏/边框（实测 deco）
+            deco_h = max(30, self.winfo_rooty() - self.winfo_y())
+            deco_w = max(16, self.winfo_rootx() - self.winfo_x()) + 8
+            reqw = max(880, self.winfo_reqwidth())
+            reqh = max(740, self.winfo_reqheight())
+            w = min(reqw, max(600, ww - deco_w - 16))
+            h = min(reqh, max(520, wh - deco_h - 12))
+            x, y = self.winfo_x(), self.winfo_y()
+            # 还没正经摆过位置（或位置在工作区外）⇒ 居中偏上放
+            if x <= wx and y <= wy or x >= wx + ww or y >= wy + wh:
+                x = wx + max(0, (ww - w - deco_w) // 2)
+                y = wy + max(0, (wh - h - deco_h) // 4)
+            else:
+                x = max(wx, min(x, wx + ww - w - deco_w))
+                y = max(wy, min(y, wy + wh - h - deco_h))
+            self.geometry('%dx%d+%d+%d' % (w, h, x, y))
         except Exception:
             _swallow()
 
     # ---------------- 构建 ----------------
     def _build(self):
         pad = dict(padx=6, pady=3)
+        # ===== 底部按钮栏（★最先 pack 且 side='bottom'，先切走底部空间）=====
+        # 原因：Tk pack 按顺序分配 cavity，最后 pack 的控件在窗口偏矮时会被挤到窗口外。
+        #   先 pack bar，再把剩下的空间交给上面各分区，中间行为列表自动伸缩。
+        bar = ttk.Frame(self)
+        self.bar_bottom = bar
+        bar.pack(side='bottom', fill='x', padx=8, pady=(0, 8))
+        # ★2026-10-20 玩家反馈"没有保存按钮"：底部提示文字太长，把右边的按钮挤没了。
+        #   现在**按钮先占位**（右边固定框），文字再填剩下的宽度并自动换行。
+        btnbox = ttk.Frame(bar)
+        btnbox.pack(side='right')
+        ttk.Button(btnbox, text='关闭', width=8, command=self.destroy).pack(side='right')
+        # ★2026-10-27 玩家要求「编辑完可以点保存」：直接从这儿把整个存档写盘
+        #   （走主窗口同一条路：自动备份到 _备份存档、文件名过长会先提醒）
+        ttk.Button(btnbox, text='💾 保存到文件', width=14,
+                   command=self.save_to_file).pack(side='right', padx=(0, 2))
+        ttk.Button(btnbox, text='✔ 保存该触发', width=14,
+                   command=self.save_doc).pack(side='right', padx=(0, 8))
+        ttk.Label(bar, text='改动先落在存档内存里（新建模式=真正创建这条触发）；'
+                            '要写到文件请回主窗口「保存」。删除无法撤销，建议先备份。',
+                  foreground=ui_theme.T['warn'], wraplength=520, justify='left'
+                  ).pack(side='left', fill='x', expand=True)
         # ===== 触发设置 =====
         top = ttk.Labelframe(self, text='触发设置', padding=8)
         top.pack(fill='x', padx=8, pady=(8, 4))
@@ -229,12 +287,15 @@ class TriggerEditor(tk.Toplevel):
         evbody.pack(fill='x', pady=(6, 0))
         ecols = ('idx', 'type', 'name', 'arg', 'argtext')
         self.tv_ev = ttk.Treeview(evbody, columns=ecols, show='headings', height=3)
+        sb_ev = ttk.Scrollbar(evbody, orient='vertical', command=self.tv_ev.yview)
+        self.tv_ev.configure(yscrollcommand=sb_ev.set)
+        sb_ev.pack(side='right', fill='y')
         for c, t, w, a in (('idx', '#', 30, 'center'), ('type', '类型', 44, 'center'),
                            ('name', '事件', 230, 'w'), ('arg', '参数', 66, 'e'),
                            ('argtext', '参数含义', 170, 'w')):
             self.tv_ev.heading(c, text=t)
             self.tv_ev.column(c, width=w, anchor=a)
-        self.tv_ev.pack(fill='x')
+        self.tv_ev.pack(side='left', fill='both', expand=True)
         self.tv_ev.bind('<<TreeviewSelect>>', lambda e: self._ev_pick())
         self.lbl_evhint = ttk.Label(ev, text='', foreground=ui_theme.T['ink_2'], wraplength=820,
                                     justify='left')
@@ -249,7 +310,8 @@ class TriggerEditor(tk.Toplevel):
         self.cb_ac = ttk.Combobox(r5, width=34, state='readonly')
         self.cb_ac.pack(side='left', padx=6)
         self.cb_ac.bind('<<ComboboxSelected>>', lambda e: self._ac_type_changed())
-        ttk.Label(r5, text='参数').pack(side='left', padx=(8, 0))
+        self.lbl_acarg = ttk.Label(r5, text='参数')
+        self.lbl_acarg.pack(side='left', padx=(8, 0))
         self.var_acarg = tk.StringVar()
         self.cb_acarg = ttk.Combobox(r5, textvariable=self.var_acarg, width=20)
         self.cb_acarg.pack(side='left', padx=6)
@@ -263,7 +325,10 @@ class TriggerEditor(tk.Toplevel):
         self.var_wp = tk.StringVar()
         self.row_wp = ttk.Frame(ac)
         ttk.Label(self.row_wp, text='路径点').pack(side='left')
-        ttk.Entry(self.row_wp, textvariable=self.var_wp, width=8).pack(side='left', padx=6)
+        # ★2026-12-31：路径点改成可下拉也可手输的 Combobox（列出本档路径点号+坐标，
+        #   选完 `_parse_arg` 取前导数字写档），与地编「路径点」下拉一致。
+        self.cb_wp = ttk.Combobox(self.row_wp, textvariable=self.var_wp, width=18)
+        self.cb_wp.pack(side='left', padx=6)
         self.lbl_wp_hint = ttk.Label(
             self.row_wp, text='（上面的「参数」= 小队，这里 = 刷出来的位置；留空 = 0）',
             foreground=ui_theme.T['muted'])
@@ -319,34 +384,19 @@ class TriggerEditor(tk.Toplevel):
         self.frm_ac_body = body
         cols = ('idx', 'type', 'name', 'arg', 'argtext')
         self.tv_ac = ttk.Treeview(body, columns=cols, show='headings', height=8)
+        sb_ac = ttk.Scrollbar(body, orient='vertical', command=self.tv_ac.yview)
+        self.tv_ac.configure(yscrollcommand=sb_ac.set)
+        sb_ac.pack(side='right', fill='y')
         for c, t, w, a in (('idx', '#', 34, 'center'), ('type', '类型', 46, 'center'),
                            ('name', '行为类型', 240, 'w'), ('arg', '参数', 70, 'e'),
                            ('argtext', '参数含义', 150, 'w')):
             self.tv_ac.heading(c, text=t)
             self.tv_ac.column(c, width=w, anchor=a)
-        self.tv_ac.pack(fill='both', expand=True)
+        self.tv_ac.pack(side='left', fill='both', expand=True)
         self.tv_ac.bind('<<TreeviewSelect>>', lambda e: self._ac_pick())
         self.lbl_achint = ttk.Label(ac, text='', foreground=ui_theme.T['ink_2'], wraplength=820,
                                     justify='left')
         self.lbl_achint.pack(anchor='w', pady=(4, 0))
-
-        bar = ttk.Frame(self)
-        bar.pack(fill='x', padx=8, pady=(0, 8))
-        # ★2026-10-20 玩家反馈"没有保存按钮"：底部提示文字太长，把右边的按钮挤没了。
-        #   现在**按钮先占位**（右边固定框），文字再填剩下的宽度并自动换行。
-        btnbox = ttk.Frame(bar)
-        btnbox.pack(side='right')
-        ttk.Button(btnbox, text='关闭', width=8, command=self.destroy).pack(side='right')
-        # ★2026-10-27 玩家要求「编辑完可以点保存」：直接从这儿把整个存档写盘
-        #   （走主窗口同一条路：自动备份到 _备份存档、文件名过长会先提醒）
-        ttk.Button(btnbox, text='💾 保存到文件', width=14,
-                   command=self.save_to_file).pack(side='right', padx=(0, 2))
-        ttk.Button(btnbox, text='✔ 保存该触发', width=14,
-                   command=self.save_doc).pack(side='right', padx=(0, 8))
-        ttk.Label(bar, text='改动先落在存档内存里（新建模式=真正创建这条触发）；'
-                            '要写到文件请回主窗口「保存」。删除无法撤销，建议先备份。',
-                  foreground=ui_theme.T['warn'], wraplength=520, justify='left'
-                  ).pack(side='left', fill='x', expand=True)
 
     # ---------------- 新建模式（惰性：不点「新建」就不写存档） ----------------
     def _enter_new_mode(self):
@@ -801,6 +851,11 @@ class TriggerEditor(tk.Toplevel):
     def _ac_text(self, atype, arg, team=0, waypoint=0, trigger=None, tag=None, tech='',
                  rect=None, text='', value2=None):
         """「参数含义」列的文字：80/107 显示「小队名 · 路径点」，触发型显示「→ 哪条触发」。"""
+        if atype == 139:
+            try:
+                return '中断 %d 帧（%s 秒）' % (int(arg or 0), '%g' % round((arg or 0) / 15.0, 2))
+            except Exception:
+                return '%s 帧' % arg
         if atype in ACTION_RECT_TYPES:
             # ★★ 2026-12-30：行为 40 = 视野矩形（左/上/宽/高），与地编 4 格同序
             try:
@@ -857,7 +912,7 @@ class TriggerEditor(tk.Toplevel):
             base = self.doc._arg_text(action_ptype(atype), arg)
             base = base if (base and base != '0') else ''
             return '%s@ 路径点 %s%s' % ((base + ' ') if base else '',
-                                        waypoint or '（未填）',
+                                        waypoint if waypoint is not None else '（未填）',
                                         (' 格%s' % (cell,)) if cell else '')
         return self.doc._arg_text(action_ptype(atype), arg)
 
@@ -1555,9 +1610,30 @@ class TriggerEditor(tk.Toplevel):
             _swallow()
         return '变量 %s' % idx
 
-    def _fill_arg_values(self, combo, ptype, cur):
+    def _fill_arg_values(self, combo, ptype, cur, atype=None):
         """按参数类型给参数下拉填候选值（所属方型 = 阵营顺序，0 恒为玩家自己）。"""
         try:
+            if atype == 139:
+                # ★2026-12-31 玩家反馈：139 中断小地图参数不对（标签应为「时间(帧)」）。
+                #   源码 TAction_RADAR_BLACKOUT → house->Create_Radar_Outage(Data.Value)
+                #   → RadarBlackoutTimer = duration（帧计时器，单位帧，1 秒 = 15 帧），
+                #   存对象 +164。下拉给常用帧数（带秒数标注），框可编辑可手输任意帧数。
+                frames = (0, 15, 30, 45, 60, 75, 150, 225, 300, 450, 600, 900)
+                vals = ['%d' % n if n == 0 else ('%d（%d 秒）' % (n, n // 15)) for n in frames]
+                combo['values'] = vals
+                if isinstance(cur, int):
+                    lab = next((s for s in vals if int(s.split('（')[0]) == cur), None)
+                    if lab is None:
+                        if cur > 0:
+                            lab = '%d（约 %.1f 秒）' % (cur, cur / 15.0)
+                            combo['values'] = vals + [lab]
+                        else:
+                            lab = str(cur)
+                            combo['values'] = vals + [lab]
+                    combo.set(lab)
+                else:
+                    combo.set(vals[0])
+                return
             if ptype == 3:
                 # ★★§SOV32（2026-11-07 玩家：新建局部变量后参数下拉为空）：
                 #   ptype=3 = 局部变量型 —— 以前没有这一支，直接落到最后的 else
@@ -1662,6 +1738,43 @@ class TriggerEditor(tk.Toplevel):
                 combo['values'] = vals
                 if isinstance(cur, int) and 0 <= cur < len(vals):
                     combo.set(vals[cur])
+                return
+            if ptype == 43:
+                # ★2026-12-31 玩家反馈：行为 55「建立小地图事件」参数下拉为空（地编里叫「雷达事件」）。
+                #   ptype=43 候选 0~16 共 17 项（名称抄自 FA2sp.dll 下拉表，范围同 ra2-map-editor）。
+                #   主参数存行为对象 +164（实档 SAVE0029 行为 55：v72=0, v164=1/5），路径点另存 +0x58。
+                #   框为空时 cur 经 `_parse_arg('')` 得 0 ⇒ 默认显示 `0 - 战斗事件`（与地编默认 0 一致）。
+                from fa2_tables import RADAR_EVENT_TYPES
+                vals = ['%d - %s' % (k, RADAR_EVENT_TYPES[k]) for k in sorted(RADAR_EVENT_TYPES)]
+                combo['values'] = vals
+                if isinstance(cur, int):
+                    lab = next((s for s in vals if int(s.split()[0]) == cur), None)
+                    combo.set(lab or '%d（未知雷达事件类型）' % cur)
+                elif vals:
+                    combo.set(vals[0])
+                return
+            if ptype in (20, 36):
+                # ★2026-12-31 玩家反馈：行为 134 重置超武冷却时间参数不对（显示「0 美国（玩家）」）。
+                #   根因：ptype 20 以前没有这一支 ⇒ 下拉候选清空成 []，而参数框还残留上一个
+                #   行为的文本（所属方型自动填的「0 美国（玩家）」）。
+                #   正确值 = rules [SuperWeaponTypes] 列表序号（0 起，存对象 +164）。
+                from game_tables import superweapon_choices
+                vals = superweapon_choices(self.doc.game_lists() if self.doc else None)
+                combo['values'] = vals
+                if not vals:
+                    # 取不到 rules 列表时也别留非数字的旧文字误导玩家
+                    try:
+                        combo.set(str(self._parse_arg(self.var_acarg.get())))
+                    except Exception:
+                        combo.set('0')
+                elif isinstance(cur, int):
+                    lab = next((s for s in vals if int(s.split()[0]) == cur), None)
+                    if lab is None:
+                        lab = '%d（超武列表无此序号）' % cur
+                        combo['values'] = vals + [lab]
+                    combo.set(lab)
+                else:
+                    combo.set(vals[0])
                 return
             if ptype == 14:
                 # ★§SOV07：触发型（53 允许触发 / 54 禁止触发 / 12 摧毁触发 / 22 强制触发）
@@ -1879,7 +1992,22 @@ class TriggerEditor(tk.Toplevel):
     def _set_wp_hint(self, atype):
         """「路径点」这一行的说明文字按行为类型变（108 是箱子落点，不是小队出兵点）。"""
         try:
-            if atype == self.doc.CRATE_ACTION:
+            # 填充本档路径点候选（值形如 `144 @A`，提交时 `_parse_arg` 只取前导数字 144）；
+            # 个别档路径点表解析为空时兜底给 0~99 纯编号，下拉也不落空。
+            try:
+                wps = self.doc.waypoints_save() or {}
+                vals = ['%d @%s' % (n, cc) for n, cc in sorted(wps.items())]
+                self.cb_wp['values'] = vals or [str(n) for n in range(100)]
+            except Exception:
+                self.cb_wp['values'] = [str(n) for n in range(100)]
+            if atype == 55:
+                # 55 默认路径点就是 0，0 号路径点完全有效，不能套「0 ⇒ 引擎找不到落点」那句
+                self.lbl_wp_hint.config(
+                    text='（小地图事件刷在哪个路径点：可下拉选本档路径点或直接填编号；'
+                         '0 号路径点也是有效位置）')
+                if not (self.var_wp.get() or '').strip():
+                    self.var_wp.set('0')
+            elif atype == self.doc.CRATE_ACTION:
                 self.lbl_wp_hint.config(
                     text='（箱子刷到哪个路径点；和地图上编号一致，留空 / 0 ⇒ 箱子不刷）')
             elif (atype in self.doc.WAYPOINT_ACTIONS
@@ -2064,7 +2192,7 @@ class TriggerEditor(tk.Toplevel):
             if not raw_wp:
                 raise ValueError('125「将建筑建于…」要填路径点号（建筑建在那个路径点）')
             try:
-                wp = int(raw_wp)
+                wp = self._parse_arg(raw_wp)
             except ValueError:
                 raise ValueError('125 的路径点必须是整数')
             if wp < 0:
@@ -2098,7 +2226,7 @@ class TriggerEditor(tk.Toplevel):
                 return _nv, {'team': tkey}
             if atype in self.doc.SPAWN_ACTIONS:
                 try:
-                    wp = int((self.var_wp.get() or '0').strip())
+                    wp = self._parse_arg((self.var_wp.get() or '0').strip())
                 except ValueError:
                     raise ValueError('路径点必须是整数')
                 return 0, {'team': tkey, 'waypoint': wp}
@@ -2112,7 +2240,7 @@ class TriggerEditor(tk.Toplevel):
         if atype == self.doc.CRATE_ACTION:
             # ★★2026-11-05（玩家：箱子要刷到路径点）：奖励箱类型走 +164，路径点走 +0x58
             try:
-                wp = int((self.var_wp.get() or '0').strip())
+                wp = self._parse_arg((self.var_wp.get() or '0').strip())
             except ValueError:
                 raise ValueError('路径点必须是整数（箱子刷到那个路径点）')
             if wp <= 0:
@@ -2125,7 +2253,7 @@ class TriggerEditor(tk.Toplevel):
             if not raw:
                 return self._parse_arg(self.var_acarg.get()), {}
             try:
-                wp = int(raw)
+                wp = self._parse_arg(raw)
             except ValueError:
                 raise ValueError('路径点必须是整数（这个行为要在哪个路径点生效）')
             if wp < 0:
@@ -2139,6 +2267,25 @@ class TriggerEditor(tk.Toplevel):
         j = self.cb_ac.current()
         if 0 <= j < len(keys) and ACTION_TYPES[keys[j]][1] == 2:
             self._default_country_arg(self.var_acarg)
+        elif 0 <= j < len(keys) and ACTION_TYPES[keys[j]][1] in (20, 36):
+            # 切到超武型行为：清掉上一个行为残留的国家/其它文字，默认 0（地编首项 NukeSpecial）
+            self.var_acarg.set('0')
+        elif 0 <= j < len(keys):
+            # ★2026-12-31 通用根治「切行为类型后参数框残留旧类型文字」（139 中断小地图残留国家名等）：
+            #   对没有下拉列表、纯手填数值的参数类型，切类型时若当前框里不是纯整数（含国家名/超武名
+            #   等旧文本），一律重置为 '0'；纯整数保留。文本/小队/触发/标签等专用控件不动。
+            _pt = ACTION_TYPES[keys[j]][1]
+            _free_numeric = (_pt not in (2, 3, 12, 13, 14, 16, 17, 18, 20, 25, 26, 30, 31, 36, 38, 39, 41, 43)
+                             and keys[j] not in self.doc.WAYPOINT_ACTIONS
+                             and keys[j] not in ACTION_RECT_TYPES
+                             and keys[j] not in ACTION_TEXT_TYPES
+                             and not self.doc.is_team_action(keys[j]))
+            if _free_numeric:
+                _s = (self.var_acarg.get() or '').strip()
+                try:
+                    int(_s)
+                except ValueError:
+                    self.var_acarg.set('0')
         if 0 <= j < len(keys):
             _t = keys[j]
             # ★2026-12-30：切到 40 时矩形框空着就先填 0；104/105/129/132 同理
@@ -2178,10 +2325,15 @@ class TriggerEditor(tk.Toplevel):
                     if self.cb_ac.current() >= 0 else None)
             k = k_cb if (k_row is None or k_cb != k_row) else k_row
             if k is None:
+                self.lbl_acarg.config(text='参数')
                 self._show_rect(False)
                 self._show_extra(False)
             if k is not None:
                 pt = action_ptype(k)
+                # 行为 55 参数 = 雷达事件；ptype 20 超武族参数 = 超级武器；139 = 时间(帧)（同地编标签）
+                self.lbl_acarg.config(
+                    text='超级武器' if pt in (20, 36) else (
+                        '雷达事件' if pt == 43 else ('时间(帧)' if k == 139 else '参数')))
                 # ★2026-12-30：按类型显示/隐藏「视野矩形」（40）与「附加数值」（104/105/129/132）
                 self._show_rect(k in ACTION_RECT_TYPES)
                 self._set_extra_mode(k)
@@ -2216,7 +2368,7 @@ class TriggerEditor(tk.Toplevel):
                         cur = self._tag_from_text()
                     elif pt == 13:                     # ★2026-12-30：文本型 = CSF 标签名
                         cur = (self.var_acarg.get() or '').strip().split('｜')[0].strip() or None
-                    self._fill_arg_values(self.cb_acarg, pt, cur)
+                    self._fill_arg_values(self.cb_acarg, pt, cur, atype=k)
                     # ★★2026-11-05：108 创建工具箱 在**非小队型**这一支，也要显示「路径点」
                     self._set_wp_hint(k)
                     self._show_wp(k in self.doc.WAYPOINT_ACTIONS)
@@ -2262,12 +2414,16 @@ class TriggerEditor(tk.Toplevel):
                                  'Animations' if pt == 25 else 'ParticleSystems', _n)) + \
                              ('　' + nt if nt else '')
                     elif pt == 6:
-                        # ★★§SOV19：数值型（25/26 计时器增减、27 计时设置、110 暂停N秒、
-                        #   127 超时空…）的参数在对象 +164，不是 +72。
-                        #   以前写到 +72 ⇒ 引擎读 0 ⇒ 例如「27 计时设置 600 秒」进游戏不显示倒计时。
-                        nt = ('数值型（秒数 / 金额 / 数量）：存在行为对象 +164，不是 +72 —— '
-                              '工具已按类型自动写对位置') + \
-                             ('　' + nt if nt else '')
+                        if k == 139:
+                            # 139 参数单位是帧（源码直接赋给帧计时器 RadarBlackoutTimer），不是秒
+                            nt = ('中断小地图（源码 TAction_RADAR_BLACKOUT）：参数 = 持续帧数（存行为 +164），'
+                                  '直接赋给雷达中断计时器 RadarBlackoutTimer。单位是帧不是秒：1 秒 = 15 帧'
+                                  '（150 = 10 秒，450 = 30 秒）；可下拉选常用帧数或直接手输整数') + \
+                                 ('　' + nt if nt else '')
+                        else:
+                            nt = ('数值型（秒数 / 金额 / 数量）：存在行为对象 +164，不是 +72 —— '
+                                  '工具已按类型自动写对位置') + \
+                                 ('　' + nt if nt else '')
                     elif pt == 31:
                         nt = ('奖励箱类型（0 大量金钱 / 1 随机单位 / 7 重置黑幕 / '
                               '8 显示全图 / 12 一次核弹 / 17 一片矿 …）'
@@ -2282,17 +2438,22 @@ class TriggerEditor(tk.Toplevel):
                               '如 azsgt:a001 / MISSION:ALL01a；下拉是 ra2md.csf 的标签名') + \
                              ('　' + nt if nt else '')
                     elif k in ACTION_VALUE2_TYPES:
-                        nt = ('超武：上面「参数」= 超武槽位号（源码 `house->SuperWeapon[Data.Value]`，'
-                              '+164）；下面「%s」= 数值（源码 `Value2`，+92）'
-                              % ('充能百分比 0–100' if k == 129 else '冷却总时间')) + \
+                        nt = ('超武：上面「超级武器」= 超武序号（rules `[SuperWeaponTypes]` 列表顺序，'
+                              '0 起，存行为 +164）；下面「%s」= 数值（源码 `Value2`，存 +92）'
+                              % ('充能百分比 0–100' if k == 129 else '冷却总时间（帧，15 帧=1 秒）')) + \
                              ('　' + nt if nt else '')
                     elif pt == 30:
                         nt = ('路径点编号（存在行为对象 +164，不是 +0x58）：'
                               '引擎拿这个号去查本档路径点表') + ('　' + nt if nt else '')
-                    elif pt == 20:
-                        nt = ('超武槽位号：源码 `house->SuperWeapon[Data.Value]`'
-                              '（该阵营超武数组下标，0 起，不是 [SuperWeaponTypes] 的类型号）') + \
+                    elif pt == 43:
+                        nt = ('雷达事件（ptype 43）：上面「参数」= 雷达事件类型 0~16（写行为 +164，'
+                              '默认 0 战斗事件；0/3/4 红框、1/2 黄框、5 蓝框）；'
+                              '下面「路径点」= 事件刷在哪个路径点（写行为 +0x58，0 号路径点有效）') + \
                              ('　' + nt if nt else '')
+                    elif pt in (20, 36):
+                        nt = ('超级武器（ptype %d）：参数 = 超武序号（rules `[SuperWeaponTypes]` 列表顺序，'
+                              '0 起，存行为 +164）。源码 `house->SuperWeapon` 数组就是按该列表逐个建的，'
+                              '下标即列表序号' % pt) + ('　' + nt if nt else '')
         except Exception:
             _swallow()
         # ★2026-10-20：附带「引擎口径」的参数类型（来自地图 [Actions] 真实数据），
@@ -2381,7 +2542,8 @@ class TriggerEditor(tk.Toplevel):
         elif a['type'] in self.doc.WAYPOINT_ACTIONS:
             # ★★2026-11-05：41/48/55/95/109/112/128 —— 参数照常，另带路径点（+0x58）
             self.var_acarg.set(self.doc._arg_text(action_ptype(a['type']), a['arg']))
-            self.var_wp.set(str(a.get('waypoint') or ''))
+            # waypoint=0 也是合法路径点号，显示 '0' 而不是空白
+            self.var_wp.set(str(a['waypoint']) if a.get('waypoint') is not None else '')
         else:
             self.var_acarg.set(str(a['arg']))
             self.var_wp.set('')

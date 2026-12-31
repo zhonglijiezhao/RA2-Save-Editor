@@ -4607,6 +4607,16 @@ class SaveDoc(object):
         if ptype == 31:
             # ★§SOV16：地编 ptype=31 = 「奖励箱类型」（108 创建工具箱 用的那个下拉）
             return crate_name(v)
+        if ptype == 43:
+            # ★2026-12-31：ptype 43 = 雷达事件（行为 55 建立小地图事件），存对象 +164
+            from fa2_tables import RADAR_EVENT_TYPES
+            nm = RADAR_EVENT_TYPES.get(int(v)) if isinstance(v, int) else None
+            return ('%d - %s' % (v, nm)) if nm else str(v)
+        if ptype in (20, 36):
+            # ★2026-12-31：ptype 20 = 超级武器（行为 33/34/129/132/133/134），存对象 +164。
+            #   值 = rules [SuperWeaponTypes] 列表序号（下标即 house->SuperWeapon 下标）。
+            from game_tables import superweapon_label
+            return superweapon_label(self.game_lists(), v)
         if ptype in (12, 13, 16, 17, 18, 25, 26, 41):
             # ★★§SOV20 / 2026-11-04：参数存的是**游戏列表里的编号**，翻成人话：
             #   12 影片(artmd [Movies])  13 文本(ra2md.csf)  16 音效(soundmd [SoundList])
@@ -21064,7 +21074,12 @@ class SaveDoc(object):
             or first_ac['type'] in ACTION_TEAM_VALUE_TYPES
             or (first_ac['type'] in ACTION_TAG_TYPES and first_ac.get('tag'))
             or (first_ac['type'] in ACTION_VALUE2_TYPES and first_ac.get('value2') is not None)
-            or (first_ac['type'] in ACTION_TECH_NAME_TYPES and first_ac.get('tech_name'))))
+            or (first_ac['type'] in ACTION_TECH_NAME_TYPES and first_ac.get('tech_name'))
+            # ★2026-12-31（玩家行为 55 实测发现）：`create_trigger` 只对 125/108 写 `ac_waypoint`，
+            #   其它 WAYPOINT_ACTIONS 带 waypoint 当第一条会被它忽略（落点变 0）⇒ 统一走 add_action 追加
+            or (first_ac.get('waypoint') is not None
+                and first_ac['type'] in self.WAYPOINT_ACTIONS
+                and first_ac['type'] not in (125, self.CRATE_ACTION))))
         info = self.create_trigger(
             name, evs[0][0], evs[0][1],
             None if (first_ac is None or _post_first) else first_ac['type'],

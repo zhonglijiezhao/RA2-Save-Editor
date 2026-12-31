@@ -11,8 +11,8 @@
 源码直接跑时，用的就是上次打包写下的值 —— 这也是"代码现在对应哪个构建"的最实际记录。
 """
 
-SEMVER = '2.0.1'
-BUILD = 626
+SEMVER = '2.0.2'
+BUILD = 627
 
 # 仓库地址（界面上「GitHub ↗」点开的就是它）
 REPO = 'https://github.com/zhonglijiezhao/RA2-Save-Editor'

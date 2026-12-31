@@ -174,7 +174,11 @@ try:
             _btns(c, out)
     _allb = []
     _btns(ed, _allb)
-    _save = [b for b in _allb if '保存' in str(b.cget('text'))]
+    _save = [b for b in _allb if '保存该触发' in str(b.cget('text'))]
+    # ★2026-12-31：底部按钮栏必须 side='bottom' 先占位，保证压矮窗口也不被挤出可视区
+    chk(getattr(ed, 'bar_bottom', None) is not None
+        and str(ed.bar_bottom.pack_info().get('side')) == 'bottom',
+        '底部按钮栏 pack(side="bottom") 钉在窗口底部')
     _close = [b for b in _allb if '关闭' in str(b.cget('text'))]
     chk(len(_save) == 1, '窗口里能找到「保存该触发」按钮（%d 个）' % len(_save))
     if _save:

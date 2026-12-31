@@ -264,6 +264,11 @@ def load_tables(game_dir):
         'vehicletypes': _parse_num_map(rules, 'VehicleTypes'),
         'infantrytypes': _parse_num_map(rules, 'InfantryTypes'),
         'aircrafttypes': _parse_num_map(rules, 'AircraftTypes'),
+        # ★2026-12-31：ptype 20「超级武器」（行为 33/34/129/132/133/134）——
+        #   源码 `house->SuperWeapon` 按 `SuperWeaponTypes` 顺序逐个 Add，而
+        #   `SuperWeaponTypes` 按 rules `[SuperWeaponTypes]` **行出现顺序**（不看键名数字）
+        #   `Find_Or_Make` 去重构建，下标（HeapID，0 起）就是参数值 ⇒ 用列表不用 dict。
+        'superweapontypes': _parse_sw_list(rules),
     }
     data['weap_warhead'], data['weap_src'] = merge_weapon_warhead(
         data['weapontypes'], data['warheads'])
@@ -275,6 +280,10 @@ def load_tables(game_dir):
     data['csf_keys'] = csf['keys']
     data['csf_text'] = csf['text']
     data['csf'] = csf['index']
+    try:
+        data['sw_cn'] = _sw_name_map(rules, data['superweapontypes'], data['csf_text'])
+    except Exception:
+        data['sw_cn'] = {}
     # ★2026-11-17：科技类型下拉要显示中文名（地编："AEGIS-神盾巡洋舰"）。
     #   只算一次并挂进表里（跟着 _CACHE 走），别每次开下拉都扫 10MB 的 rules。
     try:
@@ -308,6 +317,88 @@ def _load_csf(v):
     return {'keys': keys,
             'text': dict(raw.keys),
             'index': {i + 1: k for i, k in enumerate(keys)}}
+
+
+def _parse_sw_list(text):
+    """按**文件行出现顺序**解析 `[SuperWeaponTypes]`，去重返回名字列表（下标 = HeapID）。
+
+    源码依据（ra2-decomp `rules.cpp:Do_SuperWeaponTypes` + `suprtype.cpp` 构造）：
+      `ini.Entry_Count` / `Get_Entry(i)` 按条目出现顺序取，`Find_Or_Make` 已存在不重复建，
+      构造函数里 `HeapID = SuperWeaponTypes.Count(); SuperWeaponTypes.Add(this)`。
+    """
+    if not text:
+        return []
+    m = re.search(r'^\s*\[SuperWeaponTypes\]\s*$', text, re.M | re.I)
+    if not m:
+        return []
+    rest = text[m.end():]
+    nxt = re.search(r'^\s*\[', rest, re.M)
+    body = rest[:nxt.start()] if nxt else rest
+    out, seen = [], set()
+    for line in body.splitlines():
+        s = line.strip()
+        if not s or s.startswith(';') or '=' not in s:
+            continue
+        val = _cut_comment(s.split('=', 1)[1]).strip()
+        val = val.split(',')[0].split(':')[0].strip()
+        if not val or not _NAME_TOKEN.match(val):
+            continue
+        u = val.upper()
+        if u not in seen:
+            seen.add(u)
+            out.append(val)
+    return out
+
+
+def _sw_name_map(rules_text, ids, csf_text):
+    """`{超武ID(大写): 中文名}` —— 从 rules `[ID]` 段的 `Name=` 查 CSF（键全小写）。"""
+    out = {}
+    if not rules_text:
+        return out
+    csf = {str(k).lower(): v for k, v in (csf_text or {}).items()}
+    for sid in (ids or []):
+        u = str(sid).upper()
+        m = re.search(r'^\s*\[' + re.escape(sid) + r'\]\s*$', rules_text, re.M | re.I)
+        if not m:
+            continue
+        rest = rules_text[m.end():]
+        nxt = re.search(r'^\s*\[', rest, re.M)
+        body = rest[:nxt.start()] if nxt else rest
+        key = ''
+        for line in body.splitlines():
+            l = line.strip()
+            if re.match(r'^(Name|UIName)\s*=', l, re.I):
+                key = _cut_comment(l.split('=', 1)[1]).strip()
+                break
+        nm = csf.get(key.lower()) if key else ''
+        if nm:
+            out[u] = ' '.join(str(nm).split())
+    return out
+
+
+def superweapon_choices(tb, with_cn=True):
+    """ptype 20/36 超武下拉候选 → `['0 - NukeSpecial - 核弹攻击', …]`（前缀数字 = 参数值）。"""
+    if not tb:
+        return []
+    ids = tb.get('superweapontypes') or []
+    cn_map = (tb.get('sw_cn') or {}) if with_cn else {}
+    out = []
+    for i, sid in enumerate(ids):
+        cn = cn_map.get(str(sid).upper())
+        out.append(('%d - %s - %s' % (i, sid, cn)) if cn else ('%d - %s' % (i, sid)))
+    return out
+
+
+def superweapon_label(tb, v):
+    """超武序号 v → 下拉那一项文字（越界给带原值的提示，绝不静默改掉数字）。"""
+    try:
+        idx = int(v)
+    except Exception:
+        return str(v)
+    vals = superweapon_choices(tb)
+    if 0 <= idx < len(vals):
+        return vals[idx]
+    return '%d（超武列表无此序号）' % idx
 
 
 # ---------------- 兼容旧接口 ----------------
