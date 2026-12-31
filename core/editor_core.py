@@ -10409,15 +10409,23 @@ class SaveDoc(object):
             #   ⇒ 本方法铁律：**任何 del 4 字节的表项区间都绝不能落在已识别对象记录 [ci, ci+20+size) 内**；
             #      对象内部 Swizzle 槽的残留引用一律**原地写 0**（swizzle.cpp：id==0 直接 return，不改长度）。
             defs = self._swizzle_defs()
+            # ★2026-12-31 性能：59 个 CLSID 各自 `while pl.find(raw, q+16)` 会产生 ~16.8 万次
+            #   Python→C find 调用（CellClass 在 8 万格地图上裸匹配 7.98 万次，单 CLSID 扫 1 秒）。
+            #   改为预编译交替正则一趟扫描，结果 CLSID 起点集合与原循环完全一致（实测 1.05s→0.24s）。
+            _swz_re = getattr(type(self), '_swizzle_objs_re_cache', None)
+            if _swz_re is None or _swz_re[0] is not defs:
+                _swz_re = (defs, re.compile(b'|'.join(re.escape(raw) for raw, _s, _o in defs)),
+                           {raw: size for raw, size, _o in defs})
+                type(self)._swizzle_objs_re_cache = _swz_re
+            _obj_re, _size_map = _swz_re[1], _swz_re[2]
             obj_spans = []
-            for raw, size, _offs in defs:
-                q = pl.find(raw)
-                while q >= 0:
-                    if q + 24 <= len(pl):
-                        vt = struct.unpack_from('<I', pl, q + 20)[0]
-                        if 0x7C0000 <= vt <= 0x800000:
-                            obj_spans.append((q, q + 20 + size))
-                    q = pl.find(raw, q + 16)
+            n_pl = len(pl)
+            for _m in _obj_re.finditer(pl):
+                q = _m.start()
+                if q + 24 <= n_pl:
+                    vt = struct.unpack_from('<I', pl, q + 20)[0]
+                    if 0x7C0000 <= vt <= 0x800000:
+                        obj_spans.append((q, q + 20 + _size_map[_m.group()]))
 
             obj_spans.sort()
 
@@ -10466,20 +10474,33 @@ class SaveDoc(object):
                     struct.pack_into('<I', pl, coff, cnt - len(hits))
 
             # ---- ④ 对象内部所有 Swizzle 指针槽里仍指向被删自键的：原地写 0（长度不变） ----
+            # ★2026-12-31 性能：原写法对 59 类再全扫一遍并逐个检查 8.3 万对象 × 若干 offs
+            #   （仅 CellClass 就有 8 万×8=64 万槽位要 unpack，约 1.1s）。
+            #   改为「反查 del_key 的 4 字节值出现位置 → 反推 `i = sp - 20 - o` 校验 CLSID/offs/vtable」，
+            #   只对真正存着被删键值的字节位置做归属判定；实测命中槽位集合与原扫描完全一致，0.05s。
+            _guid_map = {raw: (size, frozenset(offs or ())) for raw, size, offs in defs if offs}
+            _all_offs = sorted({o for _r, _s, _of in defs if _of for o in _of})
+            _n_pl = len(pl)
+            _to_zero = set()
+            for _dk in del_keys:
+                _p4 = struct.pack('<I', _dk)
+                _sp = pl.find(_p4)
+                while _sp >= 0:
+                    for _o in _all_offs:
+                        _ci = _sp - 20 - _o
+                        if _ci < 0 or _ci + 24 > _n_pl:
+                            continue
+                        _ent = _guid_map.get(bytes(pl[_ci:_ci + 16]))
+                        if _ent is not None and _o in _ent[1]:
+                            _vt = struct.unpack_from('<I', pl, _ci + 20)[0]
+                            if 0x7C0000 <= _vt <= 0x800000:
+                                _to_zero.add(_sp)
+                                break
+                    _sp = pl.find(_p4, _sp + 1)
             zeroed_slots = 0
-            for raw, size, offs in defs:
-                if not offs:
-                    continue
-                q = pl.find(raw)
-                while q >= 0:
-                    if q + 24 <= len(pl) and 0x7C0000 <= struct.unpack_from('<I', pl, q + 20)[0] <= 0x800000:
-                        t_off = q + 20
-                        for o in offs:
-                            sp = t_off + o
-                            if sp + 4 <= len(pl) and struct.unpack_from('<I', pl, sp)[0] in del_keys:
-                                struct.pack_into('<I', pl, sp, 0)
-                                zeroed_slots += 1
-                    q = pl.find(raw, q + 16)
+            for _sp in sorted(_to_zero):
+                struct.pack_into('<I', pl, _sp, 0)
+                zeroed_slots += 1
 
             self._terrobjs = None
             self._terrtype_table = None

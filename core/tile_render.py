@@ -1839,11 +1839,101 @@ def collect_entity_items(vfs, tdef, mp, units=None, buildings=None, pal_unit=Non
 
 
 
+def _build_ovl_items(vfs, tdef, overlays, lv_fn, pal, pal_unit, pal_tib, xy_keys=None):
+    """覆盖物 SHP 绘制项（供全量 render_true_map 与局部补丁 patch_true_map 共用同一公式）。
+
+    返回 `(ovl_items, ovl_fallback, ovl_keys)`：
+      `ovl_items` 元素 `(rx+ry, rx, x0, y0, fr, pal)`（与原 render_true_map 完全一致）；
+      `ovl_keys[i]` = 第 i 项对应的格子 `(rx, ry)`（平行列表，方便局部替换时按格剔除旧项）。
+    """
+    ovl_items, ovl_fallback, ovl_keys = [], [], []
+    if overlays:
+        reg = _overlay_registry(vfs)
+        art = _vfs_ini(vfs, 'artmd.ini')
+        rules = _vfs_ini(vfs, 'rulesmd.ini')
+        keys = sorted(overlays.keys(), key=lambda k: (int(k[0]) + int(k[1]), int(k[0])))
+        for xy in keys:
+            rx, ry = int(xy[0]), int(xy[1])
+            if xy_keys is not None and (rx, ry) not in xy_keys:
+                continue
+            val = overlays[xy]
+            if isinstance(val, (tuple, list)):
+                tid, data = int(val[0]), int(val[1] if len(val) > 1 else 0)
+            else:
+                tid, data = int(val), 0
+            nm = reg.get(tid)
+            if not nm:
+                ovl_fallback.append((rx, ry))
+                continue
+            fl = _ovl_flags(rules, nm)
+            asec = art.get(nm.lower()) or {}
+            img = asec.get('image') or (rules.get(nm.lower()) or {}).get('image') or nm
+            if nm.upper() in ('BRIDGE1', 'BRIDGE2', 'BRIDGE3', 'BRIDGE4'):
+                img = 'BRIDGE'
+            shp = _sprite_of(vfs, tdef, img, asec)
+            fidx, ybias = _overlay_frame_and_bias(tid, nm, fl, data, rx, ry)
+            if not shp or not (0 <= fidx < len(shp['frames'])):
+                ovl_fallback.append((rx, ry))
+                continue
+            fr = shp['frames'][fidx]
+            if not fr:
+                continue
+            lv = lv_fn(rx, ry)
+            ax = (TILE_W // 2) * (rx - ry)
+            ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
+            x0 = ax + fr['x'] - shp['w'] // 2
+            y0 = ay + fr['y'] - shp['h'] // 2 + ybias
+            ovl_items.append((rx + ry, rx, x0, y0, fr,
+                              _overlay_pal(fl, pal, pal_unit, pal_tib)))
+            ovl_keys.append((rx, ry))
+    return ovl_items, ovl_fallback, ovl_keys
+
+
+def _build_tree_items(vfs, tdef, terrain_objs, lv_fn, pal, pal_unit, xy_keys=None):
+    """地形对象（树/石）绘制项（全量与局部补丁共用公式），返回 `(tree_items, fallback, keys)`。"""
+    tree_items, tree_fallback, tree_keys = [], [], []
+    if terrain_objs:
+        art = _vfs_ini(vfs, 'artmd.ini')
+        rules = _vfs_ini(vfs, 'rulesmd.ini')
+        rows = []
+        for it in terrain_objs:
+            if isinstance(it, dict):
+                rows.append((it.get('x'), it.get('y'), it.get('type')))
+            elif it is not None and len(it) >= 3:
+                rows.append((it[0], it[1], it[2]))
+        rows.sort(key=lambda t: (int(t[0]) + int(t[1]), int(t[0])))
+        for rx, ry, tname in rows:
+            if rx is None or ry is None or not tname:
+                continue
+            rx, ry = int(rx), int(ry)
+            if xy_keys is not None and (rx, ry) not in xy_keys:
+                continue
+            rsec = rules.get(str(tname).lower()) or {}
+            asec = art.get(str(tname).lower()) or {}
+            img = asec.get('image') or rsec.get('image') or str(tname)
+            shp = _sprite_of(vfs, tdef, img, asec)
+            if not shp or not shp['frames'] or not shp['frames'][0]:
+                tree_fallback.append((rx, ry))
+                continue
+            half = len(shp['frames']) // 2
+            shadow = shp['frames'][half] if 0 < half < len(shp['frames']) else None
+            lv = lv_fn(rx, ry)
+            ax = (TILE_W // 2) * (rx - ry)
+            ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
+            spawns = str(rsec.get('spawnstiberium', '')).strip().lower() in ('yes', 'true', '1')
+            if spawns:
+                ay -= 16
+            tree_items.append((rx + ry, rx, ax, ay, shp, shp['frames'][0], shadow,
+                               pal_unit if spawns else pal))
+            tree_keys.append((rx, ry))
+    return tree_items, tree_fallback, tree_keys
+
+
 def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                     mp=None, use_level=True, overlays=None, terrain_objs=None,
                     draw_overlays=True, draw_trees=True,
                     units=None, buildings=None, draw_entities=True, yield_cb=None,
-                    extra_dirs=None, house_colors=None):
+                    extra_dirs=None, house_colors=None, layers_cb=None):
     """真实 TMP 底图 → (w, h, bytearray RGB, meta)。
 
     `mp` 取 `map_render.parse_map` 的结果（IsoMapPack5 原始 (x,y) 等距坐标）。
@@ -2013,81 +2103,18 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
         raise RuntimeError('没有解析出任何可贴图的 tile')
 
     # ---- 覆盖物（SHP 精灵）：帧号 = data 字节（高桥例外，见 _overlay_frame_and_bias）----
-    ovl_items = []          # (sum, rx, x0, y0, frame, pal)
-    ovl_fallback = []       # 没画成真实贴图的格（UI 退回画标记点）
     if draw_overlays and overlays:
-        reg = _overlay_registry(vfs)
-        art = _vfs_ini(vfs, 'artmd.ini')
-        rules = _vfs_ini(vfs, 'rulesmd.ini')
-        for xy in sorted(overlays.keys(), key=lambda k: (int(k[0]) + int(k[1]), int(k[0]))):
-            rx, ry = int(xy[0]), int(xy[1])
-            val = overlays[xy]
-            if isinstance(val, (tuple, list)):
-                tid, data = int(val[0]), int(val[1] if len(val) > 1 else 0)
-            else:
-                tid, data = int(val), 0
-            nm = reg.get(tid)
-            if not nm:
-                ovl_fallback.append((rx, ry))
-                continue
-            fl = _ovl_flags(rules, nm)
-            asec = art.get(nm.lower()) or {}
-            img = asec.get('image') or (rules.get(nm.lower()) or {}).get('image') or nm
-            # ★高桥系统特例：BRIDGE1..4 共用 `BRIDGE.shp/.ubn`（引擎硬编码，
-            #   art.ini 里 [BRIDGE1] 无 Image 键）；不加这条 BRIDGE1 永远找不到图。
-            if nm.upper() in ('BRIDGE1', 'BRIDGE2', 'BRIDGE3', 'BRIDGE4'):
-                img = 'BRIDGE'
-            shp = _sprite_of(vfs, tdef, img, asec)
-            fidx, ybias = _overlay_frame_and_bias(tid, nm, fl, data, rx, ry)
-            if not shp or not (0 <= fidx < len(shp['frames'])):
-                ovl_fallback.append((rx, ry))
-                continue
-            fr = shp['frames'][fidx]
-            if not fr:
-                continue                    # 空帧（低桥两侧列 data=0/2）：引擎也不画
-            lv = _cell_lv(rx, ry)
-            ax = (TILE_W // 2) * (rx - ry)
-            ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
-            x0 = ax + fr['x'] - shp['w'] // 2
-            y0 = ay + fr['y'] - shp['h'] // 2 + ybias
-            ovl_items.append((rx + ry, rx, x0, y0, fr,
-                              _overlay_pal(fl, pal, pal_unit, pal_tib)))
+        ovl_items, ovl_fallback, _ovl_keys = _build_ovl_items(
+            vfs, tdef, overlays, _cell_lv, pal, pal_unit, pal_tib)
+    else:
+        ovl_items, ovl_fallback, _ovl_keys = [], [], []
 
     # ---- 地形对象（树/石，SHP 精灵）：body 帧 0 + shadow 帧 `帧数//2` ----
-    tree_items = []         # (sum, rx, ax, ay, shp, body, shadow)
-    tree_fallback = []
     if draw_trees and terrain_objs:
-        art = _vfs_ini(vfs, 'artmd.ini')
-        rules = _vfs_ini(vfs, 'rulesmd.ini')
-        rows = []
-        for it in terrain_objs:
-            if isinstance(it, dict):
-                rows.append((it.get('x'), it.get('y'), it.get('type')))
-            elif it is not None and len(it) >= 3:
-                rows.append((it[0], it[1], it[2]))
-        rows.sort(key=lambda t: (int(t[0]) + int(t[1]), int(t[0])))
-        for rx, ry, tname in rows:
-            if rx is None or ry is None or not tname:
-                continue
-            rx, ry = int(rx), int(ry)
-            rsec = rules.get(str(tname).lower()) or {}
-            asec = art.get(str(tname).lower()) or {}
-            img = asec.get('image') or rsec.get('image') or str(tname)
-            shp = _sprite_of(vfs, tdef, img, asec)
-            if not shp or not shp['frames'] or not shp['frames'][0]:
-                tree_fallback.append((rx, ry))
-                continue
-            half = len(shp['frames']) // 2
-            shadow = shp['frames'][half] if 0 < half < len(shp['frames']) else None
-            lv = _cell_lv(rx, ry)
-            ax = (TILE_W // 2) * (rx - ry)
-            ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv
-            spawns = str(rsec.get('spawnstiberium', '')).strip().lower() in ('yes', 'true', '1')
-            if spawns:
-                ay -= 16                     # Terrain DrawIt 的 16px 抬升（vera20k）
-            # SpawnsTiberium 树用 unit 盘，其余用 iso 盘（overlay_atlas.rs 同口径）
-            tree_items.append((rx + ry, rx, ax, ay, shp, shp['frames'][0], shadow,
-                               pal_unit if spawns else pal))
+        tree_items, tree_fallback, _tree_keys = _build_tree_items(
+            vfs, tdef, terrain_objs, _cell_lv, pal, pal_unit)
+    else:
+        tree_items, tree_fallback, _tree_keys = [], [], []
 
     # ---- 单位 / 建筑（SHP 精灵，2026-12-26）----
     # 锚点 = 格菱形中心 `(30*(rx-ry), 15*(rx+ry)+30-15*lv)`，再加 `帧 x,y − 画布中心`
@@ -2156,6 +2183,18 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
             _ashp, _afr, ax0, ay0 = pl_anim
             _blit_runs(buf, stride, w, h, ax0 - min_x, ay0 - min_y,
                        _frame_runs(_afr, pal))
+    # ★2026-12-31：可选 `layers_cb`（地图页增量局部刷新用）—— 在 TMP 底图画完、
+    #   覆盖物尚未画上去的时刻回调，交出纯 TMP 底图 `buf`（回调方需自行拷贝）与
+    #   三层绘制清单。默认 None 零开销、完全不影响原有输出与 meta。
+    if layers_cb is not None:
+        layers_cb(w, h, buf, {
+            'w': w, 'h': h, 'offset': (min_x, min_y),
+            'ovl_items': ovl_items, 'ovl_keys': _ovl_keys, 'ovl_fallback': ovl_fallback,
+            'tree_items': tree_items, 'tree_keys': _tree_keys, 'tree_fallback': tree_fallback,
+            'ent_items': ent_items,
+            'vfs': vfs, 'tdef': tdef, 'pal': pal, 'pal_unit': pal_unit, 'pal_tib': pal_tib,
+            'terrain': terrain, 'lv0': lv0, 'use_level': use_level, 'W': W, 'H': H,
+        })
     # 覆盖物：底图之后、按引擎格序（盘按类型分流：墙/围栏=unit、矿=theater、桥/岩石=iso）
     for _s, _rx, x0, y0, fr, fr_pal in ovl_items:
         _tick()
@@ -2310,3 +2349,230 @@ def entity_sprite_image(vfs, tdef, mp, row, kind='unit', terrain=None, lv0=0,
     _ay = (TILE_H // 2) * (rx0 + ry0) + TILE_H - HEIGHT_STEP * lv
     return {'png': encode_rgba_png(bw, bh, rgba), 'x0': bx0, 'y0': by0,
             'ax': _ax, 'ay': _ay, 'w': bw, 'h': bh}
+
+
+# --------------------------------------------------------------------------- #
+#  局部增量补丁（2026-12-31 性能优化）：覆盖物/树单格编辑后只重烘受影响的小矩形，
+#  不再全图 render_true_map + 整图 PPM 落盘 + 全图 zoom。
+# --------------------------------------------------------------------------- #
+
+def _tm_item_bbox_world(it, is_ovl):
+    """item → 世界像素包围盒 `(x0, y0, x1, y1)`（含影子帧；与全量包围盒口径一致）。"""
+    if is_ovl:
+        _s, _rx, x0, y0, fr, _pal = it
+        return (x0, y0, x0 + fr['w'], y0 + fr['h'])
+    _s, _rx, ax, ay, shp, body, shadow, _pal = it
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for fr in (shadow, body):
+        if fr and fr.get('w') and fr.get('h'):
+            x = ax + fr['x'] - shp['w'] // 2
+            y = ay + fr['y'] - shp['h'] // 2
+            xs0.append(x)
+            ys0.append(y)
+            xs1.append(x + fr['w'])
+            ys1.append(y + fr['h'])
+    if not xs0:
+        return None
+    return (min(xs0), min(ys0), max(xs1), max(ys1))
+
+
+def _blit_runs_clip(buf, stride, W, H, x0, y0, runs):
+    """与 `_blit_runs` 同像素口径，但跨界 run 只裁掉越界像素、保留界内部分（供局部 patch 用）。"""
+    for j, i, rgb in runs:
+        yy = y0 + j
+        if yy < 0 or yy >= H:
+            continue
+        n = len(rgb) // 3
+        xx = x0 + i
+        sx, ex = 0, n
+        if xx < 0:
+            sx = -xx
+            xx = 0
+        if xx + (ex - sx) > W:
+            ex = sx + (W - xx)
+        if ex <= sx:
+            continue
+        o = yy * stride + xx * 3
+        buf[o:o + (ex - sx) * 3] = rgb[sx * 3:ex * 3]
+
+
+def _blit_shadow_clip(buf, stride, W, H, x0, y0, runs):
+    """与 `_blit_shadow` 同口径（非空像素 RGB 各右移 1 位），跨界部分裁剪。"""
+    for j, i0, i1 in runs:
+        yy = y0 + j
+        if yy < 0 or yy >= H:
+            continue
+        a0 = max(0, x0 + i0)
+        a1 = min(W, x0 + i1)
+        if a1 <= a0:
+            continue
+        o = yy * stride + a0 * 3
+        for _ in range(a1 - a0):
+            buf[o] >>= 1
+            buf[o + 1] >>= 1
+            buf[o + 2] >>= 1
+            o += 3
+
+
+def patch_true_map(ctx, buf1x, overlays, terrain_objs, cells,
+                   margin_x=2, margin_y=3, max_frac=0.15):
+    """对 1x 完整底图 `buf1x` 做局部重烘（原地更新），返回 `(bx0, by0, dw, dh, patch_rgb_bytes)`。
+
+    算法正确性（O(1) 固定矩形，零迭代滚雪球）：
+      · 变化只发生在 `cells`（及墙接头外扩 `exp_cells` 内的邻格）；新/旧项的像素包围盒并集
+        一次性并入矩形 R（外扩 16px，clip 到画布），**此后不再扩大 R**。
+      · 参与重画的清单 = `exp_cells` 内新建 ovl/tree 项 + **所有 bbox 与 R 相交**的旧 ovl/tree
+        （格子不在 exp_cells 者）与旧 ent 项。跨界项用 `_blit_runs_clip` 只把落在 R 内的像素写回。
+      · R 内任意像素 p：覆盖 p 的项其 bbox 必含 p ⇒ 必与 R 相交 ⇒ 必在清单内 ⇒ R 内像素与全量同序绘制一致。
+      · R 外任意像素 p：未被任何新项或 exp_cells 内旧项覆盖（它们 bbox 已全部并入 R），而 exp_cells 外项
+        未变化 ⇒ `buf1x` 原值保持不变 ⇒ 也与全量一致。
+    失败 / 面积超限返回 `None`，由调用方退回全量重烘。
+    """
+    if not ctx or buf1x is None or not cells:
+        return None
+    base_rgb = ctx.get('base_rgb')
+    if base_rgb is None:
+        return None
+    w, h = int(ctx['w']), int(ctx['h'])
+    if w <= 0 or h <= 0 or len(buf1x) != w * h * 3:
+        return None
+    ox, oy = ctx['offset']
+    base_cells = set((int(x), int(y)) for x, y in cells)
+    mx, my = max(1, int(margin_x)), max(1, int(margin_y))
+    exp_cells = set((x + dx, y + dy) for (x, y) in base_cells
+                    for dx in range(-mx, mx + 1) for dy in range(-my, my + 1))
+
+    terrain_map = ctx.get('terrain') or {}
+    use_level = ctx.get('use_level', True)
+    lv0 = ctx.get('lv0', 0)
+    Wm, Hm = ctx.get('W') or 0, ctx.get('H') or 0
+
+    def lv_fn(rx, ry):
+        rec = terrain_map.get((rx, ry))
+        if rec is not None:
+            return int(rec[2] or 0) if use_level else 0
+        return lv0 if (Wm and Hm) else 0
+
+    vfs, tdef = ctx['vfs'], ctx['tdef']
+    pal, pal_u, pal_t = ctx['pal'], ctx['pal_unit'], ctx['pal_tib']
+
+    ovl_new, ovl_fb_new, _k1 = _build_ovl_items(
+        vfs, tdef, overlays or {}, lv_fn, pal, pal_u, pal_t, xy_keys=exp_cells)
+    tree_new, tree_fb_new, _k2 = _build_tree_items(
+        vfs, tdef, terrain_objs or [], lv_fn, pal, pal_u, xy_keys=exp_cells)
+
+    def to_local(b):
+        return (b[0] - ox, b[1] - oy, b[2] - ox, b[3] - oy)
+
+    def _hits(b, r):
+        return b[2] > r[0] and b[0] < r[2] and b[3] > r[1] and b[1] < r[3]
+
+    # 一次性固定 R：外扩格子菱形框 + exp_cells 内旧项 bbox + 新项 bbox 并集 + 16px 余量
+    x0s, y0s, x1s, y1s = [], [], [], []
+    for cx, cy in base_cells:
+        ax = (TILE_W // 2) * (cx - cy)
+        ay = (TILE_H // 2) * (cx + cy) + TILE_H - HEIGHT_STEP * lv_fn(cx, cy)
+        x0s.append(ax - ox - 64)
+        y0s.append(ay - oy - 64)
+        x1s.append(ax - ox + 64)
+        y1s.append(ay - oy + 32)
+    for it, k in zip(ctx.get('ovl_items') or (), ctx.get('ovl_keys') or []):
+        if k in exp_cells:
+            b = to_local(_tm_item_bbox_world(it, True))
+            x0s.append(b[0]); y0s.append(b[1]); x1s.append(b[2]); y1s.append(b[3])
+    for it, k in zip(ctx.get('tree_items') or (), ctx.get('tree_keys') or []):
+        if k in exp_cells:
+            bb = _tm_item_bbox_world(it, False)
+            if bb is not None:
+                b = to_local(bb)
+                x0s.append(b[0]); y0s.append(b[1]); x1s.append(b[2]); y1s.append(b[3])
+    for it in ovl_new:
+        b = to_local(_tm_item_bbox_world(it, True))
+        x0s.append(b[0]); y0s.append(b[1]); x1s.append(b[2]); y1s.append(b[3])
+    for it in tree_new:
+        bb = _tm_item_bbox_world(it, False)
+        if bb is not None:
+            b = to_local(bb)
+            x0s.append(b[0]); y0s.append(b[1]); x1s.append(b[2]); y1s.append(b[3])
+    if not x0s:
+        return None
+    bx0 = max(0, int(min(x0s)) - 16)
+    by0 = max(0, int(min(y0s)) - 16)
+    bx1 = min(w, int(max(x1s)) + 16)
+    by1 = min(h, int(max(y1s)) + 16)
+    dw, dh = bx1 - bx0, by1 - by0
+    if dw <= 0 or dh <= 0 or dw * dh > max_frac * w * h:
+        return None
+    rect = (bx0, by0, bx1, by1)
+
+    # 清单：所有 bbox 与 R 相交的跨界旧项也要算进来（R 外像素不会写到它们）
+    ovl_old = []
+    for it, k in zip(ctx.get('ovl_items') or (), ctx.get('ovl_keys') or []):
+        if k in exp_cells:
+            continue
+        if _hits(to_local(_tm_item_bbox_world(it, True)), rect):
+            ovl_old.append(it)
+    tree_old, ent_hit = [], []
+    for it, k in zip(ctx.get('tree_items') or (), ctx.get('tree_keys') or []):
+        if k in exp_cells:
+            continue
+        bb = _tm_item_bbox_world(it, False)
+        if bb is not None and _hits(to_local(bb), rect):
+            tree_old.append(it)
+    for it in (ctx.get('ent_items') or []):
+        bb = _tm_item_bbox_world(it, False)
+        if bb is not None and _hits(to_local(bb), rect):
+            ent_hit.append(it)
+
+    ovl_draw = sorted(ovl_old + ovl_new, key=lambda e: (e[0], e[1]))
+    te_draw = sorted((tree_old + tree_new) + ent_hit, key=lambda e: (e[0], e[1]))
+
+    pbuf = bytearray(dw * dh * 3)
+    pstride = dw * 3
+    fstride = w * 3
+    row_bytes = dw * 3
+    for y in range(dh):
+        so = (by0 + y) * fstride + bx0 * 3
+        pbuf[y * pstride:(y + 1) * pstride] = base_rgb[so:so + row_bytes]
+
+    px_origin_x = bx0 + ox
+    py_origin_y = by0 + oy
+    for _s, _rx, x0, y0, fr, fr_pal in ovl_draw:
+        _blit_runs_clip(pbuf, pstride, dw, dh, x0 - px_origin_x, y0 - py_origin_y,
+                        _frame_runs(fr, fr_pal))
+    for _s, _rx, ax, ay, shp, body, shadow, _tpal in te_draw:
+        if shadow:
+            _blit_shadow_clip(pbuf, pstride, dw, dh,
+                              ax + shadow['x'] - shp['w'] // 2 - px_origin_x,
+                              ay + shadow['y'] - shp['h'] // 2 - py_origin_y,
+                              _frame_mask_runs(shadow))
+        _blit_runs_clip(pbuf, pstride, dw, dh,
+                        ax + body['x'] - shp['w'] // 2 - px_origin_x,
+                        ay + body['y'] - shp['h'] // 2 - py_origin_y,
+                        _frame_runs(body, _tpal))
+
+    # 写回 1x 完整底图缓存
+    for y in range(dh):
+        do = (by0 + y) * fstride + bx0 * 3
+        buf1x[do:do + row_bytes] = pbuf[y * pstride:(y + 1) * pstride]
+
+    # ★同步更新 ctx 里的清单缓存（否则同一格连续「种树→再种邻树/删树」时，
+    #   第二次补丁会拿全量时的旧清单把第一次新增的项漏画）。
+    keep_ovl = [(it, k) for it, k in zip(ctx.get('ovl_items') or (),
+                                         ctx.get('ovl_keys') or []) if k not in exp_cells]
+    keep_ovl.extend(zip(ovl_new, _k1))
+    keep_ovl.sort(key=lambda ik: (ik[0][0], ik[0][1]))
+    ctx['ovl_items'] = [it for it, _k in keep_ovl]
+    ctx['ovl_keys'] = [k for _it, k in keep_ovl]
+    ctx['ovl_fallback'] = [xy for xy in (ctx.get('ovl_fallback') or [])
+                           if xy not in exp_cells] + list(ovl_fb_new)
+
+    keep_tree = [(it, k) for it, k in zip(ctx.get('tree_items') or (),
+                                          ctx.get('tree_keys') or []) if k not in exp_cells]
+    keep_tree.extend(zip(tree_new, _k2))
+    keep_tree.sort(key=lambda ik: (ik[0][0], ik[0][1]))
+    ctx['tree_items'] = [it for it, _k in keep_tree]
+    ctx['tree_keys'] = [k for _it, k in keep_tree]
+    ctx['tree_fallback'] = [xy for xy in (ctx.get('tree_fallback') or [])
+                            if xy not in exp_cells] + list(tree_fb_new)
+    return (bx0, by0, dw, dh, bytes(pbuf))

@@ -268,10 +268,10 @@ class TerrainOverlayDialog(tk.Toplevel):
             return None
         return self.cell
 
-    def _after_change(self, sel=None, log_msg=''):
+    def _after_change(self, sel=None, log_msg='', full=False):
         try:
             if hasattr(self.app, '_mv_after_terrain_edit'):
-                self.app._mv_after_terrain_edit(sel=sel)
+                self.app._mv_after_terrain_edit(sel=sel, full=full)
         except Exception as e:
             try:
                 self.app.status.set('刷新地图显示异常：%s' % e)
@@ -330,7 +330,8 @@ class TerrainOverlayDialog(tk.Toplevel):
         except Exception as e:
             messagebox.showerror('清理失败', str(e), parent=self)
             return
-        self._after_change(self.cell, '已全图清除弹坑：%d 块 / %d 格（只改内存）' % (r['blocks'], r['cells']))
+        self._after_change(self.cell, '已全图清除弹坑：%d 块 / %d 格（只改内存）' % (r['blocks'], r['cells']),
+                           full=True)
         messagebox.showinfo('完成', '已清除全图弹坑 %d 块（共 %d 格）。\n只改了内存，确认无误后请保存。'
                             % (r['blocks'], r['cells']), parent=self)
 

@@ -437,7 +437,15 @@ class MapViewPage(object):
                     _dlg.on_doc_changed(self.doc)
         except Exception:
             _swallow()
+        # 换档/复位 ⇒ 作废待执行的地形局部刷新与真图底图缓存，防旧档像素贴到新档
+        try:
+            self._mv_cancel_terrain_job()
+        except Exception:
+            _swallow()
         st = getattr(self, 'mv_state', None)
+        if st is not None:
+            st['tm_buf1x'] = None
+            st['tm_ctx'] = None
         if st is None:
             return
         # ★§290：换档 ⇒ 建筑类型列表要重填；如果玩家当前就停在本页（不会有切页事件），
@@ -782,6 +790,12 @@ class MapViewPage(object):
             }
             if params['want_true'] and gdir:
                 try:
+                    _holder = {}
+
+                    def _bg_layers_cb(w_, h_, b_, c_):
+                        c_['base_rgb'] = bytes(b_)
+                        _holder['ctx'] = c_
+
                     w, h, buf, meta = tr.render_true_map(
                         gdir, path or '', vfs=vfs, scale=1, use_level=True, mp=mp,
                         overlays=ovl, terrain_objs=trees,
@@ -789,7 +803,12 @@ class MapViewPage(object):
                         units=udata if params['want_u'] else None,
                         buildings=bdata if params['want_u'] else None,
                         draw_entities=params['want_u'], yield_cb=ycb,
-                        house_colors=hc)
+                        house_colors=hc, layers_cb=_bg_layers_cb)
+                    _ctx = _holder.get('ctx')
+                    if _ctx is not None and _ctx.get('w') == w and _ctx.get('h') == h:
+                        _ctx['doc_ref'] = doc
+                        _ctx['map_path'] = path
+                        pack['tm_ctx'] = _ctx
                     pack.update({'w': w, 'h': h, 'buf': buf, 'meta': meta})
                 except _MvBgCancelled:
                     raise
@@ -831,7 +850,8 @@ class MapViewPage(object):
                    'filled': pack['filled'], 'map_err': pack['map_err'],
                    'udata': pack['udata'], 'bdata': pack['bdata'],
                    'path': pack['path'], 'gdata': None, 'wpdata': None, 'marks': None,
-                   'canv': None, 'dims': None, 'img': None, 'tm': None, 'scale': 1})
+                   'canv': None, 'dims': None, 'img': None, 'tm': None, 'scale': 1,
+                   'tm_buf1x': None, 'tm_ctx': None})
         self.mv_theater = theater
         try:
             self.mv_theater_var.set(theater)
@@ -841,15 +861,20 @@ class MapViewPage(object):
         if pack.get('theater_infer'):
             self._mv_theater_infer = pack['theater_infer']
 
-        # 立即在主线程把底图像素做成 PhotoImage（~0.5s），随后释放大像素缓冲
+        # 立即在主线程把底图像素做成 PhotoImage（内存 PPM ~0.4s）；1x 像素缓冲与分层清单
+        # 移交给 `st['tm_buf1x']` / `st['tm_ctx']` 保留，供后续覆盖物/树局部增量刷新使用。
         if pack.get('buf') is not None:
             try:
                 img = self._mv_photo_from_buf(pack['w'], pack['h'], pack['buf'])
                 st['img'] = img
                 st['tm'] = self._mv_tm_meta_dict(1, pack['w'], pack['h'], pack['meta'])
+                st['tm_buf1x'] = pack.get('buf')
+                st['tm_ctx'] = pack.get('tm_ctx')
             except Exception as e:
                 st['img'] = None
                 st['tm'] = None
+                st['tm_buf1x'] = None
+                st['tm_ctx'] = None
                 pack['tm_err'] = str(e)
             finally:
                 pack['buf'] = None
@@ -1008,6 +1033,10 @@ class MapViewPage(object):
         """
         st = self.mv_state
         self._mv_cancel_render_job()        # 换图/换档：作废还没执行的缩放重绘
+        try:
+            self._mv_cancel_terrain_job()   # 换图/换档：作废地形局部刷新与真图底图缓存
+        except Exception:
+            _swallow()
         # ★前台主动加载地图（选图/自动匹配/切数据源/兜底）⇒ 作废后台预加载
         self._mv_bg_gen = getattr(self, '_mv_bg_gen', 0) + 1
         self._mv_bg = None
@@ -3464,16 +3493,28 @@ class MapViewPage(object):
             except Exception:
                 bd_rows = None
                 _swallow()
+        self._mv_true_ctx_pending = None
         w, h, buf, meta = tr.render_true_map(
             gdir, st.get('path') or '', vfs=self._mv_tm_vfs(gdir),
             scale=1, use_level=True, mp=st['mp'],
             overlays=ovl, terrain_objs=trees,
             draw_overlays=draw_ovl, draw_trees=draw_tree,
             units=us_rows, buildings=bd_rows, draw_entities=want_u,
-            house_colors=self._mv_house_colors())
+            house_colors=self._mv_house_colors(), layers_cb=self._mv_capture_true_layers)
         img = self._mv_photo_from_buf(w, h, buf)
         if z > 1:
             img = img.zoom(z, z)            # 放大交给 Tk（C 层，比 py 逐像素快）
+        # ★2026-12-31：保留 1x 完整像素缓冲 + 纯 TMP 底图与分层清单，供覆盖物/树局部增量重烘
+        _ctx = getattr(self, '_mv_true_ctx_pending', None)
+        self._mv_true_ctx_pending = None
+        if _ctx is not None and _ctx.get('w') == w and _ctx.get('h') == h:
+            _ctx['doc_ref'] = self.doc
+            _ctx['map_path'] = st.get('path')
+            st['tm_ctx'] = _ctx
+            st['tm_buf1x'] = buf          # render_true_map 返回的 bytearray（1x 原图）
+        else:
+            st['tm_ctx'] = None
+            st['tm_buf1x'] = None
         st['img'] = img
         st['tm'] = self._mv_tm_meta_dict(z, w, h, meta)
         self._mv_blit_true_img(center=False)
@@ -3495,26 +3536,32 @@ class MapViewPage(object):
     def _mv_photo_from_buf(self, w, h, buf):
         """把 RGB 像素字节流做成 tk.PhotoImage（**必须在主线程调用**）。
 
-        PPM 临时文件法：Tk 原生读 PPM（73MP 大图 ~0.5s）远快于 base64 PNG（压缩+解码 ~5s）。
+        ★2026-12-31：优先**内存 PPM**（Tk 8.6 直接吃 bytes 形式的 PPM -data，实测 74MP 约 0.43s），
+        不再每次往磁盘写/读 222MB 临时文件；不支持或异常时才退回旧临时文件法 / PNG 兜底。
         """
         import base64
         import map_render as mr
         img = None
         try:
-            import tempfile as _tf
-            _fp = os.path.join(_tf.gettempdir(), '_ra2_mapview_true_%d.ppm' % os.getpid())
-            with open(_fp, 'wb') as _f:
-                _f.write(b'P6\n%d %d\n255\n' % (w, h))
-                _f.write(buf)
-            try:
-                img = tk.PhotoImage(file=_fp)
-            finally:
-                try:
-                    os.remove(_fp)
-                except Exception:
-                    _swallow()
+            img = tk.PhotoImage(data=b'P6\n%d %d\n255\n' % (int(w), int(h)) + bytes(buf))
         except Exception:
             img = None
+        if img is None:
+            try:
+                import tempfile as _tf
+                _fp = os.path.join(_tf.gettempdir(), '_ra2_mapview_true_%d.ppm' % os.getpid())
+                with open(_fp, 'wb') as _f:
+                    _f.write(b'P6\n%d %d\n255\n' % (w, h))
+                    _f.write(buf)
+                try:
+                    img = tk.PhotoImage(file=_fp)
+                finally:
+                    try:
+                        os.remove(_fp)
+                    except Exception:
+                        _swallow()
+            except Exception:
+                img = None
         if img is None:
             png = mr.to_png(w, h, buf, level=1)
             try:
@@ -4149,14 +4196,74 @@ class MapViewPage(object):
         if sel and tuple(dlg.cell or ()) != (int(sel[0]), int(sel[1])):
             dlg.set_cell(int(sel[0]), int(sel[1]))
 
-    def _mv_after_terrain_edit(self, sel=None):
-        """覆盖物/弹坑/树改动后刷新画布：真图模式重烘底图，普通模式重画标记。"""
+    # ------------------------------------------------------------------ #
+    #  覆盖物 / 树编辑后的「局部增量重烘 + 120ms 合并节流」（2026-12-31 性能优化）
+    #  原实现：每次点一下小窗都全图 render_true_map（3.5~4.2s）+ 222MB PPM 写盘 + 全图 zoom。
+    #  现实现：全量渲染时缓存纯 TMP 底图 + 1x 完整像素缓冲 + 分层清单；单格编辑只重烘受影响
+    #  的小矩形（~20–150ms），再用 PhotoImage copy 原地贴回底图，画布叠加图元不动。
+    # ------------------------------------------------------------------ #
+    def _mv_capture_true_layers(self, w, h, buf, ctx):
+        """`render_true_map(layers_cb=...)` 回调：此刻 `buf` 只画了纯 TMP 层，立即拷一份做底。"""
+        try:
+            ctx['base_rgb'] = bytes(buf)
+            self._mv_true_ctx_pending = ctx
+        except Exception:
+            self._mv_true_ctx_pending = None
+            _swallow()
+
+    def _mv_cancel_terrain_job(self):
+        job = getattr(self, '_mv_terr_job', None)
+        self._mv_terr_job = None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                _swallow()
+        self._mv_terr_dirty = set()
+
+    def _mv_terrain_cache_usable(self, st):
+        if not (self._mv_tm_on() and st and st.get('tm_buf1x') is not None
+                and st.get('tm_ctx') is not None and st.get('img') is not None):
+            return False
+        ctx = st['tm_ctx']
+        # 双保险：换档或换地图后旧缓存绝不可用于增量
+        return (ctx.get('doc_ref') is self.doc
+                and ctx.get('map_path') == st.get('path')
+                and len(st['tm_buf1x']) == ctx['w'] * ctx['h'] * 3)
+
+    def _mv_after_terrain_edit(self, sel=None, cells=None, full=False):
+        """覆盖物/弹坑/树改动后刷新画布：真图单格改动走局部增量（节流合并），其余全量重绘。
+
+        `cells`：本次受影响的格子列表（默认取 `sel` 单格）；`full=True`（如全图清弹坑）强制全量。
+        """
         st = getattr(self, 'mv_state', None)
         if st is not None:
             st['gdata'] = None
             st['udata'] = None
             if sel:
                 st['sel'] = (int(sel[0]), int(sel[1]))
+        target = [((int(c[0]), int(c[1]))) for c in (cells or ([] if sel is None else [sel]))]
+        if (not full and target and self._mv_terrain_cache_usable(st)):
+            dirty = getattr(self, '_mv_terr_dirty', None)
+            if dirty is None:
+                dirty = self._mv_terr_dirty = set()
+            dirty.update(target)
+            if getattr(self, '_mv_terr_job', None) is None:
+                try:
+                    self._mv_terr_job = self.after(120, self._mv_flush_terrain_dirty)
+                except Exception:
+                    self._mv_terr_job = None
+            if sel:
+                try:
+                    self._mv_draw_sel()
+                    self.mv_info.config(text=self._mv_info_text(int(sel[0]), int(sel[1])))
+                except Exception:
+                    _swallow()
+            return
+        self._mv_cancel_terrain_job()
+        self._mv_full_terrain_redraw(sel)
+
+    def _mv_full_terrain_redraw(self, sel=None):
         try:
             if self._mv_tm_on():
                 self._mv_render_true()
@@ -4173,6 +4280,130 @@ class MapViewPage(object):
                 self.mv_info.config(text=self._mv_info_text(int(sel[0]), int(sel[1])))
             except Exception:
                 _swallow()
+
+    @staticmethod
+    def _cluster_terrain_cells(dirty_cells, max_dist=8):
+        """把相距 ≤ max_dist 格的 dirty 格子并成一簇（连点邻近位置合并成一次小补丁）。"""
+        pts = sorted(set(dirty_cells))
+        clusters = []
+        for p in pts:
+            merged = False
+            for cl in clusters:
+                for q in cl:
+                    if abs(p[0] - q[0]) <= max_dist and abs(p[1] - q[1]) <= max_dist:
+                        cl.append(p)
+                        merged = True
+                        break
+                if merged:
+                    break
+            if not merged:
+                clusters.append([p])
+        # 二次合并：簇扩大后新出现的桥接点可能把两簇拉近，做一次简单归并
+        changed = True
+        while changed and len(clusters) > 1:
+            changed = False
+            out = []
+            used = [False] * len(clusters)
+            for i in range(len(clusters)):
+                if used[i]:
+                    continue
+                cur = list(clusters[i])
+                used[i] = True
+                for j in range(i + 1, len(clusters)):
+                    if used[j]:
+                        continue
+                    if any(abs(a[0] - b[0]) <= max_dist and abs(a[1] - b[1]) <= max_dist
+                           for a in cur for b in clusters[j]):
+                        cur.extend(clusters[j])
+                        used[j] = True
+                        changed = True
+                out.append(cur)
+            clusters = out
+        return clusters
+
+    def _mv_flush_terrain_dirty(self):
+        """防抖回调：把 120ms 内积累的格子分簇，逐簇做局部补丁；任一失败退回一次全量重烘。"""
+        self._mv_terr_job = None
+        dirty = sorted(getattr(self, '_mv_terr_dirty', set()) or set())
+        self._mv_terr_dirty = set()
+        st = getattr(self, 'mv_state', None) or {}
+        if not dirty:
+            return
+        if not self._mv_terrain_cache_usable(st):
+            self._mv_full_terrain_redraw(None)
+            return
+        import time as _time
+        clusters = self._cluster_terrain_cells(dirty, max_dist=8)
+        if len(dirty) > 300 or len(clusters) > 24:
+            self._mv_full_terrain_redraw(None)
+            return
+        t0 = _time.perf_counter()
+        for cl in clusters:
+            if not self._mv_patch_true_terrain_once(cl):
+                self._mv_full_terrain_redraw(None)
+                return
+        # 只同步「没贴图格」的 fallback 标记点（terr/ovl tag），不删底图/路径点/增量模型层
+        try:
+            c = self.mv_canvas
+            c.delete('terr')
+            c.delete('ovl')
+            self._mv_tm_draw_terrain(c)
+            self._mv_tm_draw_overlays(c)
+        except Exception:
+            _swallow()
+        try:
+            tm = st.get('tm') or {}
+            ctx = st['tm_ctx']
+            tm['trees'] = len(ctx.get('tree_items') or [])
+            tm['ovl'] = len(ctx.get('ovl_items') or [])
+            tm['tree_fb'] = list(ctx.get('tree_fallback') or [])
+            tm['ovl_fb'] = list(ctx.get('ovl_fallback') or [])
+        except Exception:
+            _swallow()
+        cost_ms = (_time.perf_counter() - t0) * 1000.0
+        self._last_terrain_patch_info = {'n_cells': len(dirty), 'clusters': len(clusters),
+                                         'ms': round(cost_ms, 1), 'mode': 'patch'}
+        try:
+            self.status.set('覆盖物/树已局部刷新（%d 格 / %d 块，%.0f ms；只改内存，保存才落盘）'
+                            % (len(dirty), len(clusters), cost_ms))
+        except Exception:
+            _swallow()
+
+    def _mv_patch_true_terrain_once(self, cl_cells):
+        """对一簇格子重烘局部矩形并把像素写回 `st['img']`（PhotoImage copy，不重建整图）。"""
+        import tile_render as tr
+        st = self.mv_state
+        doc = self.doc
+        if doc is None:
+            return False
+        try:
+            draw_ovl = bool(self.mv_ovl.get()) if hasattr(self, 'mv_ovl') else True
+            draw_tree = self._mv_tree_on()
+        except Exception:
+            draw_ovl, draw_tree = True, True
+        try:
+            ovl = {}
+            if draw_ovl:
+                oc = doc.overlay_cells() or {}
+                od = doc.overlay_data_cells() or {}
+                ovl = {xy: (t, od.get(xy, 0)) for xy, t in oc.items()}
+            trees = []
+            if draw_tree:
+                trees = [(t.get('x'), t.get('y'), t.get('type'))
+                         for t in (doc.terrain_objects() or [])]
+            # ctx 清单缓存按开关状态维护：若用户中途改了覆盖物/树开关，全量重绘会重建 ctx
+            pr = tr.patch_true_map(st['tm_ctx'], st['tm_buf1x'], ovl, trees, cl_cells)
+            if pr is None:
+                return False
+            bx0, by0, dw, dh, pbuf = pr
+            sub = tk.PhotoImage(data=b'P6\n%d %d\n255\n' % (dw, dh) + pbuf)
+            z = int((st.get('tm') or {}).get('zoom') or 1)
+            disp = sub.zoom(z, z) if z > 1 else sub
+            st['img'].tk.call(st['img'], 'copy', disp, '-to', int(bx0 * z), int(by0 * z))
+            return True
+        except Exception:
+            _swallow()
+            return False
 
     def mv_del_ovl_quick(self, x, y):
         """右键菜单：直接删该格覆盖物（不弹确认，只改内存）。"""
