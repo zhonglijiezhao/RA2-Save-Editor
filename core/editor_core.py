@@ -4768,24 +4768,26 @@ class SaveDoc(object):
         _orig_ac = dict(ac) if isinstance(ac, dict) else None
         _orig_pe = dict(self.pending_events)
         _orig_pa = dict(self.pending_actions)
-        _orig_pt = dict(self.pending_attach)
+        _orig_pt = (list(self.pending_attach) if isinstance(self.pending_attach, list)
+                    else dict(self.pending_attach))
         try:
             return self._set_action_impl(ac, atype=atype, arg=arg, team=team, waypoint=waypoint,
                                          trigger=trigger, tag=tag, tech_name=tech_name,
                                          value2=value2, rect=rect, text=text)
         except Exception:
-            self.plain[:] = _orig_plain
-            if _orig_ac is not None and isinstance(ac, dict):
-                ac.clear()
-                ac.update(_orig_ac)
-            self.pending_events.clear()
-            self.pending_events.update(_orig_pe)
-            self.pending_actions.clear()
-            self.pending_actions.update(_orig_pa)
-            self.pending_attach.clear()
-            self.pending_attach.update(_orig_pt)
-            self._objs = None
-            self._actions = None
+            try:
+                self.plain[:] = _orig_plain
+                if _orig_ac is not None and isinstance(ac, dict):
+                    ac.clear()
+                    ac.update(_orig_ac)
+                self.pending_events = dict(_orig_pe)
+                self.pending_actions = dict(_orig_pa)
+                # 按快照原类型整体重建（list 是 [(字段偏移, 旧值)]，绝不调 list.update 把原 list 清掉）
+                self.pending_attach = (list(_orig_pt) if isinstance(_orig_pt, list)
+                                       else dict(_orig_pt))
+            finally:
+                self._objs = None
+                self._actions = None
             raise
 
     def _set_action_impl(self, ac, atype=None, arg=None, team=None, waypoint=None, trigger=None,
@@ -21611,7 +21613,9 @@ class SaveDoc(object):
             self.pending_triggers = {}
             self.pending_events = {}
             self.pending_actions = {}
-            self.pending_attach = {}
+            # ★2026-12-31 复查修复：pending_attach 全项目是 list 契约（append/extend/`for f, old in`），
+            #   这里原先误赋成 {}，导致保存成功后下一次挂接 append 或回滚恢复炸 AttributeError。
+            self.pending_attach = []
             self.pending_bld = False
             self.pending_newtrig = False
         try:
@@ -22893,22 +22897,25 @@ class SaveDoc(object):
         _orig_records = self.records
         _orig_pe = dict(self.pending_events)
         _orig_pa = dict(self.pending_actions)
-        _orig_pt = dict(self.pending_attach)
+        _orig_pt = (list(self.pending_attach) if isinstance(self.pending_attach, list)
+                    else dict(self.pending_attach))
         try:
             return self._add_action_impl(
                 sid, atype, arg=arg, name=name, waypoint=waypoint, cell=cell, team=team,
                 trigger=trigger, tag=tag, tech_name=tech_name, value2=value2, rect=rect,
                 text=text)
         except Exception:
-            self.plain[:] = _orig_plain
-            self.records = _orig_records
-            self.invalidate_caches(rescan=False)
-            self.pending_events.clear()
-            self.pending_events.update(_orig_pe)
-            self.pending_actions.clear()
-            self.pending_actions.update(_orig_pa)
-            self.pending_attach.clear()
-            self.pending_attach.update(_orig_pt)
+            try:
+                self.plain[:] = _orig_plain
+                self.records = _orig_records
+                self.invalidate_caches(rescan=False)
+                self.pending_events = dict(_orig_pe)
+                self.pending_actions = dict(_orig_pa)
+                self.pending_attach = (list(_orig_pt) if isinstance(_orig_pt, list)
+                                       else dict(_orig_pt))
+            finally:
+                self._objs = None
+                self._actions = None
             raise
 
     def _add_action_impl(self, sid, atype, arg=0, name=None, waypoint=None, cell=None, team=None,

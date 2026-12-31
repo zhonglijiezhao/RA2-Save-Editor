@@ -39,11 +39,18 @@ def chk(cond, msg, extra=None):
         print('  FAIL %s%s' % (msg, '' if extra is None else '  <%r>' % (extra,)))
 
 
-def expect_raise(fn):
+LAST_EXC = None
+
+
+def expect_raise(fn, expected_type):
+    """★只把「精确是指定异常类型」算通过（AttributeError 之类不能再冒充预期 ValueError）。"""
+    global LAST_EXC
+    LAST_EXC = None
     try:
         fn()
-    except Exception:
-        return True
+    except Exception as e:
+        LAST_EXC = e
+        return type(e) is expected_type
     return False
 
 
@@ -81,21 +88,21 @@ if not target_sid:
 
 print('== 1. add_action 失败零副作用（序号/明文/字节长度全回滚） ==')
 orig = bytes(d.plain)
-chk(expect_raise(lambda: d.add_action(target_sid, 40, rect=(1, 2))),
-    'add_action(40, rect=(1,2)) 抛异常')
+chk(expect_raise(lambda: d.add_action(target_sid, 40, rect=(1, 2)), ValueError),
+    'add_action(40, rect=(1,2)) 抛 ValueError', repr(LAST_EXC))
 chk(bytes(d.plain) == orig, 'rect 长度错后明文逐字节与调用前完全一致')
 
 trig_t = sorted(ACTION_TRIG_TYPES)[0]
 orig = bytes(d.plain)
-chk(expect_raise(lambda: d.add_action(target_sid, trig_t, trigger='ZZZZZZZZ')),
-    'add_action(触发型 %d, 不存在触发) 抛异常' % trig_t)
+chk(expect_raise(lambda: d.add_action(target_sid, trig_t, trigger='ZZZZZZZZ'), RuntimeError),
+    'add_action(触发型 %d, 不存在触发) 抛 RuntimeError' % trig_t, repr(LAST_EXC))
 chk(bytes(d.plain) == orig, '目标触发不存在后明文逐字节完全一致')
 
 wps = sorted((d.waypoints_save() or {}).keys())
 wp0 = wps[0] if wps else 1
 orig = bytes(d.plain)
-chk(expect_raise(lambda: d.add_action(target_sid, 125, 0, tech_name='CABHUT')),
-    '125 只给型号不给落点 → 抛异常')
+chk(expect_raise(lambda: d.add_action(target_sid, 125, 0, tech_name='CABHUT'), RuntimeError),
+    '125 只给型号不给落点 → 抛 RuntimeError', repr(LAST_EXC))
 chk(bytes(d.plain) == orig, '125 缺落点后明文逐字节完全一致')
 
 team_t = None
@@ -106,8 +113,8 @@ for t, v in ACTION_TYPES.items():
 if team_t is not None:
     orig = bytes(d.plain)
     chk(expect_raise(lambda: d.add_action(target_sid, team_t, 0,
-                                          team='NO_SUCH_TEAM_QQ', waypoint=wp0)),
-        '小队型 %d 传不存在小队 → 抛异常' % team_t)
+                                          team='NO_SUCH_TEAM_QQ', waypoint=wp0), RuntimeError),
+        '小队型 %d 传不存在小队 → 抛 RuntimeError' % team_t, repr(LAST_EXC))
     chk(bytes(d.plain) == orig, '小队认不出后明文逐字节完全一致')
 
 print('\n== 2. 行为 125 / 106 型号槽（TechnoID @+104） ==')
@@ -125,8 +132,8 @@ if a125 is not None:
     chk(a125b.get('tech_name') == 'GAPILE', 'set_action 修改 125 型号为 GAPILE 生效', a125b.get('tech_name'))
 
 orig = bytes(d.plain)
-chk(expect_raise(lambda: d.add_action(target_sid, 106, 5)),
-    'add_action(106, 5) 不给型号 → 抛异常（拒绝写入字面量 NONE）')
+chk(expect_raise(lambda: d.add_action(target_sid, 106, 5), ValueError),
+    'add_action(106, 5) 不给型号 → 抛 ValueError（拒绝写入字面量 NONE）', repr(LAST_EXC))
 chk(bytes(d.plain) == orig, '106 缺型号抛异常后明文逐字节完全一致')
 r106 = d.add_action(target_sid, 106, 5, tech_name='AEGIS')
 a106 = next((x for x in d.trigger_actions(target_sid) if x['key'] == r106['key']), None)
@@ -136,19 +143,19 @@ chk(a106 is not None and a106.get('tech_name') == 'AEGIS' and a106.get('arg') ==
 print('\n== 3. set_action 校验失败不改类型（事务回滚） ==')
 # 取刚加的 106（原类型 106）改不成别的失败类型
 orig = bytes(d.plain)
-chk(expect_raise(lambda: d.set_action(a106, atype=12, arg=99999999)),
-    'set_action(106→12, arg=99999999 越界) 抛 ValueError')
+chk(expect_raise(lambda: d.set_action(a106, atype=12, arg=99999999), ValueError),
+    'set_action(106→12, arg=99999999 越界) 抛 ValueError', repr(LAST_EXC))
 chk(bytes(d.plain) == orig, '越界失败后明文逐字节完全一致（类型仍是 106）')
 
 orig = bytes(d.plain)
-chk(expect_raise(lambda: d.set_action(a106, atype=12, rect=(1, 2, 3, 4))),
-    'set_action(106→12, rect=...) 类型不匹配抛异常')
+chk(expect_raise(lambda: d.set_action(a106, atype=12, rect=(1, 2, 3, 4)), ValueError),
+    'set_action(106→12, rect=...) 类型不匹配抛 ValueError', repr(LAST_EXC))
 chk(bytes(d.plain) == orig, 'rect 类型不匹配失败后明文逐字节完全一致')
 
 orig = bytes(d.plain)
 trig_t2 = sorted(ACTION_TRIG_TYPES)[0]
-chk(expect_raise(lambda: d.set_action(a106, atype=trig_t2, trigger='ZZZZZZZZ')),
-    'set_action(106→触发型, 不存在 trigger) 抛异常')
+chk(expect_raise(lambda: d.set_action(a106, atype=trig_t2, trigger='ZZZZZZZZ'), ValueError),
+    'set_action(106→触发型, 不存在 trigger) 抛 ValueError', repr(LAST_EXC))
 chk(bytes(d.plain) == orig, 'trigger 认不出失败后明文逐字节完全一致')
 
 print('\n== 4. 改成文本行为 11/103 后 +164 / +72 恒 0 ==')
@@ -171,6 +178,52 @@ d._actions = None
 d.set_action(a_txt, atype=103)   # 只改类型、连 text 都不传，也不许残留旧 +164
 v164b = struct.unpack_from('<I', d.plain, obj106 + 164)[0]
 chk(v164b == 0, '改为 103（未传 text/arg）也不残留旧 +164', v164b)
+
+print('\n== 5. 专项回归：pending_attach 类型契约 + 精确异常类型 + finally 缓存清理 ==')
+preset_pa = [(12345, 67890), (54321, 0)]
+
+# 5a. add_action 失败：抛精确 ValueError、pending_attach 逐项保留、非空真实缓存 _objs/_actions 已清
+d._objs = None
+d._actions = None
+_ = d.actions()          # 热好真实的非 None 缓存（不塞假结构干扰业务读取）
+_ = d._objects() if hasattr(d, '_objects') else None
+_cache_warm_before_add = (d._actions is not None)
+d.pending_attach = list(preset_pa)
+orig = bytes(d.plain)
+ok_exc = expect_raise(lambda: d.add_action(target_sid, 106, 5), ValueError)
+chk(ok_exc and isinstance(LAST_EXC, ValueError) and not isinstance(LAST_EXC, AttributeError),
+    'add_action(106, 5) 精确抛 ValueError（不是 AttributeError）', repr(LAST_EXC))
+chk(isinstance(d.pending_attach, list) and d.pending_attach == preset_pa,
+    'add_action 失败后预置非空 pending_attach list 逐项保留', d.pending_attach)
+chk(_cache_warm_before_add and d._objs is None and d._actions is None and bytes(d.plain) == orig,
+    'add_action 失败后 _objs/_actions 已清空（原非空）且明文逐字节不变')
+
+# 5b. set_action 失败：同上三项
+d._objs = None
+d._actions = None
+_ = d.actions()
+_ = d._objects() if hasattr(d, '_objects') else None
+d.pending_attach = list(preset_pa)
+orig = bytes(d.plain)
+ok_exc = expect_raise(lambda: d.set_action(a125, atype=12, arg=99999999), ValueError)
+chk(ok_exc and isinstance(LAST_EXC, ValueError) and not isinstance(LAST_EXC, AttributeError),
+    'set_action 越界精确抛 ValueError（不是 AttributeError）', repr(LAST_EXC))
+chk(isinstance(d.pending_attach, list) and d.pending_attach == preset_pa,
+    'set_action 失败后预置非空 pending_attach list 逐项保留', d.pending_attach)
+chk(d._objs is None and d._actions is None and bytes(d.plain) == orig,
+    'set_action 失败后 _objs/_actions 已清空且明文逐字节不变')
+
+# 5c. 真保存一次后 pending_attach 仍为 list（测死 save() 原 :21614 赋 {} 的坑）
+d.pending_attach = []
+saved_sav = os.path.join(tmpdir, 'after_save.sav')
+d.save(saved_sav, backup=False)
+chk(os.path.isfile(saved_sav) and isinstance(d.pending_attach, list),
+    'save() 落盘后 pending_attach 仍为 list（不再变成 {}）', type(d.pending_attach).__name__)
+d.pending_attach.append((111222, 333444))
+before_after_save = bytes(d.plain)
+ok_exc = expect_raise(lambda: d.add_action(target_sid, 106, 5), ValueError)
+chk(ok_exc and d.pending_attach == [(111222, 333444)] and bytes(d.plain) == before_after_save,
+    '保存过一次后再触发失败回滚仍正常（pending_attach 不丢、原 ValueError 不丢）', repr(LAST_EXC))
 
 try:
     shutil.rmtree(tmpdir, ignore_errors=True)
