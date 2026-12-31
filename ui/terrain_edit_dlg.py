@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
-"""覆盖物 / 弹坑 / 地形对象（树/石）编辑小窗（2026-12-31）
+"""覆盖物 / 弹坑 / 地形对象（树/石）**内嵌编辑面板**（2026-12-31 改版）
 
-由「地图」页右键菜单「🛠 覆盖物 / 树 新建与清理…」或「选中格」区的「🌳 覆盖物/树…」按钮打开。
-非模态、单例复用：
-  · 玩家在地图上单击格子时，窗口自动跟随同步目标格；
+★2026-12-31 玩家要求：
+  · **不再弹窗**：原来独立的 `TerrainOverlayDialog(tk.Toplevel)` 改成直接嵌在
+    「地图 · 选位」页工具条里的 `TerrainOverlayPanel(ttk.Frame)`；
+  · 功能控件**横向向右排列**（覆盖物一行、地形对象一行）；
+  · 覆盖物类型与树种/地形对象类型都做成下拉框；
+  · **删除「目标格 X/Y」「定位到该格」「取地图当前选中格」三项** ——
+    所有操作直接作用于地图当前选中格（`mv_state['sel']`）。
+
+约定不变：
   · 所有操作只改内存，不自动写盘（玩家自行「另存为…」或「保存」）；
-  · 桥梁/桥面、矿脉类首版按约定不支持删建（按钮/接口会给出原因），箱子禁止新建但可删。
+  · 桥梁/桥面、矿脉类按约定不支持删建（接口会给出原因），箱子禁止新建但可删。
 """
 
 try:
@@ -27,108 +33,159 @@ for _p in (_ROOT, os.path.join(_ROOT, 'core')):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from ui.msg import messagebox                  # noqa: E402
+import ui_theme                              # noqa: E402
+from ui.msg import messagebox                # noqa: E402
 
 
-class TerrainOverlayDialog(tk.Toplevel):
-    """非模态覆盖物 / 弹坑 / 树石编辑窗口。"""
+class TerrainOverlayPanel(ttk.Frame):
+    """内嵌在地图页「地图」行右侧空白处的一行覆盖物 / 弹坑 / 树石编辑条。
 
-    def __init__(self, master, doc):
-        super().__init__(master)
-        self.app = master
-        self.doc = doc
-        self.cell = None
+    · 全部控件单行向右排列，作用于地图当前选中格；
+    · 窗口够宽（如 1920 全屏，蓝框约 1280px）→ 全部平铺（档位 0）；
+    · 窗口变窄 → 自动把低频项（替换/密度/弹坑，再往后是标签/删除）收进「更多 ▾」菜单，
+      不溢出、不挤右侧地图状态标签（跟地图页「方式 ▾ / 更多 ▾」自适应同一套路）。
+    """
+
+    def __init__(self, master, app):
+        super().__init__(master, style='Surface.TFrame')
+        self.app = app
+        self.doc = getattr(app, 'doc', None)
         self._ovl_choices = []          # [(idx, 显示文本)]
+        self._choices_doc = None        # 已填类型下拉对应的 doc（防重复扫描）
+        self._tier = 0
+        self._req_cache = {}
 
-        try:
-            self.title('覆盖物 / 弹坑 / 树石编辑')
-            self.transient(master)
-        except Exception:
-            _swallow()
-        self.resizable(False, True)
-        self.protocol('WM_DELETE_WINDOW', self._on_close)
-        self.bind('<Escape>', lambda e: self._on_close())
+        ttk.Style(self).configure('MvInline.TButton', padding=(6, 1))
+        SM = (ui_theme.FONT_UI, 8)
+        LB = 'Surface.TLabel'
 
-        pad = {'padx': 8, 'pady': 4}
-        top = ttk.Frame(self)
-        top.pack(fill='x', **pad)
-        ttk.Label(top, text='目标格 X').pack(side='left')
-        self.var_x = tk.StringVar(value='')
-        self.var_y = tk.StringVar(value='')
-        e_x = ttk.Entry(top, textvariable=self.var_x, width=6)
-        e_x.pack(side='left', padx=(2, 6))
-        ttk.Label(top, text='Y').pack(side='left')
-        e_y = ttk.Entry(top, textvariable=self.var_y, width=6)
-        e_y.pack(side='left', padx=(2, 6))
-        for e in (e_x, e_y):
-            e.bind('<Return>', lambda ev: self._apply_xy())
-        ttk.Button(top, text='定位到该格', command=self._apply_xy).pack(side='left', padx=(0, 8))
-        ttk.Button(top, text='取地图当前选中格', command=self._pick_from_map).pack(side='left')
-
-        self.lbl_cur = ttk.Label(self, text='未选择格子（可在地图上点选一格）', justify='left', anchor='nw',
-                                 wraplength=480)
-        self.lbl_cur.pack(fill='x', **pad)
-
-        # ── 覆盖物 ──
-        f1 = ttk.LabelFrame(self, text='覆盖物（沙袋墙 / 围墙 / 矿 / 岩石装饰等）')
-        f1.pack(fill='x', padx=8, pady=4)
-        r1 = ttk.Frame(f1)
-        r1.pack(fill='x', padx=6, pady=3)
-        ttk.Button(r1, text='🗑 删本格覆盖物', command=self.do_del_ovl).pack(side='left')
-        ttk.Button(r1, text='🕳 删本格弹坑（整块）', command=self.do_del_smudge).pack(side='left', padx=(6, 0))
-        ttk.Button(r1, text='🧹 全图清弹坑(行为118)', command=self.do_clear_smudges).pack(side='left', padx=(6, 0))
-
-        r2 = ttk.Frame(f1)
-        r2.pack(fill='x', padx=6, pady=3)
-        ttk.Label(r2, text='类型').pack(side='left')
-        self.cb_ov_type = ttk.Combobox(r2, width=34)
-        self.cb_ov_type.pack(side='left', padx=(4, 4))
-        ttk.Label(r2, text='矿密度').pack(side='left')
+        # 按显示顺序一次性建好（pack 顺序由 _apply_tier 按档位重排）
+        self.lbl_ov = ttk.Label(self, text='覆盖物', style=LB, font=SM)
+        self.cb_ov_type = ttk.Combobox(self, width=23)
+        self.lbl_den = ttk.Label(self, text='密度', style=LB, font=SM)
         self.var_density = tk.StringVar(value='1')
-        ttk.Entry(r2, textvariable=self.var_density, width=4).pack(side='left', padx=(2, 4))
-
-        r3 = ttk.Frame(f1)
-        r3.pack(fill='x', padx=6, pady=3)
+        self.ent_den = ttk.Entry(self, textvariable=self.var_density, width=3)
         self.var_ov_overwrite = tk.BooleanVar(value=False)
-        ttk.Checkbutton(r3, text='替换本格已有覆盖物', variable=self.var_ov_overwrite).pack(side='left')
-        ttk.Button(r3, text='➕ 在目标格放覆盖物', command=self.do_add_ovl).pack(side='left', padx=(10, 0))
+        self.chk_ow = ttk.Checkbutton(self, text='替换', variable=self.var_ov_overwrite,
+                                     style='Surface.TCheckbutton')
+        self.btn_add_ov = ttk.Button(self, text='放置', width=4, style='MvInline.TButton',
+                                     command=self.do_add_ovl)
+        self.btn_del_ov = ttk.Button(self, text='删除', width=4, style='MvInline.TButton',
+                                     command=self.do_del_ovl)
+        self.btn_del_sm = ttk.Button(self, text='删弹坑', style='MvInline.TButton',
+                                     command=self.do_del_smudge)
+        self.btn_clr_sm = ttk.Button(self, text='全图清弹坑', style='MvInline.TButton',
+                                     command=self.do_clear_smudges)
+        self.sep = tk.Frame(self, width=10, bg=ui_theme.T['surface'])
+        self.lbl_tr = ttk.Label(self, text='地形对象', style=LB, font=SM)
+        self.cb_tree_type = ttk.Combobox(self, width=15)
+        self.btn_add_tr = ttk.Button(self, text='种树/放石', style='MvInline.TButton',
+                                     command=self.do_add_tree)
+        self.btn_del_tr = ttk.Button(self, text='删树/石', style='MvInline.TButton',
+                                     command=self.do_del_tree)
+        self.more_mb = ttk.Menubutton(self, text='更多 ▾', style='Ghost.TButton')
+        self.more_menu = tk.Menu(self.more_mb, tearoff=0)
+        self.more_mb['menu'] = self.more_menu
 
-        # ── 地形对象（树/石） ──
-        f2 = ttk.LabelFrame(self, text='地形对象（树 / 石头 / 路牌 / 花等，独立对象）')
-        f2.pack(fill='x', padx=8, pady=4)
-        r4 = ttk.Frame(f2)
-        r4.pack(fill='x', padx=6, pady=3)
-        ttk.Button(r4, text='🗑 删本格树/石', command=self.do_del_tree).pack(side='left')
-        ttk.Label(r4, text='（删除只清对象，不走被炮火摧毁事件）', foreground='#666666').pack(side='left', padx=8)
+        self._all_items = [self.lbl_ov, self.cb_ov_type, self.lbl_den, self.ent_den,
+                           self.chk_ow, self.btn_add_ov, self.btn_del_ov,
+                           self.btn_del_sm, self.btn_clr_sm, self.sep,
+                           self.lbl_tr, self.cb_tree_type, self.btn_add_tr,
+                           self.btn_del_tr, self.more_mb]
 
-        r5 = ttk.Frame(f2)
-        r5.pack(fill='x', padx=6, pady=3)
-        ttk.Label(r5, text='树种').pack(side='left')
-        self.cb_tree_type = ttk.Combobox(r5, width=20)
-        self.cb_tree_type.pack(side='left', padx=(4, 4))
-        ttk.Button(r5, text='🌳 在目标格种树/放石', command=self.do_add_tree).pack(side='left', padx=(4, 0))
-
-        ttk.Label(self,
-                  text='说明：覆盖物改动只改格内字段（长度不变），会自动同步通行性和墙接头；\n'
-                       '桥梁/桥面、矿脉类首版不支持删建；树种下拉只列本档类型表已有的类型。\n'
-                       '只改内存！确认效果后请用主窗口「另存为…」或「保存」落盘（先备份）。',
-                  justify='left', foreground='#555555').pack(fill='x', padx=8, pady=(2, 8))
-
+        self._apply_tier(0)
         self._reload_choices()
-        self.refresh_status()
+        try:
+            self.app._mv_attach_tip(self.more_mb, '弹坑 / 矿密度 / 替换等更多覆盖物与树石操作')
+        except Exception:
+            pass
+
+    # ---------------- 单行自适应档位 ----------------
+
+    def _tier_items(self, t):
+        full = self._all_items[:14]     # 不含 more_mb
+        if t == 0:
+            return full
+        if t == 1:
+            # 收起：密度标签/框、替换勾选、删弹坑、全图清弹坑 → 进「更多 ▾」
+            return [w for w in full if w not in (
+                self.lbl_den, self.ent_den, self.chk_ow, self.btn_del_sm, self.btn_clr_sm)] + [self.more_mb]
+        if t == 2:
+            # 再收起「覆盖物 / 地形对象」两个文字标签（下拉框本身已表明含义）
+            return [w for w in self._tier_items(1) if w not in (self.lbl_ov, self.lbl_tr)]
+        # 档位 3：再收起「删弹坑已收」，这里把「删树/石」按钮也收进菜单，压缩下拉宽度
+        return [w for w in self._tier_items(2) if w not in (self.btn_del_tr,)]
+
+    def _tier_width(self, t):
+        if t not in self._req_cache:
+            items = self._tier_items(t)
+            self._req_cache[t] = sum(w.winfo_reqwidth() for w in items) + 4 * len(items) + 4
+        return self._req_cache[t]
+
+    def _apply_tier(self, t):
+        items = self._tier_items(t)
+        idset = {id(w) for w in items}
+        for w in self._all_items:
+            if id(w) in idset:
+                if not w.winfo_manager():
+                    # 按顺序插到下一个已显示的兄弟之前
+                    pos = items.index(w)
+                    nxt = next((v for v in items[pos + 1:] if v.winfo_manager()), None)
+                    w.pack(side='left', padx=(0, 4), before=nxt)
+            else:
+                if w.winfo_manager():
+                    w.pack_forget()
+        self._tier = t
+        self._rebuild_more_menu()
+
+    def reflow(self, avail):
+        """按蓝框可用净宽（像素）自动选档；带 32px 滞回避免临界宽度反复抖动。"""
+        if avail is None or avail < 120:
+            return
+        t = self._tier
+        while t < 3 and self._tier_width(t) > avail:
+            t += 1
+        while t > 0 and self._tier_width(t - 1) + 32 <= avail:
+            t -= 1
+        if t != self._tier:
+            self._apply_tier(t)
+
+    def _set_density_dialog(self):
+        from ui.msg import simpledialog
+        v = simpledialog.askinteger('矿密度', '输入矿密度（正整数，默认 1）：',
+                                    initialvalue=self.var_density.get(), minvalue=0, maxvalue=99,
+                                    parent=self.winfo_toplevel())
+        if v is not None:
+            self.var_density.set(str(v))
+            self._rebuild_more_menu()
+
+    def _rebuild_more_menu(self):
+        m = self.more_menu
+        m.delete(0, 'end')
+        m.add_checkbutton(label='替换本格已有覆盖物', variable=self.var_ov_overwrite)
+        m.add_command(label='矿密度：%s（点击修改）' % (self.var_density.get() or '1'),
+                      command=self._set_density_dialog)
+        m.add_separator()
+        m.add_command(label='🕳 删本格弹坑（整块）', command=self.do_del_smudge)
+        m.add_command(label='🧹 全图清弹坑（行为 118）', command=self.do_clear_smudges)
+        m.add_separator()
+        m.add_command(label='🗑 删本格树/石', command=self.do_del_tree)
 
     # ---------------- 基础辅助 ----------------
 
-    def _on_close(self):
-        try:
-            if getattr(self.app, '_terr_ovl_dlg', None) is self:
-                self.app._terr_ovl_dlg = None
-        except Exception:
-            _swallow()
-        self.destroy()
+    @property
+    def cell(self):
+        """当前目标格 = 地图当前选中格（只读派生，不再单独维护一份坐标）。"""
+        sel = (getattr(self.app, 'mv_state', None) or {}).get('sel')
+        if sel:
+            try:
+                return (int(sel[0]), int(sel[1]))
+            except Exception:
+                return None
+        return None
 
     def _doc(self):
-        return getattr(self.app, 'doc', None) or self.doc
+        return getattr(self.app, 'doc', None)
 
     def _rules_path(self):
         try:
@@ -136,21 +193,26 @@ class TerrainOverlayDialog(tk.Toplevel):
         except Exception:
             return None
 
-    def on_doc_changed(self, new_doc):
-        """换存档后同步到新档：清掉旧档目标格坐标与下拉残留选择，按新档重填类型表。"""
-        self.doc = new_doc
-        self.cell = None
-        self.var_x.set('')
-        self.var_y.set('')
-        self.cb_ov_type.set('')
-        self.cb_tree_type.set('')
+    def on_doc_changed(self, new_doc=None):
+        """换档 / 切页兜底：重填两个类型下拉框。"""
+        self.doc = new_doc if new_doc is not None else self._doc()
         self._reload_choices(force_reset=True)
-        self.refresh_status()
+        self._choices_doc = self.doc
+
+    def ensure_choices(self):
+        """若当前存档还没填过下拉（如换档后 `_mv_reset` 早于 `_mv_ensure_types`），补填一次。"""
+        doc = self._doc()
+        if doc is not None and self._choices_doc is not doc:
+            self.on_doc_changed(doc)
 
     def _reload_choices(self, force_reset=False):
         doc = self._doc()
         if not doc:
+            self.cb_ov_type['values'] = ()
+            self.cb_tree_type['values'] = ()
             return
+        self.doc = doc
+        self._choices_doc = doc
         try:
             ots = doc.overlay_types_save()
         except Exception:
@@ -181,6 +243,8 @@ class TerrainOverlayDialog(tk.Toplevel):
             self._ovl_choices.append((idx, text))
             dis.append(text)
         self.cb_ov_type['values'] = dis
+        # 下拉宽度缓存失效（首次填完字体度量可能才就绪）
+        self._req_cache.clear()
         if force_reset or self.cb_ov_type.get() not in dis:
             self.cb_ov_type.set('')
         if dis and not self.cb_ov_type.get():
@@ -200,73 +264,30 @@ class TerrainOverlayDialog(tk.Toplevel):
             pick = 'TREE01' if 'TREE01' in names else names[0]
             self.cb_tree_type.set(pick)
 
-    def _apply_xy(self):
+    def set_cell(self, x, y):
+        """兼容辅助：把地图当前选中格切到 `(x, y)`（不再弹窗、不再调本格坐标框）。"""
+        x, y = int(x), int(y)
+        st = getattr(self.app, 'mv_state', None)
+        if st is not None:
+            st['sel'] = (x, y)
+            st['last_disp'] = None
         try:
-            x, y = int(self.var_x.get()), int(self.var_y.get())
+            self.app._mv_refresh_sel()
         except Exception:
-            messagebox.showwarning('坐标无效', '请输入整数坐标 X / Y', parent=self)
-            return
-        self.set_cell(x, y)
+            _swallow()
         try:
-            self.app.mv_goto(x, y, why='覆盖物/树编辑定位')
+            self.app.mv_gx.set(str(x))
+            self.app.mv_gy.set(str(y))
+            self.app.mv_info.config(text=self.app._mv_info_text(x, y))
         except Exception:
             _swallow()
 
-    def _pick_from_map(self):
-        st = getattr(self.app, 'mv_state', None) or {}
-        sel = st.get('sel')
-        if sel:
-            self.set_cell(int(sel[0]), int(sel[1]))
-        else:
-            messagebox.showinfo('提示', '地图上还没有选中格，请先在地图上点一格。', parent=self)
-
-    def set_cell(self, x, y):
-        self.cell = (int(x), int(y))
-        self.var_x.set(str(int(x)))
-        self.var_y.set(str(int(y)))
-        self.refresh_status()
-
-    def refresh_status(self):
-        doc = self._doc()
-        if not doc or self.cell is None:
-            self.lbl_cur.config(text='未选择格子（可在地图上点选一格）')
-            return
-        x, y = self.cell
-        lines = ['当前目标格：(%d, %d)' % (x, y)]
-        try:
-            o = doc.overlay_at_save(x, y)
-            if o:
-                r = doc.overlay_restricted_reason(o['idx'], for_new=False)
-                lines.append('· 覆盖物：#%d %s%s（数据帧 %s）%s'
-                             % (o['idx'], o.get('name'), (' [墙]' if o.get('wall') else ''),
-                                o.get('data'), '　⚠ 受限不可删' if r else ''))
-            else:
-                lines.append('· 覆盖物：无')
-        except Exception as e:
-            lines.append('· 覆盖物：读取失败 %s' % e)
-        try:
-            sm = doc.smudge_at_save(x, y)
-            if sm:
-                lines.append('· 弹坑：#%d %s（%d×%d 整块）' % (sm['idx'], sm['name'], sm['w'], sm['h']))
-            else:
-                lines.append('· 弹坑：无')
-        except Exception:
-            pass
-        try:
-            t = doc.terrain_at(x, y)
-            if t:
-                lines.append('· 树/地形对象：%s（HP %s）' % (t['type'], t['hp']))
-            else:
-                lines.append('· 树/地形对象：无')
-        except Exception:
-            pass
-        self.lbl_cur.config(text='\n'.join(lines))
-
     def _need_cell(self):
-        if self.cell is None:
-            messagebox.showinfo('提示', '请先选一个目标格（地图上点选或手动输入坐标）。', parent=self)
+        sel = self.cell
+        if sel is None:
+            messagebox.showinfo('提示', '请先在地图上点选一格。', parent=self)
             return None
-        return self.cell
+        return sel
 
     def _after_change(self, sel=None, log_msg='', full=False):
         try:
@@ -277,7 +298,12 @@ class TerrainOverlayDialog(tk.Toplevel):
                 self.app.status.set('刷新地图显示异常：%s' % e)
             except Exception:
                 _swallow()
-        self.refresh_status()
+        if sel:
+            # 顺手刷新画布下方信息栏里的覆盖物/树现状
+            try:
+                self.app.mv_info.config(text=self.app._mv_info_text(int(sel[0]), int(sel[1])))
+            except Exception:
+                _swallow()
         if log_msg:
             try:
                 self.app.status.set(log_msg)
@@ -339,6 +365,7 @@ class TerrainOverlayDialog(tk.Toplevel):
         sel = self._need_cell()
         if not sel:
             return
+        self.ensure_choices()
         text = self.cb_ov_type.get()
         chosen = None
         for idx, t in self._ovl_choices:
@@ -399,9 +426,10 @@ class TerrainOverlayDialog(tk.Toplevel):
         sel = self._need_cell()
         if not sel:
             return
+        self.ensure_choices()
         nm = self.cb_tree_type.get().strip()
         if not nm:
-            messagebox.showwarning('提示', '请填写或选择树种名称。', parent=self)
+            messagebox.showwarning('提示', '请从下拉框选择树种名称。', parent=self)
             return
         try:
             r = self._doc().add_terrain_object(nm, sel[0], sel[1])
@@ -412,3 +440,7 @@ class TerrainOverlayDialog(tk.Toplevel):
             messagebox.showerror('放置失败（内存已回滚）', str(e), parent=self)
             return
         self._after_change(sel, '已放置 %s @(%d,%d)（HP %d，只改内存）' % (r['type'], sel[0], sel[1], r['hp']))
+
+
+# 旧名别名（外部若 import TerrainOverlayDialog 拿到的是同一个内嵌面板类，不再是 Toplevel）
+TerrainOverlayDialog = TerrainOverlayPanel

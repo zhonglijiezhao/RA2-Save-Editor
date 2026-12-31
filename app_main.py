@@ -1145,8 +1145,8 @@ def selftest(sav, with_ui=True):
             app = m.App()
             app.withdraw()
             app.update_idletasks()
-            rows = len(app.tree.get_children())
-            lines.append('[2] 界面构造                 OK（存档列表 %d 行）' % rows)
+            tabs = len(app.nb.tabs())
+            lines.append('[2] 界面构造                 OK（导航页签 %d 个）' % tabs)
             app.destroy()
         else:
             lines.append('[1] 导入 GUI 模块            跳过（--selftest-core）')

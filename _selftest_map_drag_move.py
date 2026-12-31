@@ -267,6 +267,9 @@ app.update()
 app.mv_scale = getattr(app, 'mv_scale', None)
 # 强制走轻量网格视图（无地图分支），避免测试里重烘真图 12s
 st = app.mv_state
+app._mv_bg_gen = getattr(app, '_mv_bg_gen', 0) + 1
+app._mv_bg = None
+app._mv_present_ticket = getattr(app, '_mv_present_ticket', 0) + 1
 st['mp'] = None
 st['ok'] = False
 st['scale'] = 16

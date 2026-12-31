@@ -207,6 +207,8 @@ class GiftPage(object):
                 _swallow()
             if not self.mv_house.cget('values'):
                 self._fill_house_lists(log=False)
+            if getattr(self, 'terr_panel', None) is not None:
+                self.terr_panel.ensure_choices()
             self._mv_types_loaded = True
         except Exception:
             # 填不上不算错（玩家还能用「模板库」那条路），别打断切页

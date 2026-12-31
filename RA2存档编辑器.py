@@ -4,7 +4,7 @@
 用法: 双击“启动.bat”，或  D:\\py\\pythonw.exe RA2存档编辑器.py
 
 功能:
-  1. 扫描游戏目录的存档，显示 任务名 / 玩家阵营 / 时间 / 金钱
+  1. 通过「打开存档…」（或 Ctrl+O）打开 .sav / VERA20K .bin 存档
   2. 改金钱（权威镜像 + 主字段，双写）
   3. 触发列表：显示启用状态（= 记录 +123 字节）；支持 启用 / 禁用（只写这 1 个字节）
   4. 明文搜索（GBK 文本 或 十六进制）与十六进制浏览
@@ -109,9 +109,8 @@ class App(tk.Tk, OverviewPage, HousesPage, TriggersPage, EventsPage, ActionsPage
         # ★2026-10-28（审查 P1-5）：以前没有 WM_DELETE_WINDOW 处理 —— 改了一堆触发
         #   直接点 × 就全没了，一句提示都没有。现在有未保存改动会先问。
         self.protocol('WM_DELETE_WINDOW', self._on_close)
-        self._bind_shortcuts()           # ★P1-7：Ctrl+S / Ctrl+Shift+S / Ctrl+O / F5
+        self._bind_shortcuts()           # ★P1-7：Ctrl+S / Ctrl+O
         self.after(120, self._poll)
-        self.refresh_list()
 
     def _apply_window_icon(self):
         """设窗口图标（标题栏 / 任务栏 / Alt+Tab）—— ★2026-11-07 玩家要求换成鹰徽。
@@ -289,11 +288,9 @@ class App(tk.Tk, OverviewPage, HousesPage, TriggersPage, EventsPage, ActionsPage
         self.lbl_repo.bind('<Enter>', lambda e: self.lbl_repo.configure(fg=T['accent_deep']))
         self.lbl_repo.bind('<Leave>', lambda e: self.lbl_repo.configure(fg=T['info']))
 
-        # 右侧：目录 + 刷新 + 打开（从右往左 pack）
+        # 右侧：目录 + 打开（从右往左 pack）；「刷新」按钮随存档列表一并移除
         ttk.Button(hi, text='打开存档…', style='Secondary.TButton',
                    command=self.open_dialog).pack(side='right')
-        ttk.Button(hi, text='刷新', style='Ghost.TButton',
-                   command=self.refresh_list).pack(side='right', padx=(2, 10))
         # ★2026-10-28（玩家要求）：主界面直接能选红警目录，不用去地图页菜单里翻
         ttk.Button(hi, text='…', style='Ghost.TButton', width=0,
                    command=self.pick_game_dir).pack(side='right', padx=(0, 4))
@@ -326,37 +323,12 @@ class App(tk.Tk, OverviewPage, HousesPage, TriggersPage, EventsPage, ActionsPage
                                 font=(ui_theme.FONT_UI, 9))
         self.lbl_cur.pack(side='right')
 
-        # ── ③ 主体：存档列表（卡片） + 导航/内容 ──
-        body = ttk.PanedWindow(self, orient='horizontal')
-        body.pack(fill='both', expand=True, padx=12, pady=(12, 8))
-
-        left = tk.Frame(body, bg=T['line'], width=ui_theme.px(340))
-        left.pack_propagate(False)
-        inner = tk.Frame(left, bg=T['surface'])
-        inner.pack(fill='both', expand=True, padx=1, pady=1)
-        lh = tk.Frame(inner, bg=T['surface'])
-        lh.pack(fill='x', padx=12, pady=(11, 0))
-        tk.Label(lh, text='存档列表', bg=T['surface'], fg=T['ink'],
-                 font=(ui_theme.FONT_UI, 10, 'bold')).pack(side='left')
-        self.lbl_list_count = tk.Label(lh, text='', bg=T['surface'], fg=T['muted'],
-                                       font=(ui_theme.FONT_UI, 9))
-        self.lbl_list_count.pack(side='right')
-        tk.Frame(inner, bg=T['line_soft'], height=1).pack(fill='x', padx=12, pady=(8, 0))
-
-        cols = ('file', 'time', 'money')
-        self.tree = ttk.Treeview(inner, columns=cols, show='headings', height=20)
-        for c, t, w in (('file', '文件', 178), ('time', '时间', 86),
-                        ('money', '金钱', 48)):
-            self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor='w' if c != 'money' else 'e')
-        self.tree.tag_configure('odd', background=T['surface_2'])
-        self.tree.pack(fill='both', expand=True, padx=(8, 14), pady=(6, 8))
-        self.tree.bind('<Double-1>', lambda e: self.open_selected())
-        self.tree.bind('<Return>', lambda e: self.open_selected())
-        body.add(left, weight=0)
-
-        nb = ui_theme.NavRail(body)
-        body.add(nb, weight=1)
+        # ── ③ 主体：左侧导航 + 内容 ──
+        # ★2026-12-31（玩家要求）：左侧「存档列表」卡片整块移除（连同扫描、元信息缓存、
+        #   头部「刷新」按钮、F5 快捷键），开档统一走「打开存档…」/ Ctrl+O。
+        #   主体不再用 PanedWindow（只剩一块内容，无需拖动分隔条）。
+        nb = ui_theme.NavRail(self)
+        nb.pack(fill='both', expand=True, padx=12, pady=(12, 8))
 
         nb.add(self._tab_overview(nb), text='概览')
         nb.add(self._tab_houses(nb), text='所属方金钱')
@@ -392,7 +364,7 @@ class App(tk.Tk, OverviewPage, HousesPage, TriggersPage, EventsPage, ActionsPage
         self.pbar.pack(side='right')
 
     # ★2026-10-28（审查 P2-8）：11 个页签的方法体原样搬到了 ui/page_*.py，
-    #   由多继承挂回来。这里只剩外壳：窗口装配 + 存档列表 + 状态栏 + 后台轮询。
+    #   由多继承挂回来。这里只剩外壳：窗口装配 + 导航 + 状态栏 + 后台轮询。
 # 触发编辑器已拆到 ui/trigger_editor.py（P2-8）
 
 

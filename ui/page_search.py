@@ -44,9 +44,9 @@ import ui_theme
 
 
 class SearchPage(object):
-    # ★2026-12-25（玩家要求）：列表只显示最近 10 个，别再一口气铺 200 行；
-    #   总数照旧在标题/状态栏显示，想找更早的档用「打开存档…」直接选。
-    LIST_SHOW_MAX = 10
+    # ★2026-12-31（玩家要求）：左侧「存档列表」功能已整块移除
+    #   （refresh_list / _scan_meta / 元信息缓存 / open_selected 一并删除），
+    #   开档只走 open_dialog（「打开存档…」按钮 / Ctrl+O）。本类保留明文搜索页与外壳共用方法。
 
     def _tab_search(self, nb):
         f = ttk.Frame(nb, padding=8)
@@ -67,172 +67,7 @@ class SearchPage(object):
         self.txt_hex.pack(fill='both', expand=True)
         return f
 
-    # ---------------- 列表 ----------------
-    def refresh_list(self):
-        d = self.game_dir.get().strip()
-        self.tree.delete(*self.tree.get_children())
-        self._sync_game_dir(persist=True)      # 目录变了就告诉 core，并记住
-        if not os.path.isdir(d):
-            self.status.set('目录不存在: %s' % d)
-            return
-        files = []
-        # ★2026-10-28（审查 P4-21）：以前只看顶层目录，而玩家**常把存档挪进子文件夹**
-        #   （交接文档里开发脚本用 `_paths.find_sav()` 递归找，工具自己反而看不见）。
-        #   现在扫顶层 + 一级子目录；`_备份存档` 跳过（那是本工具自己的备份，别混进列表）。
-        def _collect(dirp, prefix=''):
-            try:
-                names = os.listdir(dirp)
-            except Exception as e:
-                self.status.set('读取目录失败（%s）：%s' % (dirp, e))
-                return
-            for n in names:
-                fp = os.path.join(dirp, n)
-                low = n.lower()
-                if low.endswith(('.sav', '.sav.bak')):
-                    files.append((fp, prefix + n))
-                elif low.endswith('.bin') and vera_snapshot.is_vera(fp):
-                    # ★2026-12-04：VERA20K 的快速存档/自动存档是 `.bin`（不是 `.sav`），
-                    #   扩展名认不出来就得看 magic。只读 8 字节，扫一百个也不疼。
-                    files.append((fp, prefix + n))
-                elif not prefix and os.path.isdir(fp) and n != '_备份存档':
-                    _collect(fp, n + '/')
-
-        _collect(d)
-        files.sort(key=lambda x: -os.path.getmtime(x[0]))
-        _n_show = min(len(files), self.LIST_SHOW_MAX)
-        for i, (p, disp) in enumerate(files[:_n_show]):
-            self.tree.insert('', 'end', iid=p, values=(disp, '', ''),
-                             tags=('odd',) if i % 2 else ())
-        self.status.set('共 %d 个存档，显示最近 %d 个（按时间倒序）'
-                        % (len(files), _n_show))
-        try:
-            self.lbl_list_count.config(text='显示 %d / 共 %d 个' % (_n_show, len(files)))
-        except Exception:
-            _swallow()
-        self._scan_meta(list(self.tree.get_children())[:12])
-
-    # ---- 列表元信息缓存（★2026-10-28 审查 P3-13）----
-    # 为什么要有：列表只显示「时间 / 任务名 / 金钱」，但**任务名和金钱只能全量解码**才拿得到。
-    # 前 12 个档逐个 `SaveDoc()` ⇒ 启动后台烧 ~15 秒 CPU（实测 1.28s/档，大档更久），
-    # 还每份顺手写 26MB 明文缓存 ⇒ 光启动≈300MB 磁盘写，而扫完就 `del doc`，那份缓存根本没人用。
-    # 现在：键 =(路径, mtime, size) → 命中直接填表，一次解码都不做；未命中才解码，
-    # 且 `write_cache=False`（不产生那 26MB）。
-    _META_CACHE_NAME = 'meta_v2.json'   # 2026-12-30：金钱改锚 Credits(int32) 后换名，废弃旧 u24/镜像读数缓存
-
-    def _meta_cache_path(self):
-        base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
-        d = os.path.join(base, 'RA2SED_cache')
-        try:
-            os.makedirs(d, exist_ok=True)
-        except Exception:
-            return None
-        return os.path.join(d, self._META_CACHE_NAME)
-
-    def _meta_cache_load(self):
-        p = self._meta_cache_path()
-        if not p or not os.path.exists(p):
-            return {}
-        try:
-            with open(p, 'r', encoding='utf-8') as f:
-                d = json.load(f)
-            return d if isinstance(d, dict) else {}
-        except Exception:
-            return {}                       # 损坏就当没有，别让列表打不开
-
-    def _meta_cache_save(self, cache):
-        """原子写（tmp + replace）；顺手丢掉已不存在的存档条目，别让它无限长。"""
-        p = self._meta_cache_path()
-        if not p:
-            return
-        try:
-            live = {k: v for k, v in cache.items() if os.path.exists(k)}
-            tmp = p + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(live, f, ensure_ascii=False)
-            os.replace(tmp, p)
-        except Exception:
-            _swallow()
-
-    def _scan_meta(self, items):
-        """后台读取前 N 个存档的元信息（任务名/时间/金钱需要完整解码，较慢）。
-        ★ 同一时刻只跑一个扫描线程（重复点刷新不再堆积）。
-
-        ★★2026-10-27（玩家报「添加行为会卡、然后触发编辑器闪退」）：
-          这里对**前 12 个存档**逐个 `SaveDoc(p)` 全量解码，每个 3~9 秒、39MB 大档 460+ 块 LZO，
-          而且明文全留在内存里。玩家开程序时它在后台跑，一进触发编辑器点「添加」就假死。
-          ⇒ ① 带代号，用户切页签即作废（离开存档列表页就不该再扫）；
-             ② 每档之间 sleep 让出 GIL；③ 读完 `del doc` 释放明文。
-
-        ★★2026-10-28（审查 P3-13）：先查 `meta.json` 缓存。命中就不解码 ——
-          第二次开程序这个后台线程基本是"零成本"（只 stat 12 个文件）。
-        """
-        if getattr(self, '_scanning', False):
-            return
-        self._scanning = True
-        self._scan_gen = getattr(self, '_scan_gen', 0) + 1
-        _gen = self._scan_gen
-
-        def work():
-            cache = self._meta_cache_load()
-            dirty = 0
-            try:
-                for p in items[:12]:
-                    if _gen != getattr(self, '_scan_gen', _gen):
-                        return          # 用户已经切走/换了目录 ⇒ 别再抢 CPU
-                    try:
-                        _stt = os.stat(p)
-                        _mt, _sz = int(_stt.st_mtime), int(_stt.st_size)
-                    except Exception:
-                        _mt = _sz = None
-                    hit = cache.get(p)
-                    if (hit and _mt is not None and len(hit) >= 5
-                            and hit[0] == _mt and hit[1] == _sz):
-                        self.q.put(('row', p, hit[2], hit[3], hit[4]))
-                        continue                    # ★命中：不解码、不写盘
-                    try:
-                        # ★2026-12-04：VERA20K 档只解信封（读 264 字节），别走 CFB/LZO ——
-                        #   85MB 的档 CFB 一进来就抛，列表会显示成 "?"。
-                        if vera_snapshot.is_vera(p):
-                            _v = vera_snapshot.probe(p)
-                            _title = '%s · %s' % (_v['description'], _v['map_name'])
-                            _t = vera_snapshot.timestamp_text(_v['save_timestamp'])[5:16]
-                            self.q.put(('row', p, _title, _t, None))
-                            if _mt is not None:
-                                cache[p] = [_mt, _sz, _title, _t, None]
-                                dirty += 1
-                            time.sleep(0.05)
-                            continue
-                        raw = open(p, 'rb').read()
-                        from cfb import CFB
-                        c = CFB(raw)
-                        import datetime
-
-                        def ft(u64):
-                            if not u64:
-                                return '-'
-                            return (datetime.datetime(1601, 1, 1) +
-                                    datetime.timedelta(microseconds=u64 // 10)
-                                    ).strftime('%m-%d %H:%M')
-                        st = c.open('Last Save Time') or b''
-                        t = ft(struct.unpack_from('<Q', st + b'\0' * 8, 0)[0])
-                        # ★扫元信息不写 26MB 明文缓存（见上面 P3-13 说明）
-                        doc = SaveDoc(p, write_cache=False)
-                        _title = doc.info.get('任务名', '-')
-                        _money = doc.info.get('金钱')
-                        self.q.put(('row', p, _title, t, _money))
-                        if _mt is not None:
-                            cache[p] = [_mt, _sz, _title, t, _money]
-                            dirty += 1
-                        del doc                 # ★明文别攒着（12 份大档几百 MB）
-                    except Exception:
-                        self.q.put(('row', p, '?', '?', None))
-                    time.sleep(0.05)            # ★让主线程有喘息机会
-            finally:
-                if dirty:
-                    self._meta_cache_save(cache)
-                self._scanning = False
-        threading.Thread(target=work, daemon=True).start()
-
+    # ---------------- 常驻轮询与外壳 ----------------
     def _poll(self):
         """常驻后台消息轮询 —— **永远不停**（之前的 bug：载入时另开了一条临时等待链，
         一旦队列头不是 'loaded' 就 return 且不再安排下一次，导致进度条永远转、档打不开）。"""
@@ -240,13 +75,7 @@ class SearchPage(object):
             while True:
                 msg = self.q.get_nowait()
                 kind = msg[0]
-                if kind == 'row':
-                    p, title, t, money = msg[1:]
-                    if self.tree.exists(p):
-                        self.tree.item(p, values=(os.path.basename(p),
-                                                  t or title,
-                                                  '' if money is None else money))
-                elif kind == 'status':
+                if kind == 'status':
                     self.status.set(msg[1])
                 elif kind == 'loaded':
                     self.pbar.stop()
@@ -379,7 +208,7 @@ class SearchPage(object):
         """★2026-10-28（审查 P1-7）：桌面软件的肌肉记忆。
 
         `Ctrl+S` = 另存为新文件（本工具的**推荐**路径，绝不覆盖原档）
-        `Ctrl+O` = 打开存档　`F5` = 刷新列表
+        `Ctrl+O` = 打开存档（原 `F5` 刷新列表已随存档列表移除）
 
         用 `self.bind` 而不是 `bind_all` —— 后者会把快捷键漏进「触发编辑器」那个
         Toplevel，在那边按 Ctrl+S 会去保存主窗口的档，很容易误操作。
@@ -401,19 +230,16 @@ class SearchPage(object):
 
         _k('<Control-s>', _wrap(self.save_as))
         _k('<Control-o>', _wrap(self.open_dialog))
-        _k('<F5>', _wrap(self.refresh_list))
 
     # ---------------- 打开 ----------------
-    def open_selected(self):
-        sel = self.tree.selection()
-        if sel:
-            self.load_doc(sel[0])
-
     def open_dialog(self):
         # ★2026-12-04：VERA20K 的快速存档是 `.bin`（不是 `.sav`），以前的过滤器
         #   只认 sav，玩家在自己的存档目录里根本看不见那些档 —— 加进来。
+        # ★2026-12-31：存档列表移除后开档全靠这里，文件框默认落在当前游戏目录。
+        _gd = (self.game_dir.get() or '').strip()
         p = filedialog.askopenfilename(
             title='选择存档',
+            initialdir=_gd if _gd and os.path.isdir(_gd) else None,
             filetypes=[('存档（西木 .sav / VERA20K .bin）', '*.sav *.SAV *.bin'),
                        ('红警存档', '*.sav *.SAV'),
                        ('VERA20K 存档', '*.bin'),

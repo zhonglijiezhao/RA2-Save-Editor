@@ -51,9 +51,9 @@ def _selftest():
     app = mod.App()
     app.withdraw()
     app.update_idletasks()
-    rows = len(app.tree.get_children())
+    tabs = len(app.nb.tabs())
     app.destroy()
-    print('SELFTEST OK  界面构造成功，存档列表 %d 行' % rows)
+    print('SELFTEST OK  界面构造成功，导航页签 %d 个' % tabs)
     return 0
 
 

@@ -112,19 +112,29 @@ try:
         chk(not chk_msgs and after_a.get('tech_name') == 'GAPILE',
             'GUI apply_action 改型号为 GAPILE 生效', after_a.get('tech_name'))
 
-    print('== 3. 覆盖物小窗换档刷新 ==')
-    dlg = app.mv_open_terrain_dlg(cell=(50, 50))
-    chk(dlg is not None and dlg.cell == (50, 50), '小窗打开并设置目标格 (50,50)', dlg.cell if dlg else None)
-    if dlg is not None:
+    print('== 3. 覆盖物内嵌面板（不弹窗）与换档刷新 ==')
+    import tkinter as _tk
+    app.mv_state['sel'] = None
+    panel = app.mv_open_terrain_dlg(cell=(50, 50))
+    dlg = panel  # 统一交给 finally 清理（destroy Frame 在 app.destroy 前无副作用）
+    chk(isinstance(panel, _tk.Misc) and not isinstance(panel, _tk.Toplevel) and panel.winfo_toplevel().winfo_id() == app.winfo_id(),
+        '覆盖物面板内嵌在主窗口内（不是独立 Toplevel）')
+    chk(not any(hasattr(panel, a) for a in ('var_x', 'var_y')),
+        '「目标格 X/Y」坐标框已删除')
+    chk(panel is not None and panel.cell == (50, 50), '面板直接跟随地图选中格 (50,50)', panel.cell if panel else None)
+    chk(len(panel.cb_ov_type['values']) > 0 and len(panel.cb_tree_type['values']) > 0,
+        '覆盖物类型与树种下拉框均有选项',
+        (len(panel.cb_ov_type['values']), len(panel.cb_tree_type['values'])))
+    if panel is not None:
         d2 = m.SaveDoc(SRC)   # 模拟换档（新的 SaveDoc 实例）
         app.doc = d2
         app._mv_reset(lazy=True)
-        chk(dlg.doc is d2, '换档复位后小窗 doc 已切到新档')
-        chk(dlg.cell is None and dlg.var_x.get() == '', '换档复位后小窗旧目标格已清空', dlg.cell)
-        # 再触发一次地图选格同步，确认用新档坐标且不会再串
-        dlg.set_cell(12, 34)
-        app._mv_sync_terrain_dlg()
-        chk(dlg.doc is d2, '地图同步路径下小窗仍绑定新档')
+        chk(panel._doc() is d2, '换档后面板读取的 doc 为新档')
+        chk(panel._choices_doc is d2, '换档复位后下拉类型表已按新档重填')
+        panel.set_cell(12, 34)
+        chk(panel.cell == (12, 34) and tuple(app.mv_state['sel']) == (12, 34),
+            'set_cell 直接更新地图当前选中格')
+        dlg = None            # 内嵌面板交给 app.destroy() 一并销毁，别提前拆坏主窗口控件
 
     print('\n== 汇总：PASS %d / FAIL %d ==' % (OK, FAIL))
 finally:

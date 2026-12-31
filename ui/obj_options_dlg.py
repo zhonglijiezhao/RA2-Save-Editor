@@ -46,9 +46,13 @@ class ObjectOptionsDialog(tk.Toplevel):
         self._form_houses = []
         self._form_tags = []
         self._tag_choices = None
+        # ★2026-12-31：transient 必须挂主窗口 Toplevel（以前传页签 Frame 会报错被吞，
+        #   弹窗不随主窗口置顶 ⇒ 主窗口一激活就把弹窗压在底下，玩家以为「没弹出来」）
+        self._app_top = master.winfo_toplevel() if hasattr(master, 'winfo_toplevel') else master
+        self._placed_once = False
 
         try:
-            self.transient(master)
+            self.transient(self._app_top)
         except Exception:
             _swallow()
         self.resizable(True, False)
@@ -71,9 +75,63 @@ class ObjectOptionsDialog(tk.Toplevel):
             '建筑' if kind == 'building' else '单位', opt['type'],
             opt['x'] if opt['x'] is not None else '?', opt['y'] if opt['y'] is not None else '?'))
         self._build_ui()
-        self.deiconify()
-        self.lift()
+        # ★2026-12-31：首次打开定位到鼠标右下方（避免以前默认贴在屏幕左上角 (0,0) 看不见）；
+        #   之后复用窗口时保持玩家摆好的位置不动，只切内容。
+        if not self._placed_once:
+            self._place_near_pointer()
+            self._placed_once = True
+        self._bring_front()
         return opt
+
+    def _place_near_pointer(self):
+        """把窗口放在鼠标附近（右侧放不下就放左侧），并夹在屏幕可见范围内。"""
+        try:
+            self.update_idletasks()
+            w = max(540, int(self.winfo_width() or self.winfo_reqwidth()))
+            h = max(200, int(self.winfo_height() or self.winfo_reqheight()))
+            px, py = int(self.winfo_pointerx()), int(self.winfo_pointery())
+            sw, sh = int(self.winfo_screenwidth()), int(self.winfo_screenheight())
+            x, y = px + 28, py + 24
+            if x + w > sw - 8:
+                x = px - w - 28
+            x = max(8, min(int(x), max(8, sw - w - 8)))
+            if y + h > sh - 48:
+                y = py - h - 24
+            y = max(8, min(int(y), max(8, sh - h - 48)))
+            self.geometry('%dx%d+%d+%d' % (w, h, int(x), int(y)))
+        except Exception:
+            _swallow()
+
+    def _bring_front(self):
+        """显示并提到主窗口上方（transient 保证不被主窗口盖住，Windows 下再闪一次置顶确保到前台）。"""
+        try:
+            self.deiconify()
+        except Exception:
+            _swallow()
+        top = getattr(self, '_app_top', None)
+        try:
+            if top is not None and top.winfo_exists():
+                self.lift(top)
+            else:
+                self.lift()
+        except Exception:
+            _swallow()
+        try:
+            if os.name == 'nt':
+                self.attributes('-topmost', True)
+                self.update_idletasks()
+                self.attributes('-topmost', False)
+                if top is not None and top.winfo_exists():
+                    self.lift(top)
+        except Exception:
+            _swallow()
+        try:
+            self.focus_force()
+        except Exception:
+            try:
+                self.focus_set()
+            except Exception:
+                _swallow()
 
     def _build_ui(self):
         for w in self.winfo_children():
@@ -308,5 +366,4 @@ def open_obj_options(app, kind, ref):
         messagebox.showerror('读取对象失败', str(e), parent=app)
         win._on_close()
         return None
-    win.focus_set()
     return win

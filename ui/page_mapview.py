@@ -131,10 +131,13 @@ class MapViewPage(object):
         # ★2026-12-26（玩家：「用地编打开这个选项 删除」）：按钮已移除
         #   （fa2_open/_fa2_launcher 方法链保留，以后想恢复直接再 pack 一个按钮）。
         ttk.Button(r, text='备份存档', command=self.mv_backup).pack(side='left', padx=(PAD, 0))
-        # ★2026-12-31 覆盖物/弹坑/树石编辑入口：放在「地图」行右侧空白处（「选中格」行已满会挤压按钮文字）
-        self.btn_terr_ovl_dlg = ttk.Button(r, text='🌳 覆盖物/树…',
-                                           command=self.mv_open_terrain_dlg)
-        self.btn_terr_ovl_dlg.pack(side='left', padx=(8, 0))
+        # ★2026-12-31 玩家要求（二次调整）：覆盖物/地形对象编辑**单行**直接放在本行
+        #   「备份存档」右侧到 mv_lbl 之间的空白（蓝框位置），不再单独占两行 section。
+        #   宽度不够时自动把低频项收进「更多 ▾」（见 _mv_reflow_terr_inline）。
+        ttk.Style(self).configure('MvInline.TButton', padding=(6, 1))
+        from ui.terrain_edit_dlg import TerrainOverlayPanel
+        self.terr_panel = TerrainOverlayPanel(r, self)
+        self.terr_panel.pack(side='left', padx=(10, 0))
         # ★2026-12-26（玩家「菜单要缩小、地图显示要加大」）：地形数据源 / 剧场
         #   原来独占一行 ⇒ **挪到「视图」区第二行**（那行只占 316/628，放得下；
         #   语义也更对：它俩是渲染参数，属于视图）。
@@ -148,6 +151,9 @@ class MapViewPage(object):
         #   全屏时左边是操作按钮、右边是地图状态，不留一大块空白。
         self.mv_lbl = ttk.Label(r, text='未加载地图', style=MU)
         self.mv_lbl.pack(side='right', padx=(8, 0))
+        r.bind('<Configure>', self._mv_reflow_terr_inline, add='+')
+        self.mv_lbl.bind('<Configure>', self._mv_reflow_terr_inline, add='+')
+        self.after_idle(self._mv_reflow_terr_inline)
         # 兼容旧代码/自检：`mv_src_save` 由下拉派生（True ⇔ 档位 = "存档"），不再单独占界面
         self.mv_src_save = tk.BooleanVar(value=True)
         self.mv_src_save.trace_add('write', self._mv_on_src_save)
@@ -347,7 +353,7 @@ class MapViewPage(object):
         #   `mv_clip_lbl.config(...)`），故保留**不 pack** 的兼容标签与剪贴板变量。
         self.mv_clip = None
         self.mv_clip_lbl = ttk.Label(b3, text='剪贴板：空', style=MU)
-        # 覆盖物/树编辑入口已挪到上方「地图」行（btn_terr_ovl_dlg 在上面已创建）
+        # 覆盖物/树面板已并入上方「地图」行右侧（terr_panel），此处不再单独占行。
 
         cw = ttk.Frame(f)
         cw.pack(fill='both', expand=True, pady=(6, 4))
@@ -369,7 +375,11 @@ class MapViewPage(object):
         self.mv_canvas.bind('<B1-Motion>', self._mv_left_motion)
         self.mv_canvas.bind('<ButtonRelease-1>', self._mv_left_release)
         # ★2026-12-27：双击地图上的建筑/单位 → 弹出地编同款「选项」窗口（所属方/生命/面向等）
-        self.mv_canvas.bind('<Double-1>', self.mv_open_options_at_click)
+        # ★2026-12-31（玩家反馈「双击半天不弹 / 单击移动时又弹」）：
+        #   **不再绑定 Tk `<Double-1>`**。系统双击判定（默认 500ms + 4px 矩形）又严又容易误判：
+        #   一旦匹配 `<Double-1>`，第二次按下就不发 `<Button-1>`，但 `<B1-Motion>`/`<ButtonRelease-1>`
+        #   照发，拖拽状态与弹窗互相抢。现在所有左键都走 press/motion/release 三段，
+        #   由 `_mv_left_release` 统一裁决「双击弹窗」还是「拖拽移动」。
         # ★2026-12-25（玩家要求）：鼠标滚轮缩放地图 + 右键拖动平移画面
         self.mv_canvas.bind('<MouseWheel>', self._mv_wheel)      # Windows / macOS
         self.mv_canvas.bind('<Button-4>', self._mv_wheel)        # X11 上滚
@@ -427,14 +437,10 @@ class MapViewPage(object):
 
     def _mv_reset(self, lazy=False):
         """重置地图页。`lazy=True` ⇒ **只准备好，不渲染**（开档时用，切页再画，§272）。"""
-        # 换档 ⇒ 非模态「覆盖物/弹坑/树石」小窗若开着，立刻切到新档并清掉旧档目标格与下拉残留
+        # 换档 ⇒ 内嵌「覆盖物/树」面板的两个类型下拉框立刻按新档重填
         try:
-            _dlg = getattr(self, '_terr_ovl_dlg', None)
-            if _dlg is not None:
-                if not _dlg.winfo_exists():
-                    self._terr_ovl_dlg = None
-                elif getattr(_dlg, 'doc', None) is not self.doc:
-                    _dlg.on_doc_changed(self.doc)
+            if getattr(self, 'terr_panel', None) is not None:
+                self.terr_panel.on_doc_changed(self.doc)
         except Exception:
             _swallow()
         # 换档/复位 ⇒ 作废待执行的地形局部刷新与真图底图缓存，防旧档像素贴到新档
@@ -452,6 +458,7 @@ class MapViewPage(object):
         #   用 after_idle 立刻补上，免得下拉里还留着上一份档的类型
         self._mv_types_loaded = False
         self._mv_l_press = None
+        self._mv_last_click = None       # 手动双击判定的上一次单击记录（换档清空）
         self._mv_fp_memo = None          # 换档/换 mod ⇒ 地基尺寸缓存作废
         # ★换档/复位 ⇒ 作废还在跑的后台预加载与等待轮询
         self._mv_bg_gen = getattr(self, '_mv_bg_gen', 0) + 1
@@ -1874,7 +1881,7 @@ class MapViewPage(object):
                                  command=lambda xx=x, yy=y: self.mv_del_tree_quick(xx, yy))
         except Exception:
             _swallow()
-        menu.add_command(label='🛠 覆盖物 / 树 新建与清理…',
+        menu.add_command(label='🛠 选中此格改覆盖物/树（用上方内嵌栏）',
                          command=lambda xx=x, yy=y: self.mv_open_terrain_dlg(cell=(xx, yy)))
         menu.add_separator()
         if ms:
@@ -4133,68 +4140,41 @@ class MapViewPage(object):
             self._mv_power_refresh()
         except Exception:
             _swallow()
-        # 覆盖物/树编辑小窗开着时，点选格子自动同步坐标
-        try:
-            self._mv_sync_terrain_dlg()
-        except Exception:
-            _swallow()
+        # 覆盖物/树内嵌面板直接读 mv_state['sel']，无需任何坐标同步
 
-    # ---------------- ★2026-12-31 覆盖物 / 弹坑 / 树石删建入口 ----------------
-    def mv_open_terrain_dlg(self, cell=None):
-        """打开非模态「覆盖物 / 弹坑 / 树石编辑」小窗（单例复用）。"""
-        if not self.doc:
-            messagebox.showwarning('提示', '请先打开一个存档')
-            return
-        from ui.terrain_edit_dlg import TerrainOverlayDialog
-        dlg = getattr(self, '_terr_ovl_dlg', None)
-        if dlg is not None:
-            try:
-                if not dlg.winfo_exists():
-                    dlg = None
-            except Exception:
-                dlg = None
-        if dlg is None:
-            dlg = TerrainOverlayDialog(self, self.doc)
-            self._terr_ovl_dlg = dlg
-        else:
-            try:
-                if getattr(dlg, 'doc', None) is not self.doc and hasattr(dlg, 'on_doc_changed'):
-                    dlg.on_doc_changed(self.doc)
-                else:
-                    dlg.doc = self.doc
-                    dlg._reload_choices()
-            except Exception:
-                _swallow()
-        st = self.mv_state or {}
-        target = cell or st.get('sel')
-        if target:
-            dlg.set_cell(int(target[0]), int(target[1]))
-        try:
-            dlg.deiconify()
-            dlg.lift()
-        except Exception:
-            _swallow()
-        return dlg
+    # ---------------- ★2026-12-31 覆盖物 / 弹坑 / 树石删建（内嵌，不弹窗） ----------------
+    def _mv_reflow_terr_inline(self, _e=None):
+        """按「地图」行蓝框净宽调整 terr_panel 平铺档位（宽屏全平铺，窄屏收进「更多 ▾」）。
 
-    def _mv_sync_terrain_dlg(self):
-        dlg = getattr(self, '_terr_ovl_dlg', None)
-        if dlg is None:
+        起点 = panel.winfo_x()（紧贴「备份存档」右侧，固定不随 panel 自身宽度变）；
+        终点 = 地图行右内边距 − mv_lbl 的请求宽度（reqwidth 不受压缩影响，避免互相挤压抖动）。
+        """
+        panel = getattr(self, 'terr_panel', None)
+        if panel is None:
             return
         try:
-            if not dlg.winfo_exists():
-                self._terr_ovl_dlg = None
+            r = panel.master
+            rw = r.winfo_width()
+            if rw < 200 or not r.winfo_ismapped():
                 return
-        except Exception:
-            self._terr_ovl_dlg = None
-            return
-        try:
-            if getattr(dlg, 'doc', None) is not self.doc:
-                dlg.on_doc_changed(self.doc)
+            avail = rw - panel.winfo_x() - self.mv_lbl.winfo_reqwidth() - 24
+            panel.reflow(avail)
         except Exception:
             _swallow()
-        sel = (self.mv_state or {}).get('sel')
-        if sel and tuple(dlg.cell or ()) != (int(sel[0]), int(sel[1])):
-            dlg.set_cell(int(sel[0]), int(sel[1]))
+
+    def mv_open_terrain_dlg(self, cell=None):
+        """兼容入口（原打开弹窗，现已内嵌）：只返回内嵌面板 `terr_panel`，不再创建窗口。
+
+        传入 `cell=(x, y)` 时把地图当前选中格切到该格（右键菜单「选中此格改覆盖物/树」用）。
+        """
+        panel = getattr(self, 'terr_panel', None)
+        if panel is None:
+            return None
+        panel.ensure_choices()
+        target = cell or (self.mv_state or {}).get('sel')
+        if cell and target:
+            panel.set_cell(int(target[0]), int(target[1]))
+        return panel
 
     # ------------------------------------------------------------------ #
     #  覆盖物 / 树编辑后的「局部增量重烘 + 120ms 合并节流」（2026-12-31 性能优化）
@@ -5314,7 +5294,12 @@ class MapViewPage(object):
         # ③ 视觉容差兜底（只在 cell 本身无建筑也无单位时）：高楼 SHP 往屏幕上方延伸，
         #   点在楼顶图案上时换算格落在地基外**上方** 1~2 格 ⇒ 楼地基在点击格下方
         #   （iso 屏幕下方 = x+y 变大，即 x+1 / y+1 方向）。
-        blds = self.mv_state.get('blds') or []
+        blds = (getattr(self, 'mv_state', None) or {}).get('blds') or []
+        if not blds and self.doc:
+            try:
+                blds = self.doc.buildings() or []
+            except Exception:
+                blds = []
         for cx, cy in ((x + 1, y), (x, y + 1), (x + 1, y + 1),
                        (x + 2, y), (x, y + 2), (x + 2, y + 1), (x + 1, y + 2),
                        (x + 3, y), (x, y + 3), (x + 2, y + 2)):
@@ -5446,6 +5431,7 @@ class MapViewPage(object):
         """
         self._mv_l_press = None
         if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
+            self._mv_last_click = None
             self._mv_brush_place_at(event)
             return 'break'
         try:
@@ -5565,7 +5551,7 @@ class MapViewPage(object):
         self._mv_draw_drag_ghost(p, nx, ny, ok, msg)
 
     def _mv_left_release(self, event):
-        """松开左键：未拖动则不动（单击已处理）；拖动则体检并原地移动。"""
+        """松开左键：先裁决是否为手动双击（弹选项窗），否则按原逻辑处理单击/拖拽移动。"""
         p = getattr(self, '_mv_l_press', None)
         self._mv_l_press = None
         try:
@@ -5573,7 +5559,14 @@ class MapViewPage(object):
             self.mv_canvas.config(cursor='')
         except Exception:
             _swallow()
-        if not p or not p.get('dragging'):
+        if not p:
+            return
+        try:
+            if self._mv_try_dblclick_on_release(p, event):
+                return
+        except Exception:
+            _swallow()
+        if not p.get('dragging'):
             return
         if not self.doc:
             return
@@ -5924,33 +5917,156 @@ class MapViewPage(object):
                 urs = []
         return b, urs
 
-    def mv_open_options_at_click(self, event):
-        """画布 <Double-1>：选中该格；格上有建筑弹「建筑选项」，有单位弹「单位选项」。"""
-        if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
-            # 双击地面也能放置：尝试放一次（同格刚放过的会被 recent_cells 自动跳过，不叠车）
-            self._mv_brush_place_at(event)
-            return 'break'
+    def _mv_dbl_limits(self):
+        """手动双击判定阈值 `(最大间隔秒, 两次按下最大像素距)`：随系统双击时间略放宽。"""
+        lim = getattr(self, '_mv_dbl_lim_cache', None)
+        if lim is not None:
+            return lim
+        dt, px = 0.55, 16.0
         try:
-            self.mv_click(event)
+            import ctypes
+            ms = int(ctypes.windll.user32.GetDoubleClickTime())
+            if ms > 0:
+                dt = min(0.65, max(0.42, ms / 1000.0 + 0.05))
         except Exception:
             _swallow()
-        if not self.doc:
-            return
-        st = getattr(self, 'mv_state', None) or {}
-        sel = st.get('sel')
-        if not sel:
-            return
-        b, urs = self._mv_objects_on_cell(sel)
-        from ui.obj_options_dlg import open_obj_options
-        if b is not None:
-            open_obj_options(self, 'building', b['base'])
-        elif urs:
-            open_obj_options(self, 'unit', urs[0]['off'])
-        else:
+        self._mv_dbl_lim_cache = (dt, px)
+        return dt, px
+
+    def _mv_options_target_for(self, p, event):
+        """给双击弹窗找对象 `(kind, obj)`（kind='building'|'unit' 或 None）。
+
+        与左键拖拽共用 `_mv_pick_drag_target`：能抓起来拖的建筑/单位（含大建筑任意地基格、
+        楼顶视觉容差格），双击就一定能弹出它的选项窗，不再各查各的坐标。
+        """
+        if p and p.get('kind') in ('building', 'unit') and p.get('obj'):
+            return p['kind'], p['obj']
+        cell = None
+        try:
+            cell = self._mv_event_cell(event)
+        except Exception:
+            cell = None
+        if cell is None and p:
+            cell = p.get('cell')
+        if cell is not None and self.doc:
             try:
-                self.status.set('格 (%d,%d) 上没有建筑或单位' % (sel[0], sel[1]))
+                tgt = self._mv_pick_drag_target(cell)
+            except Exception:
+                tgt = None
+            if tgt and tgt[0] in ('building', 'unit'):
+                return tgt[0], tgt[1]
+        return None, None
+
+    def _mv_open_target_options(self, kind, obj):
+        """按目标打开「建筑/单位选项」小窗（已改为松手手动裁决后调用）。"""
+        from ui.obj_options_dlg import open_obj_options
+        if kind == 'building':
+            open_obj_options(self, 'building', obj['base'])
+            return True
+        if kind == 'unit':
+            open_obj_options(self, 'unit', obj['off'])
+            return True
+        return False
+
+    def _mv_try_dblclick_on_release(self, p, event):
+        """松手时手动裁决双击：命中返回 True（消费本次事件，绝不移动对象），否则 False。
+
+        判定规则（同时满足才算双击，专门治「单击移动误弹」）：
+          1. 两次点击是**同一个对象**（同建筑 base / 同单位 off）；
+          2. 两次**按下位置**相距 ≤ 16px（允许手抖，但换个位置点就不算）；
+          3. 本次是干净的单击（未超 6px 拖拽阈值），或松手点离按下点 ≤ 22px 的原地抖动；
+          4. 距上一次点击间隔 ≤ 系统双击间隔（略放宽，封顶 650ms）。
+        一旦发生了真实拖拽（位移大、松手落点远离按下点），清空点击历史，不触发也不接续双击。
+        """
+        now = time.monotonic()
+        px, py = float(p.get('px') or 0), float(p.get('py') or 0)
+        try:
+            rx, ry = float(event.x), float(event.y)
+        except Exception:
+            rx, ry = px, py
+        drift = ((rx - px) ** 2 + (ry - py) ** 2) ** 0.5
+        is_drag = bool(p.get('dragging'))
+
+        if is_drag and drift > 22.0:
+            self._mv_last_click = None
+            return False
+
+        kind, obj = self._mv_options_target_for(p, event)
+        oid = None
+        if kind == 'building' and obj is not None:
+            oid = obj.get('base')
+        elif kind == 'unit' and obj is not None:
+            oid = obj.get('off', obj.get('key'))
+        if kind not in ('building', 'unit') or oid is None:
+            self._mv_last_click = None
+            return False
+
+        max_dt, max_px = self._mv_dbl_limits()
+        last = getattr(self, '_mv_last_click', None)
+        hit = False
+        if last is not None and last.get('kind') == kind and last.get('oid') == oid:
+            dt = now - float(last.get('t') or 0)
+            dist = ((px - float(last.get('px') or 0)) ** 2
+                    + (py - float(last.get('py') or 0)) ** 2) ** 0.5
+            if 0 <= dt <= max_dt and dist <= max_px:
+                hit = True
+
+        if hit:
+            self._mv_last_click = None
+            # 选中该对象当前所在格（只更新选中框，不走带「半格轮换」的 mv_click，
+            # 否则正俯视模式下双击第二次按下会把 sel 换到隔壁半格而弹错/弹不出）
+            try:
+                st = self.mv_state
+                ox = int(obj.get('x')) if obj.get('x') is not None else int(p['src'][0])
+                oy = int(obj.get('y')) if obj.get('y') is not None else int(p['src'][1])
+                st['sel'] = (ox, oy)
+                st['last_disp'] = None
+                self._mv_refresh_sel()
             except Exception:
                 _swallow()
+            try:
+                self._mv_open_target_options(kind, obj)
+            except Exception as e:
+                _swallow()
+                try:
+                    self.status.set('打开选项窗口失败：%s' % e)
+                except Exception:
+                    _swallow()
+            # 即使开窗口出错也返回 True：本次判为双击，绝不能顺手把对象挪了
+            return True
+
+        if is_drag:
+            self._mv_last_click = None
+            return False
+        self._mv_last_click = {'t': now, 'px': px, 'py': py, 'kind': kind, 'oid': oid}
+        return False
+
+    def mv_open_options_at_click(self, event):
+        """立即对 event 处的建筑/单位弹出「选项」窗（兼容旧调用与外部入口）。"""
+        if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
+            self._mv_brush_place_at(event)
+            return 'break'
+        if not self.doc:
+            return
+        kind, obj = self._mv_options_target_for(None, event)
+        if kind is not None and obj is not None:
+            # 顺手更新选中格（不触发半格轮换跳转）
+            try:
+                st = self.mv_state
+                if obj.get('x') is not None and obj.get('y') is not None:
+                    st['sel'] = (int(obj['x']), int(obj['y']))
+                    st['last_disp'] = None
+                    self._mv_refresh_sel()
+            except Exception:
+                _swallow()
+            return self._mv_open_target_options(kind, obj)
+        try:
+            cell = self._mv_event_cell(event)
+            self.status.set('此处附近没有建筑或单位' + (
+                '（格 %d,%d）' % (cell[0], cell[1]) if cell else ''))
+        except Exception:
+            _swallow()
+        return None
 
     def mv_backup(self):
         """一键备份当前存档（只复制、不删改；用户钦定：尺寸一致即认定同图 ⇒ 动手前先备份）"""

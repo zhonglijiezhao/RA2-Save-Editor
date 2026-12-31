@@ -57,6 +57,11 @@ app.nb.select(6)
 app.update()
 # 强制走轻量网格视图（无地图），避免测试里重烘真图
 st = app.mv_state
+# ★让后台预加载的旧结果作废（gen/ticket 递增后 worker 丢弃结果、present_wait 停止轮询），
+#   避免测试中 app.update() 撞上「后台已预加载」把网格视图切成真图导致坐标系跳变。
+app._mv_bg_gen = getattr(app, '_mv_bg_gen', 0) + 1
+app._mv_bg = None
+app._mv_present_ticket = getattr(app, '_mv_present_ticket', 0) + 1
 st['mp'] = None
 st['ok'] = False
 st['scale'] = 16
