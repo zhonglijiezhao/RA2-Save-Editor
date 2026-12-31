@@ -441,6 +441,12 @@ class MapViewPage(object):
 
     def _mv_reset(self, lazy=False):
         """重置地图页。`lazy=True` ⇒ **只准备好，不渲染**（开档时用，切页再画，§272）。"""
+        # 换档 ⇒ 正在手持放置（单位/建筑/覆盖物）必须先收回鼠标（旧档类型/旧档格子都作废）
+        try:
+            if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
+                self._mv_brush_stop('换档')
+        except Exception:
+            _swallow()
         # 换档 ⇒ 内嵌「覆盖物/树」面板的两个类型下拉框立刻按新档重填
         try:
             if getattr(self, 'terr_panel', None) is not None:
@@ -3079,11 +3085,13 @@ class MapViewPage(object):
 
     # ---------------- 连刷（方案 B） ---------------- #
     def mv_arm_place(self, kind='unit'):
-        """「放单位」/建筑「放置」按钮入口：把当前选中的型号模型粘到鼠标上。
+        """「放单位」/建筑「放置」/覆盖物「放置」按钮入口：把当前选中的型号（或覆盖物）粘到鼠标上。
 
         每次点击都按当前下拉框型号刷新手持对象（方便换型号后直接再点按钮切换），
         在地图上单击或双击地面放置，右键或 Esc 收回鼠标。
         """
+        if kind not in ('bld', 'ovl'):
+            kind = 'unit'
         if getattr(self, '_mv_brush_st', None) and self._mv_brush_st.get('on'):
             self._mv_brush_stop('重新手持')
         self._mv_brush_start(kind=kind)
@@ -3100,29 +3108,51 @@ class MapViewPage(object):
         if not self.doc:
             messagebox.showwarning('放置', '请先打开一个存档')
             return False
-        kind = 'bld' if kind == 'bld' else 'unit'
-        tname = self._picked_place_type(kind, quiet=False)
-        if not tname:
-            msg = ('请先在「建筑」下拉框选好要放置的建筑型号。' if kind == 'bld'
-                   else '请先在「单位」下拉框选好要连刷的型号。')
-            self.status.set(msg)
-            messagebox.showwarning('放置', msg)
-            return False
-        house = self._picked_house('mv_house') if kind == 'bld' else self._picked_house('mv_u_house')
-        fp = (1, 1)
-        if kind == 'bld':
-            try:
-                fp = tuple(int(v) for v in (self.doc.foundation_of(tname) or (1, 1)))
-            except Exception:
-                fp = (1, 1)
+        kind = kind if kind in ('bld', 'ovl') else 'unit'
+        pp = None
+        if kind == 'ovl':
+            tp = getattr(self, 'terr_panel', None)
+            err = '覆盖物面板未就绪。'
+            if tp is not None:
+                try:
+                    pp, err = tp.parse_ovl_choice()
+                except Exception as e:
+                    pp, err = None, '读取覆盖物选择失败：%s' % e
+            if pp is None:
+                msg = err or '请先在「覆盖物」下拉框选好要放的类型。'
+                self.status.set(msg)
+                messagebox.showwarning('放置', msg)
+                return False
+            tname = pp.get('name') or ('#%s' % pp.get('idx'))
+            house = ''
+            fp = (1, 1)
+        else:
+            tname = self._picked_place_type(kind, quiet=False)
+            if not tname:
+                msg = ('请先在「建筑」下拉框选好要放置的建筑型号。' if kind == 'bld'
+                       else '请先在「单位」下拉框选好要连刷的型号。')
+                self.status.set(msg)
+                messagebox.showwarning('放置', msg)
+                return False
+            house = self._picked_house('mv_house') if kind == 'bld' else self._picked_house('mv_u_house')
+            fp = (1, 1)
+            if kind == 'bld':
+                try:
+                    fp = tuple(int(v) for v in (self.doc.foundation_of(tname) or (1, 1)))
+                except Exception:
+                    fp = (1, 1)
         self._mv_brush_st = {
             'on': True, 'kind': kind, 'tname': tname, 'house': house, 'fp': fp,
+            'ovl': pp,
             'cell': None, 'placed': 0, 'skipped': 0, 'warns': [], 'recent_cells': set(),
         }
         try:
             self.btn_brush.config(text='连刷中' if kind == 'unit' else '连刷')
             self.btn_u_arm.config(text='手持中' if kind == 'unit' else '放单位')
             self.btn_bld_arm.config(text='放置中' if kind == 'bld' else '放置')
+            tp = getattr(self, 'terr_panel', None)
+            if tp is not None:
+                tp.btn_add_ov.config(text='手持中' if kind == 'ovl' else '放置')
         except Exception:
             _swallow()
         try:
@@ -3130,20 +3160,33 @@ class MapViewPage(object):
             self.mv_canvas.focus_set()
         except Exception:
             _swallow()
-        # 预暖一次模型贴图缓存，让鼠标上的 ghost 立即出现
+        # 预暖一次贴图缓存，让鼠标上的 ghost 立即出现
         try:
-            self._mv_spr_photo(tname, 'vehicle' if kind == 'unit' else 'building',
-                               0, 0, house=house or '', facing=0,
-                               kind='building' if kind == 'bld' else 'unit', alpha=0.62)
+            if kind == 'ovl':
+                self._mv_ovl_ghost_photo(tname, pp.get('idx'), pp.get('data'))
+            else:
+                self._mv_spr_photo(tname, 'vehicle' if kind == 'unit' else 'building',
+                                   0, 0, house=house or '', facing=0,
+                                   kind='building' if kind == 'bld' else 'unit', alpha=0.62)
         except Exception:
             _swallow()
-        how = '引擎原生建造（模型完整，进游戏读档约 1 秒生成）' if kind == 'bld' else ''
-        tip = ('已粘到鼠标上：移动地图鼠标出现 %s 预览，单击或双击地面放置（可连续放），'
-               '右键或按 Esc 收回鼠标。%s' % (tname, ('方式：' + how) if how else ''))
+        if kind == 'ovl':
+            tip = ('已粘到鼠标上：移动地图鼠标出现覆盖物 %s 预览，单击地面放置（可连续放），'
+                   '右键或按 Esc 收回鼠标。%s'
+                   % (tname, '（替换本格已有覆盖物）' if pp.get('overwrite') else ''))
+        else:
+            how = '引擎原生建造（模型完整，进游戏读档约 1 秒生成）' if kind == 'bld' else ''
+            tip = ('已粘到鼠标上：移动地图鼠标出现 %s 预览，单击或双击地面放置（可连续放），'
+                   '右键或按 Esc 收回鼠标。%s' % (tname, ('方式：' + how) if how else ''))
         self.status.set(tip)
         self.mv_info.config(text='🖌 ' + tip, foreground=ui_theme.T['ok'])
-        self._gift_log('[手持放置开始] %s 型号 %s（所属方 %s，地基 %sx%s）'
-                       % ('建筑' if kind == 'bld' else '单位', tname, house or '沿用', fp[0], fp[1]))
+        if kind == 'ovl':
+            self._gift_log('[手持放置开始] 覆盖物 类型 %s（#%s，密度 %s，替换=%s）'
+                           % (tname, pp.get('idx'), pp.get('density'),
+                              '是' if pp.get('overwrite') else '否'))
+        else:
+            self._gift_log('[手持放置开始] %s 型号 %s（所属方 %s，地基 %sx%s）'
+                           % ('建筑' if kind == 'bld' else '单位', tname, house or '沿用', fp[0], fp[1]))
         # 若鼠标当前已在画布上，立刻让模型出现在鼠标所在格
         try:
             w = self.mv_canvas.winfo_containing(*self.mv_canvas.winfo_pointerxy())
@@ -3169,11 +3212,20 @@ class MapViewPage(object):
             self.btn_brush.config(text='连刷')
             self.btn_u_arm.config(text='放单位')
             self.btn_bld_arm.config(text='放置')
+            tp = getattr(self, 'terr_panel', None)
+            if tp is not None:
+                tp.btn_add_ov.config(text='放置')
         except Exception:
             _swallow()
         if was_on:
             n, sk = int(bst.get('placed') or 0), int(bst.get('skipped') or 0)
-            unit_lbl = ' 栋 ' if bst.get('kind') == 'bld' else ' 台 '
+            kind = bst.get('kind')
+            if kind == 'bld':
+                unit_lbl = ' 栋 '
+            elif kind == 'ovl':
+                unit_lbl = ' 个 '
+            else:
+                unit_lbl = ' 台 '
             msg = ('已收回鼠标（放置结束）：本次成功放置 %d%s%s（跳过 %d 个占用/不可放位置）。'
                    '修改已写入内存（未落盘），完成后点左上角「原地保存」或「另存为…」'
                    % (n, unit_lbl, bst.get('tname') or '', sk))
@@ -3192,6 +3244,8 @@ class MapViewPage(object):
     def _mv_brush_cell_ok(self, x, y):
         """不弹窗的轻量可放判定（含建筑整个地基范围多格检查）。"""
         bst = getattr(self, '_mv_brush_st', None) or {}
+        if bst.get('kind') == 'ovl':
+            return self._mv_brush_ovl_cell_ok(x, y)
         fw, fh = bst.get('fp') or (1, 1)
         for dx in range(int(fw)):
             for dy in range(int(fh)):
@@ -3213,6 +3267,131 @@ class MapViewPage(object):
                     _swallow()
         return True, ''
 
+    # ---------------- 覆盖物手持连刷（2026-12-31 玩家要求：和放单位一样粘鼠标 / 右键取消） ----------------
+
+    def _mv_brush_ovl_cell_ok(self, x, y):
+        """手持覆盖物的轻量可放判定（不弹窗，口径与 SaveDoc.add_overlay 一致）。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        x, y = int(x), int(y)
+        if (x, y) in (bst.get('recent_cells') or ()):
+            return False, '本次刚在该格放过'
+        doc = self.doc
+        if doc is None:
+            return False, '未打开存档'
+        try:
+            if (x, y) not in doc.cell_offsets():
+                return False, '地图外或无此格'
+        except Exception:
+            _swallow()
+            return False, '格子信息不可用'
+        trees = bst.get('tree_cells')
+        if trees is None:
+            try:
+                trees = bst['tree_cells'] = {(t.get('x'), t.get('y'))
+                                             for t in (doc.terrain_objects() or [])}
+            except Exception:
+                trees = bst['tree_cells'] = set()
+        if (x, y) in trees:
+            return False, '该格有树/石头，不能叠放覆盖物'
+        try:
+            cur = doc.overlay_at(x, y)
+            if cur is not None:
+                if not (bst.get('ovl') or {}).get('overwrite'):
+                    return False, '该格已有覆盖物'
+                if doc.overlay_restricted_reason(cur, for_new=False):
+                    return False, '原有覆盖物受限，不能替换'
+        except Exception:
+            _swallow()
+        return True, ''
+
+    def _mv_ovl_ghost_data(self, x, y):
+        """覆盖物 ghost 预览帧号：墙 = 四正方向邻格同款墙的连接掩码（与写入后引擎自动算的一致）。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        pp = bst.get('ovl') or {}
+        idx = pp.get('idx')
+        if idx is None:
+            return 0
+        if pp.get('wall'):
+            m = 0
+            try:
+                oc = (self.doc.overlay_cells() or {}) if self.doc else {}
+            except Exception:
+                oc = {}
+            for bit, (dx, dy) in ((1, (0, -1)), (2, (1, 0)), (4, (0, 1)), (8, (-1, 0))):
+                try:
+                    if oc.get((int(x) + dx, int(y) + dy)) == idx:
+                        m |= bit
+                except Exception:
+                    _swallow()
+            return m
+        return int(pp.get('data') or 0)
+
+    def _mv_ovl_ghost_photo(self, tname, ov_idx, data, alpha=0.62):
+        """覆盖物单格半透明贴图 → `(photo_1x, dx, dy)` 或 `(None, None, None)`。
+
+        贴图按 (idx, data, alpha) 缓存在 `tm_ctx['_ovl_ghost_cache']`（换图/换档 ctx
+        重建即自动失效）；与真图底图共用 `tile_render.overlay_sprite_image` 同口径。
+        """
+        st = getattr(self, 'mv_state', None) or {}
+        ctx = st.get('tm_ctx')
+        if not ctx or not self.doc:
+            return (None, None, None)
+        if ov_idx is None:
+            return (None, None, None)
+        cache = ctx.get('_ovl_ghost_cache')
+        if cache is None:
+            cache = ctx['_ovl_ghost_cache'] = {}
+        key = (int(ov_idx), int(data or 0), round(float(alpha), 3))
+        if key in cache:
+            return cache[key]
+        try:
+            import base64
+            import tile_render as tr
+            info = tr.overlay_sprite_image(ctx, 0, 0, int(ov_idx),
+                                           data=int(data or 0), alpha_scale=alpha)
+            if not info:
+                cache[key] = (None, None, None)
+                return cache[key]
+            img = tk.PhotoImage(data=base64.b64encode(info['png']))
+            res = (img, info['dx'], info['dy'])
+            cache[key] = res
+            return res
+        except Exception:
+            _swallow()
+            cache[key] = (None, None, None)
+            return cache[key]
+
+    def _mv_place_ovl_ghost(self, tag, x, y, alpha=0.62):
+        """在画布贴一张半透明覆盖物贴图（连刷 ghost）；缓存没有贴图时返回 False。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        pp = bst.get('ovl') or {}
+        tname = bst.get('tname') or pp.get('name') or ''
+        data = self._mv_ovl_ghost_data(x, y)
+        img, dxr, dyr = self._mv_ovl_ghost_photo(tname, pp.get('idx'), data, alpha=alpha)
+        if img is None:
+            return False
+        st = self.mv_state
+        c = self.mv_canvas
+        try:
+            ax_c, ay_c = self._mv_placed_px(int(x), int(y))
+            if self._mv_tm_on() and st.get('tm'):
+                z = int(st['tm'].get('zoom') or 1)
+                disp = img.zoom(z, z) if z > 1 else img
+                left, top = ax_c + dxr * z, ay_c + dyr * z
+            else:
+                disp = img
+                left, top = ax_c + dxr, ay_c + dyr
+            cid = c.create_image(left, top, anchor='nw', image=disp, tags=(tag,))
+            c.tag_raise(cid)
+            refs = getattr(self, '_mv_spr_refs', None)
+            if refs is None:
+                refs = self._mv_spr_refs = {}
+            refs[cid] = disp
+            return True
+        except Exception:
+            _swallow()
+            return False
+
     def _mv_brush_draw_ghost(self, xy):
         c = getattr(self, 'mv_canvas', None)
         bst = getattr(self, '_mv_brush_st', None) or {}
@@ -3226,18 +3405,23 @@ class MapViewPage(object):
             return
         hx, hy = int(xy[0]), int(xy[1])
         bst['cell'] = (hx, hy)
-        ok, _why = self._mv_brush_cell_ok(hx, hy)
+        ok, why = self._mv_brush_cell_ok(hx, hy)
         col = '#00E676' if ok else '#FF5252'
         tname = bst.get('tname') or ''
         house = bst.get('house') or ''
-        is_bld = bst.get('kind') == 'bld'
+        kind = bst.get('kind')
+        is_bld = kind == 'bld'
+        is_ovl = kind == 'ovl'
         fw, fh = bst.get('fp') or (1, 1)
-        # 1) 半透明模型跟随（单位或建筑真实模型贴图）
-        self._mv_place_sprite_on_canvas(
-            'brush_ghost', hx, hy, tname, house=house, facing=0,
-            cls='building' if is_bld else 'vehicle',
-            kind='building' if is_bld else 'unit', alpha=0.62)
-        # 2) 地基全部格子的绿/红框（建筑几格就画几格菱形框）
+        # 1) 半透明模型跟随（单位/建筑真实模型贴图；覆盖物 = 该格覆盖物 SHP 贴图）
+        if is_ovl:
+            self._mv_place_ovl_ghost('brush_ghost', hx, hy, alpha=0.62)
+        else:
+            self._mv_place_sprite_on_canvas(
+                'brush_ghost', hx, hy, tname, house=house, facing=0,
+                cls='building' if is_bld else 'vehicle',
+                kind='building' if is_bld else 'unit', alpha=0.62)
+        # 2) 落点格子的绿/红框（覆盖物 1 格；建筑按地基逐格）
         try:
             for dx in range(int(fw)):
                 for dy in range(int(fh)):
@@ -3254,13 +3438,32 @@ class MapViewPage(object):
                         x0, y0 = ux * sx, uy * s
                         c.create_rectangle(x0, y0, x0 + sx, y0 + s, outline=col, width=2,
                                            tags=('brush_ghost',))
+            if is_ovl and tname:
+                # 覆盖物名称标签（贴在格子下方；黑描边 + 绿/红字，半透明贴图上也能看清）
+                cx, cy = self._mv_placed_px(hx, hy)
+                if self._mv_tm_on() and self.mv_state.get('tm'):
+                    z = int(self.mv_state['tm'].get('zoom') or 1)
+                    ty = cy + 15 * z + 3
+                else:
+                    s = self._mv_scale_now()
+                    ty = cy + s / 2.0 + 3
+                for ddx, ddy, cc in ((1, 1, '#000000'), (0, 0, col)):
+                    c.create_text(cx + ddx, ty + ddy, text=tname, anchor='n',
+                                  fill=cc, font=('Microsoft YaHei UI', 8, 'bold'),
+                                  tags=('brush_ghost',))
             c.tag_raise('brush_ghost')
         except Exception:
             _swallow()
-        kind_txt = '建筑' if is_bld else '单位'
+        if ok:
+            bad = ''
+        elif is_ovl and why:
+            bad = '（不可放：%s）' % why
+        else:
+            bad = '（不可放：地基占用/有墙）'
+        label_txt = ('覆盖物 ' + tname) if is_ovl else tname
         st_tip = ('鼠标放置中 [%s]：已放 %d（跳过 %d）｜落点 (%d,%d)%s｜单击/双击放，右键/Esc 收回鼠标'
-                  % (tname, int(bst.get('placed') or 0), int(bst.get('skipped') or 0),
-                     hx, hy, '' if ok else '（不可放：地基占用/有墙）'))
+                  % (label_txt, int(bst.get('placed') or 0),
+                     int(bst.get('skipped') or 0), hx, hy, bad))
         self.status.set(st_tip)
 
     def _mv_brush_motion(self, event):
@@ -3284,18 +3487,50 @@ class MapViewPage(object):
             return False
         return self._mv_brush_place_cell(int(xy[0]), int(xy[1]))
 
+    def _mv_brush_put_ovl(self, x, y):
+        """手持覆盖物单次落子：写内存 + 局部增量刷新画布。失败返回 False（不弹窗）。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        pp = bst.get('ovl') or {}
+        doc = self.doc
+        if doc is None or pp.get('idx') is None:
+            return False
+        try:
+            r = doc.add_overlay(int(x), int(y), int(pp['idx']), data=pp.get('data'),
+                                overwrite=bool(pp.get('overwrite')))
+        except ValueError as e:
+            bst.setdefault('warns', []).append('%s@(%d,%d)' % (e, int(x), int(y)))
+            return False
+        except Exception as e:
+            self._gift_log('[手持覆盖物异常] (%d,%d)：%s' % (x, y, e))
+            return False
+        try:
+            tp = getattr(self, 'terr_panel', None)
+            if tp is not None and hasattr(tp, '_after_change'):
+                tp._after_change((int(x), int(y)),
+                                 '已放置覆盖物 %s @(%d,%d)（只改内存）'
+                                 % (r.get('name') or '', int(x), int(y)))
+            else:
+                self._mv_after_terrain_edit(sel=(int(x), int(y)))
+        except Exception:
+            _swallow()
+        return True
+
     def _mv_brush_place_cell(self, x, y):
-        """手持模式单次落子（单位或建筑）：被占用/不可放直接跳过，全程不弹窗。"""
+        """手持模式单次落子（单位/建筑/覆盖物）：被占用/不可放直接跳过，全程不弹窗。"""
         bst = self._mv_brush_st
         ok, why = self._mv_brush_cell_ok(x, y)
         if not ok:
             bst['skipped'] = int(bst.get('skipped') or 0) + 1
+            if why and len(bst.setdefault('warns', [])) < 40:
+                bst['warns'].append('%s@(%d,%d)' % (why, int(x), int(y)))
             self._mv_brush_draw_ghost((x, y))
             return False
-        is_bld = bst.get('kind') == 'bld'
+        kind = bst.get('kind')
         ok_put = False
         try:
-            if is_bld:
+            if kind == 'ovl':
+                ok_put = bool(self._mv_brush_put_ovl(int(x), int(y)))
+            elif kind == 'bld':
                 ok_put = bool(self.mv_place(cell=(int(x), int(y)), quiet=True))
             else:
                 ok_put = bool(self.mv_putunit(cell=(int(x), int(y)), quiet=True))
@@ -4458,6 +4693,13 @@ class MapViewPage(object):
         try:
             self.status.set('覆盖物/树已局部刷新（%d 格 / %d 块，%.0f ms；只改内存，保存才落盘）'
                             % (len(dirty), len(clusters), cost_ms))
+        except Exception:
+            _swallow()
+        # 手持连刷中：局部刷新会重画 terr/ovl 图元并改写状态栏 ⇒ 把鼠标 ghost 补回最上层
+        try:
+            bst = getattr(self, '_mv_brush_st', None) or {}
+            if bst.get('on') and bst.get('cell'):
+                self._mv_brush_draw_ghost(bst['cell'])
         except Exception:
             _swallow()
 

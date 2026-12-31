@@ -2351,6 +2351,63 @@ def entity_sprite_image(vfs, tdef, mp, row, kind='unit', terrain=None, lv0=0,
             'ax': _ax, 'ay': _ay, 'w': bw, 'h': bh}
 
 
+def overlay_sprite_image(ctx, rx, ry, ov_type, data=0, alpha_scale=1.0):
+    """单个覆盖物格 → {'png', 'dx', 'dy', 'w', 'h'} 或 None（连刷鼠标 ghost 预览用）。
+
+    `dx, dy` 是贴图左上角相对**格菱形中心**的像素偏移（世界像素、1x，不含 zoom）：
+    画布左上角 = 格中心画布像素 + (dx*zoom, dy*zoom)。
+    与 render_true_map / patch_true_map 共用 `_build_ovl_items`（帧号 / 调色板 /
+    类型 Y bias / 高度偏移全同口径）；贴图是半透明 RGBA（alpha_scale），只画本格。
+    `ctx` 取 `mv_state['tm_ctx']`（需含 vfs/tdef/pal/pal_unit/pal_tib/terrain 等）。
+    """
+    if not ctx:
+        return None
+    vfs, tdef = ctx.get('vfs'), ctx.get('tdef')
+    pal, pal_u, pal_t = ctx.get('pal'), ctx.get('pal_unit'), ctx.get('pal_tib')
+    if not vfs or not tdef:
+        return None
+    terrain_map = ctx.get('terrain') or {}
+    use_level = ctx.get('use_level', True)
+    lv0 = ctx.get('lv0', 0)
+    Wm, Hm = ctx.get('W') or 0, ctx.get('H') or 0
+
+    def lv_fn(x, y):
+        rec = terrain_map.get((x, y))
+        if rec is not None:
+            return int(rec[2] or 0) if use_level else 0
+        return lv0 if (Wm and Hm) else 0
+
+    rx, ry = int(rx), int(ry)
+    try:
+        items, _fb, _keys = _build_ovl_items(
+            vfs, tdef, {(rx, ry): (int(ov_type), int(data or 0))},
+            lv_fn, pal, pal_u, pal_t)
+    except Exception:
+        return None
+    if not items:
+        return None
+    _s, _rx, x0, y0, fr, fpal = items[0]
+    w, h = int(fr['w']), int(fr['h'])
+    if w <= 0 or h <= 0 or w > 2048 or h > 2048:
+        return None
+    rgba = bytearray(w * h * 4)
+    a_body = max(0, min(255, int(round(255 * alpha_scale))))
+    for j, i, rgb in _frame_runs(fr, fpal):
+        if j < 0 or j >= h:
+            continue
+        rgb_mv = memoryview(rgb)
+        for k in range(len(rgb) // 3):
+            xx = i + k
+            if 0 <= xx < w:
+                o = (j * w + xx) * 4
+                rgba[o:o + 3] = rgb_mv[k * 3:k * 3 + 3]
+                rgba[o + 3] = a_body
+    ax = (TILE_W // 2) * (rx - ry)
+    ay = (TILE_H // 2) * (rx + ry) + TILE_H - HEIGHT_STEP * lv_fn(rx, ry)
+    return {'png': encode_rgba_png(w, h, rgba), 'dx': x0 - ax, 'dy': y0 - ay,
+            'w': w, 'h': h}
+
+
 # --------------------------------------------------------------------------- #
 #  局部增量补丁（2026-12-31 性能优化）：覆盖物/树单格编辑后只重烘受影响的小矩形，
 #  不再全图 render_true_map + 整图 PPM 落盘 + 全图 zoom。

@@ -69,7 +69,7 @@ class TerrainOverlayPanel(ttk.Frame):
         self.chk_ow = ttk.Checkbutton(self, text='替换', variable=self.var_ov_overwrite,
                                      style='Surface.TCheckbutton')
         self.btn_add_ov = ttk.Button(self, text='放置', width=4, style='MvInline.TButton',
-                                     command=self.do_add_ovl)
+                                     command=self.arm_ovl_place)
         self.btn_del_ov = ttk.Button(self, text='删除', width=4, style='MvInline.TButton',
                                      command=self.do_del_ovl)
         self.btn_del_sm = ttk.Button(self, text='删弹坑', style='MvInline.TButton',
@@ -166,6 +166,7 @@ class TerrainOverlayPanel(ttk.Frame):
         m.add_command(label='矿密度：%s（点击修改）' % (self.var_density.get() or '1'),
                       command=self._set_density_dialog)
         m.add_separator()
+        m.add_command(label='📍 在选中格立即放一个覆盖物（不手持）', command=self.do_add_ovl)
         m.add_command(label='🕳 删本格弹坑（整块）', command=self.do_del_smudge)
         m.add_command(label='🧹 全图清弹坑（行为 118）', command=self.do_clear_smudges)
         m.add_separator()
@@ -361,12 +362,21 @@ class TerrainOverlayPanel(ttk.Frame):
         messagebox.showinfo('完成', '已清除全图弹坑 %d 块（共 %d 格）。\n只改了内存，确认无误后请保存。'
                             % (r['blocks'], r['cells']), parent=self)
 
-    def do_add_ovl(self):
-        sel = self._need_cell()
-        if not sel:
-            return
+    def parse_ovl_choice(self):
+        """读当前覆盖物下拉 / 密度 / 替换勾选 → `(params, None)` 或 `(None, 错误说明)`。
+
+        ★2026-12-31 手持连刷：`arm_ovl_place`（点「放置」粘到鼠标）与 `do_add_ovl`
+          （立即在选中格放一个）共用同一套解析，口径与 `SaveDoc.add_overlay` 写入完全一致：
+          · 矿类 data = 密度 clamp 到 1..15；墙类 data 由连接掩码自动算（None）；
+          · 其余 data = 密度 clamp 到 0..255（没填 ⇒ 0）。
+        """
         self.ensure_choices()
-        text = self.cb_ov_type.get()
+        doc = self._doc()
+        if doc is None:
+            return None, '请先打开一个存档。'
+        text = (self.cb_ov_type.get() or '').strip()
+        if not text:
+            return None, '请先在「覆盖物」下拉框选好一个覆盖物类型。'
         chosen = None
         for idx, t in self._ovl_choices:
             if t == text:
@@ -374,29 +384,84 @@ class TerrainOverlayPanel(ttk.Frame):
                 break
         if chosen is None:
             # 允许用户直接输入 #数字 或 英文 ID
-            s = text.strip()
             try:
-                if s.startswith('#'):
-                    chosen = int(s[1:].split()[0])
-                elif s.isdigit():
-                    chosen = int(s)
+                if text.startswith('#'):
+                    chosen = int(text[1:].split()[0])
+                elif text.isdigit():
+                    chosen = int(text)
                 else:
-                    chosen = s.split()[0]
+                    chosen = text.split()[0]
             except Exception:
-                _swallow()
+                chosen = None
         if chosen is None:
-            messagebox.showwarning('类型无效', '请从下拉框选择一个覆盖物类型。', parent=self)
-            return
+            return None, '覆盖物类型「%s」认不出来，请从下拉框选择。' % text
+        try:
+            ots = doc.overlay_types_save() or {}
+        except Exception:
+            ots = {}
+        idx = None
+        if isinstance(chosen, int):
+            if chosen in ots:
+                idx = chosen
+        else:
+            nm = str(chosen).strip().upper()
+            idx = next((i for i, v in ots.items()
+                        if (v.get('name') or '').upper() == nm), None)
+        if idx is None:
+            return None, '覆盖物类型「%s」不在本存档覆盖物类型表里。' % text
+        info = ots[idx]
+        nm = info.get('name') or ''
+        try:
+            reason = doc.overlay_restricted_reason(idx, for_new=True)
+        except Exception:
+            reason = None
+        if reason:
+            return None, '%s（%s）' % (reason, nm or text)
         density = None
         try:
-            if self.var_density.get().strip():
+            if (self.var_density.get() or '').strip():
                 density = int(self.var_density.get())
         except Exception:
-            _swallow()
+            density = None
+        if info.get('wall'):
+            data = None
+        elif info.get('tiberium'):
+            data = 1 if density is None else max(1, min(15, int(density)))
+        else:
+            data = 0 if density is None else max(0, min(255, int(density)))
+        label = next((t for i, t in self._ovl_choices if i == idx), '') or ('#%d %s' % (idx, nm))
+        return {'idx': idx, 'name': nm, 'label': label, 'data': data,
+                'density': density, 'overwrite': bool(self.var_ov_overwrite.get()),
+                'wall': bool(info.get('wall')), 'tiberium': bool(info.get('tiberium'))}, None
+
+    def arm_ovl_place(self):
+        """「放置」按钮：把当前覆盖物粘到鼠标上（和放单位同款连刷），左键连续放、右键/Esc 收回。"""
+        pp, err = self.parse_ovl_choice()
+        if err:
+            try:
+                self.app.status.set(err)
+            except Exception:
+                _swallow()
+            messagebox.showwarning('放置覆盖物', err, parent=self)
+            return
+        try:
+            self.app.mv_arm_place('ovl')
+        except Exception as e:
+            messagebox.showerror('放置失败', str(e), parent=self)
+
+    def do_add_ovl(self):
+        """旧行为：立即在地图当前选中格放一个覆盖物（「更多 ▾」里保留，不手持）。"""
+        sel = self._need_cell()
+        if not sel:
+            return
+        pp, err = self.parse_ovl_choice()
+        if err:
+            messagebox.showwarning('不能放置', err, parent=self)
+            return
         doc = self._doc()
         try:
-            r = doc.add_overlay(sel[0], sel[1], chosen, data=density,
-                                overwrite=bool(self.var_ov_overwrite.get()))
+            r = doc.add_overlay(sel[0], sel[1], pp['idx'], data=pp['data'],
+                                overwrite=bool(pp['overwrite']))
         except ValueError as e:
             messagebox.showwarning('不能放置', str(e), parent=self)
             return
