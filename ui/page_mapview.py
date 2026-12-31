@@ -182,6 +182,10 @@ class MapViewPage(object):
                    command=self.mv_list_markers).pack(side='left', padx=(0, 0))
         ttk.Button(r, text='🧹 删该格标记',
                    command=self.mv_delete_markers).pack(side='left', padx=(8, 10))
+        # ★2026-12-31（玩家「在地图选位页面加入添加单元标记功能」）：
+        #   和「删该格标记」成对——把当前选中格挂到某个已有 CellTag（标签/触发）上。
+        ttk.Button(r, text='＋ 添加标记',
+                   command=self.mv_add_marker).pack(side='left', padx=(0, 10))
         # ★2026-12-31 玩家要求：删除「定位」标签与「跳到格」按钮。
         #   X/Y 输入框保留（按回车仍可跳格，且「✏ 写到X/Y」读取 X/Y 坐标；点地图格子也会回填）。
         self.mv_gx = tk.StringVar()
@@ -1897,6 +1901,8 @@ class MapViewPage(object):
         else:
             menu.add_command(label='该格没有单元标记', state='disabled')
         menu.add_separator()
+        menu.add_command(label='＋ 给该格添加单元标记…',
+                         command=lambda xx=x, yy=y: self.mv_add_marker(xx, yy))
         menu.add_command(label='📋 列出全部单元标记…', command=self.mv_list_markers)
         try:
             menu.tk_popup(ev.x_root, ev.y_root)
@@ -1990,6 +1996,112 @@ class MapViewPage(object):
                             % (x, y, len(ok),
                                '、'.join(str(i['count_before']) for i in ok),
                                '、'.join(str(i['count_after']) for i in ok)))
+
+    def _mv_add_marker_dialog(self, x, y, choices):
+        """「添加单元标记」选宿主 CellTag 的小弹窗 → 返回选中的 choices 下标或 None（取消）。
+
+        拆成独立方法是为了 UI 自检能直接驱动（不真弹窗）。
+        """
+        dlg = tk.Toplevel(self)
+        dlg.title('添加单元标记 · (%d,%d)' % (x, y))
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill='both', expand=True)
+        ttk.Label(
+            frm,
+            text=('把格子 (%d,%d) 挂到哪个 CellTag 上？\n'
+                  '单元标记属于某个标签（标签的运行期 CellTag）；添加后该 CellTag 的挂接数 +1。')
+            % (x, y),
+            wraplength=470, justify='left').pack(anchor='w')
+        labels = ['%s（%s）· 现挂 %d 格 · CellTag %08X'
+                  % ((c.get('trigger_name') or '（无名触发）'), (c.get('trigger') or '?'),
+                     (c.get('count') or 0), c['cell_key']) for c in choices]
+        cb = ttk.Combobox(frm, values=labels, state='readonly', width=60)
+        cb.pack(anchor='w', fill='x', pady=(10, 0))
+        cb.current(0)
+        ret = {}
+
+        def _ok(_ev=None):
+            i = cb.current()
+            if 0 <= i < len(choices):
+                ret['i'] = i
+            dlg.destroy()
+
+        row = ttk.Frame(frm)
+        row.pack(fill='x', pady=(12, 0))
+        ttk.Button(row, text='取消', command=dlg.destroy).pack(side='right')
+        ttk.Button(row, text='确定', command=_ok).pack(side='right', padx=(0, 6))
+        dlg.bind('<Return>', _ok)
+        dlg.bind('<Escape>', lambda e: dlg.destroy())
+        dlg.wait_window()
+        return ret.get('i')
+
+    def mv_add_marker(self, x=None, y=None):
+        """「＋ 添加标记」：把 (x, y)（默认选中格 / X、Y 框）挂到某个已有 CellTag 上。
+
+        对应 `SaveDoc.add_cell_marker()`：`CellClass +80 ← CellTag 自键`、`CellTag +64 += 1`
+        （原地 8 字节、存档长度不变；与「删该格标记」/ 拖动同构）。
+        一格只能挂一个 CellTag；先删掉旧标记再挂新的。
+        """
+        if not self.doc:
+            messagebox.showwarning('提示', '请先打开一个存档', parent=self)
+            return
+        if x is None or y is None:
+            x = y = None
+            tx = (self.mv_gx.get() or '').strip()
+            ty = (self.mv_gy.get() or '').strip()
+            if tx or ty:
+                try:
+                    x, y = int(tx), int(ty)
+                except Exception:
+                    self.status.set('X 和 Y 要一起填整数（现在是 “%s” / “%s”）' % (tx, ty))
+                    return
+            if x is None:
+                sel = (getattr(self, 'mv_state', None) or {}).get('sel')
+                if sel:
+                    x, y = int(sel[0]), int(sel[1])
+        if x is None:
+            self.status.set('先在地图上点一格（或在 X / Y 填坐标），再点「＋ 添加标记」')
+            return
+        x, y = int(x), int(y)
+        try:
+            choices = self.doc.celltag_choices() or []
+        except Exception as e:
+            messagebox.showerror('读不到 CellTag', str(e), parent=self)
+            return
+        if not choices:
+            messagebox.showinfo(
+                '本档没有 CellTag',
+                '单元标记必须挂在一个标签（CellTag）上，本档的触发集群里没有 CellTag 节点。\n'
+                '请先到「触发」页新建一条触发，再回来添加单元标记。', parent=self)
+            return
+        i = self._mv_add_marker_dialog(x, y, choices)
+        if i is None:
+            return
+        c = choices[i]
+        try:
+            info = self.doc.add_cell_marker(x, y, c['cell_key'])
+        except Exception as e:
+            messagebox.showerror('添加单元标记失败', str(e), parent=self)
+            return
+        st = getattr(self, 'mv_state', None)
+        if st is not None:
+            st['marks'] = None
+        try:
+            self.mv_canvas.delete('cellmark')
+            self._mv_draw_markers(self.mv_canvas)
+        except Exception:
+            _swallow()
+        try:
+            self.mv_info.config(text=self._mv_info_text(x, y))
+        except Exception:
+            _swallow()
+        self.status.set('已在 (%d,%d) 添加单元标记：CellTag %08X（%s）· 挂接数 %d → %d'
+                        % (x, y, c['cell_key'],
+                           c.get('trigger_name') or c.get('trigger') or '?',
+                           info['count_before'], info['count_after']))
 
     def mv_list_markers(self):
         """列出全部单元标记：双击跳格、可多选删除（§SOV12）。"""

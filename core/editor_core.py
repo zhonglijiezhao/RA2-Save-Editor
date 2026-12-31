@@ -22061,6 +22061,129 @@ class SaveDoc(object):
         except Exception:
             return []
 
+    # ---- ★2026-12-31 玩家要求：地图选位页「添加单元标记」 ----
+    # 结构（与 clear_cell_marker / check_cell_marker_move 对称，全部原地写 8 字节、长度不变）：
+    #   · 单元标记不是独立对象，而是「CellClass +80 == 某个 CellTag 自键」；
+    #   · 一个 CellTag 可被任意多个格子的 CellClass +80 指向，`CellTag +64` 是**挂接点总数**；
+    #   · 添一个挂接点 = 目标格 CellClass +80 ← CellTag 自键 + CellTag +64 += 1。
+    #   · 一格只允许挂一个 CellTag（与 move 同规矩：+80 非 0 的格拒绝，先删/先挪）；
+    #   · 不需要动标签登记表 / 定时表：它们登记的是 **CellTag 键**（宿主），不随挂接点增减。
+    def celltag_choices(self):
+        """本档全部 CellTag（单元标记的宿主 = 标签/触发的运行期节点）→ list of dict：
+
+        `[{cell_key, node, tag_key, tagid, trigger, trigger_name, count}…]`
+        （`count` = CellTag +64 挂接数；按触发名 / 触发 ID 排序）。
+        """
+        nodes = self.celltag_nodes() or []
+        if not nodes:
+            return []
+        pl = self.plain
+        try:
+            tags = {int(t['key']): t for t in (self.tag_objects() or []) if t.get('key')}
+        except Exception:
+            tags = {}
+        try:
+            im = self._instance_maps() or {}
+            sid_of_inst = im.get('sid') or {}
+        except Exception:
+            sid_of_inst = {}
+        try:
+            names = {r.sid: r.name for r in self.records}
+        except Exception:
+            names = {}
+        out = []
+        for nd in nodes:
+            node = int(nd['node'])
+            key = int(nd['x'])
+            if node + 68 > len(pl):
+                continue
+            tag_key = int(struct.unpack_from('<I', pl, node + CELL_TAGKEY_OFF)[0])
+            tg = tags.get(tag_key) or {}
+            toff = int(tg.get('off') or 0)
+            tid = None
+            if toff and toff + 184 <= len(pl):
+                try:
+                    k_trig = int(struct.unpack_from('<I', pl, toff + 180)[0])
+                    tid = sid_of_inst.get(k_trig)
+                except Exception:
+                    tid = None
+            out.append({'cell_key': key, 'node': node, 'tag_key': tag_key,
+                        'tagid': tg.get('sid'), 'trigger': tid,
+                        'trigger_name': (names.get(tid, '') if tid else ''),
+                        'count': int(struct.unpack_from('<I', pl, node + CELL_COUNT_OFF)[0])})
+        out.sort(key=lambda r: (not r['trigger_name'], r['trigger'] or '', r['cell_key']))
+        return out
+
+    def check_cell_marker_add(self, x, y, cell_key):
+        """把 (x, y) 挂到 CellTag `cell_key` 上能否落 → `(ok, reason)`。只读不写。"""
+        try:
+            x, y, cell_key = int(x), int(y), int(cell_key) & 0xFFFFFFFF
+        except Exception:
+            return False, '参数不是整数'
+        if cell_key == 0:
+            return False, 'CellTag 键不能为 0'
+        if not (0 <= x < 2048 and 0 <= y < 2048):
+            return False, '坐标 (%d,%d) 超出范围' % (x, y)
+        if not any(int(n['x']) == cell_key for n in (self.celltag_nodes() or [])):
+            return False, 'CellTag 0x%08X 不是本档的 CellTag（不能在任意键上造标记）' % cell_key
+        try:
+            cell_off = self.cell_offsets().get((x, y))
+        except Exception as e:
+            return False, '读取格对象索引失败：%s' % e
+        if cell_off is None:
+            return False, '目标格 (%d,%d) 不在存档的格对象表里' % (x, y)
+        link_off = int(cell_off) + self.CELL_TAGLINK_OFF
+        if link_off + 4 > len(self.plain):
+            return False, '目标格挂接字段越界'
+        cur = struct.unpack_from('<I', self.plain, link_off)[0]
+        if cur == cell_key:
+            return False, '(%d,%d) 已经有这个 CellTag 的单元标记了' % (x, y)
+        if cur:
+            return False, ('(%d,%d) 已挂着另一条单元标记（CellTag 0x%08X），'
+                           '请先删掉它或换一格' % (x, y, cur))
+        return True, ''
+
+    def add_cell_marker(self, x, y, cell_key, dry_run=False, rescan=True):
+        """在 (x, y) 上**添加**一个单元标记（挂到本档已有 CellTag `cell_key`）。
+        原地改 8 字节、长度不变：`CellClass +80 ← cell_key`、`CellTag +64 += 1`。
+        返回 info dict（含 count_before / count_after / link_off / count_pos / trigger…）。
+        """
+        ok, why = self.check_cell_marker_add(x, y, cell_key)
+        if not ok:
+            raise ValueError(why)
+        x, y, cell_key = int(x), int(y), int(cell_key) & 0xFFFFFFFF
+        pl = self.plain
+        nd = next(n for n in self.celltag_nodes() if int(n['x']) == cell_key)
+        cell_off = int(self.cell_offsets()[(x, y)])
+        link_off = cell_off + self.CELL_TAGLINK_OFF
+        count_pos = int(nd['count_pos'])
+        before = int(struct.unpack_from('<I', pl, count_pos)[0])
+        if before > 0x7FFFFFF0:
+            raise ValueError('CellTag 挂接数异常（%d），拒绝写入' % before)
+        after = before + 1
+        ch = next((c for c in self.celltag_choices() if c['cell_key'] == cell_key), {})
+        info = {'x': x, 'y': y, 'cell_key': cell_key, 'cell_off': cell_off,
+                'link_off': link_off, 'tag_key': ch.get('tag_key'),
+                'tagid': ch.get('tagid'), 'trigger': ch.get('trigger'),
+                'trigger_name': ch.get('trigger_name', ''),
+                'count_before': before, 'count_after': after, 'count_pos': count_pos}
+        if dry_run:
+            info['dry_run'] = True
+            return info
+        pl[link_off:link_off + 4] = struct.pack('<I', cell_key)
+        pl[count_pos:count_pos + 4] = struct.pack('<I', after)
+        # 原地改（长度不变）⇒ `_invalidate_if_shifted()` 判据看不出变化，必须显式清缓存
+        for a in ('_cellmarks', '_celltags', '_attov', '_instmaps', '_linkmaps',
+                  '_celltag_timer_memo'):
+            if hasattr(self, a):
+                setattr(self, a, None)
+        if rescan:
+            try:
+                self.invalidate_caches(rescan=True)
+            except Exception:
+                _swallow()
+        return info
+
     def clear_cell_marker(self, marker, dry_run=False, rescan=True):
         """把一个单元标记从 CellTag 上摘掉（**原地改 8 字节**，长度不变）。
 
