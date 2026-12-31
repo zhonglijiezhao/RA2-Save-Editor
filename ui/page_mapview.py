@@ -444,7 +444,7 @@ class MapViewPage(object):
         # 换档 ⇒ 正在手持放置（单位/建筑/覆盖物）必须先收回鼠标（旧档类型/旧档格子都作废）
         try:
             if (getattr(self, '_mv_brush_st', None) or {}).get('on'):
-                self._mv_brush_stop('换档')
+                self._mv_brush_stop('换档', flush_pending=False)
         except Exception:
             _swallow()
         # 换档 ⇒ 内嵌「覆盖物/树」面板的两个类型下拉框立刻按新档重填
@@ -3082,15 +3082,21 @@ class MapViewPage(object):
         bst = getattr(self, '_mv_brush_st', None) or {}
         if bst.get('on') and bst.get('cell'):
             self._mv_brush_draw_ghost(bst['cell'])
+        # 树/石「待写入」残影（brush_pending）同样补回
+        try:
+            if bst.get('tree_pending'):
+                self._mv_redraw_tree_pending()
+        except Exception:
+            _swallow()
 
     # ---------------- 连刷（方案 B） ---------------- #
     def mv_arm_place(self, kind='unit'):
-        """「放单位」/建筑「放置」/覆盖物「放置」按钮入口：把当前选中的型号（或覆盖物）粘到鼠标上。
+        """「放单位」/建筑「放置」/覆盖物「放置」/「种树/放石」按钮入口：把当前选中的型号粘到鼠标上。
 
         每次点击都按当前下拉框型号刷新手持对象（方便换型号后直接再点按钮切换），
         在地图上单击或双击地面放置，右键或 Esc 收回鼠标。
         """
-        if kind not in ('bld', 'ovl'):
+        if kind not in ('bld', 'ovl', 'tree'):
             kind = 'unit'
         if getattr(self, '_mv_brush_st', None) and self._mv_brush_st.get('on'):
             self._mv_brush_stop('重新手持')
@@ -3108,7 +3114,7 @@ class MapViewPage(object):
         if not self.doc:
             messagebox.showwarning('放置', '请先打开一个存档')
             return False
-        kind = kind if kind in ('bld', 'ovl') else 'unit'
+        kind = kind if kind in ('bld', 'ovl', 'tree') else 'unit'
         pp = None
         if kind == 'ovl':
             tp = getattr(self, 'terr_panel', None)
@@ -3124,6 +3130,22 @@ class MapViewPage(object):
                 messagebox.showwarning('放置', msg)
                 return False
             tname = pp.get('name') or ('#%s' % pp.get('idx'))
+            house = ''
+            fp = (1, 1)
+        elif kind == 'tree':
+            tp = getattr(self, 'terr_panel', None)
+            err = '地形对象面板未就绪。'
+            tname = None
+            if tp is not None:
+                try:
+                    tname, err = tp.parse_tree_choice()
+                except Exception as e:
+                    tname, err = None, '读取树种选择失败：%s' % e
+            if not tname:
+                msg = err or '请先在「地形对象」下拉框选好树种/石头名称。'
+                self.status.set(msg)
+                messagebox.showwarning('放置', msg)
+                return False
             house = ''
             fp = (1, 1)
         else:
@@ -3143,7 +3165,7 @@ class MapViewPage(object):
                     fp = (1, 1)
         self._mv_brush_st = {
             'on': True, 'kind': kind, 'tname': tname, 'house': house, 'fp': fp,
-            'ovl': pp,
+            'ovl': pp, 'tree_pending': [], 'tree_job': None,
             'cell': None, 'placed': 0, 'skipped': 0, 'warns': [], 'recent_cells': set(),
         }
         try:
@@ -3153,6 +3175,7 @@ class MapViewPage(object):
             tp = getattr(self, 'terr_panel', None)
             if tp is not None:
                 tp.btn_add_ov.config(text='手持中' if kind == 'ovl' else '放置')
+                tp.btn_add_tr.config(text='手持中' if kind == 'tree' else '种树/放石')
         except Exception:
             _swallow()
         try:
@@ -3164,6 +3187,8 @@ class MapViewPage(object):
         try:
             if kind == 'ovl':
                 self._mv_ovl_ghost_photo(tname, pp.get('idx'), pp.get('data'))
+            elif kind == 'tree':
+                self._mv_tree_ghost_photo(tname, 0.62)
             else:
                 self._mv_spr_photo(tname, 'vehicle' if kind == 'unit' else 'building',
                                    0, 0, house=house or '', facing=0,
@@ -3174,6 +3199,9 @@ class MapViewPage(object):
             tip = ('已粘到鼠标上：移动地图鼠标出现覆盖物 %s 预览，单击地面放置（可连续放），'
                    '右键或按 Esc 收回鼠标。%s'
                    % (tname, '（替换本格已有覆盖物）' if pp.get('overwrite') else ''))
+        elif kind == 'tree':
+            tip = ('已粘到鼠标上：移动地图鼠标出现 %s 预览，单击地面连续种/放（停手松一下即批量写入），'
+                   '右键或按 Esc 收回鼠标。' % tname)
         else:
             how = '引擎原生建造（模型完整，进游戏读档约 1 秒生成）' if kind == 'bld' else ''
             tip = ('已粘到鼠标上：移动地图鼠标出现 %s 预览，单击或双击地面放置（可连续放），'
@@ -3184,6 +3212,8 @@ class MapViewPage(object):
             self._gift_log('[手持放置开始] 覆盖物 类型 %s（#%s，密度 %s，替换=%s）'
                            % (tname, pp.get('idx'), pp.get('density'),
                               '是' if pp.get('overwrite') else '否'))
+        elif kind == 'tree':
+            self._gift_log('[手持放置开始] 地形对象 树种 %s（左键连续点，停手后批量写入）' % tname)
         else:
             self._gift_log('[手持放置开始] %s 型号 %s（所属方 %s，地基 %sx%s）'
                            % ('建筑' if kind == 'bld' else '单位', tname, house or '沿用', fp[0], fp[1]))
@@ -3201,13 +3231,37 @@ class MapViewPage(object):
             _swallow()
         return True
 
-    def _mv_brush_stop(self, reason=''):
+    def _mv_brush_stop(self, reason='', flush_pending=True):
         bst = getattr(self, '_mv_brush_st', None) or {}
         was_on = bool(bst.get('on'))
+        # 种树/放石是攒批写入：收回鼠标前先把已点下的待写队列落完（换档作废则直接丢弃）
+        if bst.get('kind') == 'tree' and (bst.get('tree_pending') or bst.get('tree_job')):
+            job = bst.get('tree_job')
+            bst['tree_job'] = None
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    _swallow()
+            if flush_pending:
+                try:
+                    self._mv_brush_tree_flush()
+                except Exception:
+                    _swallow()
+            else:
+                n_drop = len(bst.get('tree_pending') or [])
+                bst['tree_pending'] = []
+                if n_drop:
+                    bst['placed'] = max(0, int(bst.get('placed') or 0) - n_drop)
+                try:
+                    self.mv_canvas.delete('brush_pending')
+                except Exception:
+                    _swallow()
         bst['on'] = False
         self._mv_brush_st = bst
         try:
             self.mv_canvas.delete('brush_ghost')
+            self.mv_canvas.delete('brush_pending')
             self.mv_canvas.config(cursor='')
             self.btn_brush.config(text='连刷')
             self.btn_u_arm.config(text='放单位')
@@ -3215,15 +3269,22 @@ class MapViewPage(object):
             tp = getattr(self, 'terr_panel', None)
             if tp is not None:
                 tp.btn_add_ov.config(text='放置')
+                tp.btn_add_tr.config(text='种树/放石')
         except Exception:
             _swallow()
         if was_on:
+            try:
+                self._mv_brush_keep_status_until = time.time() + 1.5
+            except Exception:
+                _swallow()
             n, sk = int(bst.get('placed') or 0), int(bst.get('skipped') or 0)
             kind = bst.get('kind')
             if kind == 'bld':
                 unit_lbl = ' 栋 '
             elif kind == 'ovl':
                 unit_lbl = ' 个 '
+            elif kind == 'tree':
+                unit_lbl = ' 棵 '
             else:
                 unit_lbl = ' 台 '
             msg = ('已收回鼠标（放置结束）：本次成功放置 %d%s%s（跳过 %d 个占用/不可放位置）。'
@@ -3246,6 +3307,8 @@ class MapViewPage(object):
         bst = getattr(self, '_mv_brush_st', None) or {}
         if bst.get('kind') == 'ovl':
             return self._mv_brush_ovl_cell_ok(x, y)
+        if bst.get('kind') == 'tree':
+            return self._mv_brush_tree_cell_ok(x, y)
         fw, fh = bst.get('fp') or (1, 1)
         for dx in range(int(fw)):
             for dy in range(int(fh)):
@@ -3300,6 +3363,48 @@ class MapViewPage(object):
                     return False, '该格已有覆盖物'
                 if doc.overlay_restricted_reason(cur, for_new=False):
                     return False, '原有覆盖物受限，不能替换'
+        except Exception:
+            _swallow()
+        return True, ''
+
+    # ---------------- 树/石手持连刷（2027-01-01 玩家要求：地形对象也做同样修改） ----------------
+
+    def _mv_brush_tree_cell_ok(self, x, y):
+        """手持树/石的轻量可放判定（不弹窗，口径与 SaveDoc.add_terrain_object 一致）。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        x, y = int(x), int(y)
+        if (x, y) in (bst.get('recent_cells') or ()):
+            return False, '本次刚在该格放过'
+        doc = self.doc
+        if doc is None:
+            return False, '未打开存档'
+        try:
+            co = doc.cell_offsets().get((x, y))
+        except Exception:
+            co = None
+        if co is None:
+            return False, '地图外或无此格'
+        trees = bst.get('tree_cells')
+        if trees is None:
+            try:
+                trees = bst['tree_cells'] = {(t.get('x'), t.get('y'))
+                                             for t in (doc.terrain_objects() or [])}
+            except Exception:
+                trees = bst['tree_cells'] = set()
+        if (x, y) in trees:
+            return False, '该格已有树/石头'
+        try:
+            import struct
+            if struct.unpack_from('<I', doc.plain, co + doc.CELL_HEAD_OFF)[0] != 0:
+                return False, '该格已被单位/建筑占用'
+        except Exception:
+            _swallow()
+        try:
+            cur = doc.overlay_at(x, y)
+            if cur is not None:
+                info = (doc.overlay_types_save() or {}).get(cur) or {}
+                if not info.get('tiberium'):
+                    return False, '该格有覆盖物 %s（树只能顶掉矿，非矿覆盖物挡路）' % (info.get('name') or '')
         except Exception:
             _swallow()
         return True, ''
@@ -3392,6 +3497,186 @@ class MapViewPage(object):
             _swallow()
             return False
 
+    def _mv_tree_ghost_photo(self, tname, alpha=0.62):
+        """树/石单棵半透明贴图（含影子）→ `(photo_1x, dx, dy)` 或 `(None, None, None)`。
+
+        贴图按 (树种名, alpha) 缓存在 `tm_ctx['_tree_ghost_cache']`；与真图底图共用
+        `tile_render.tree_sprite_image` 同口径。
+        """
+        st = getattr(self, 'mv_state', None) or {}
+        ctx = st.get('tm_ctx')
+        if not ctx or not self.doc or not tname:
+            return (None, None, None)
+        cache = ctx.get('_tree_ghost_cache')
+        if cache is None:
+            cache = ctx['_tree_ghost_cache'] = {}
+        key = (str(tname).upper(), round(float(alpha), 3))
+        if key in cache:
+            return cache[key]
+        try:
+            import base64
+            import tile_render as tr
+            info = tr.tree_sprite_image(ctx, 0, 0, tname, alpha_scale=alpha)
+            if not info:
+                cache[key] = (None, None, None)
+                return cache[key]
+            img = tk.PhotoImage(data=base64.b64encode(info['png']))
+            res = (img, info['dx'], info['dy'])
+            cache[key] = res
+            return res
+        except Exception:
+            _swallow()
+            cache[key] = (None, None, None)
+            return cache[key]
+
+    def _mv_place_tree_ghost(self, tag, x, y, alpha=0.62):
+        """在画布贴一张半透明树/石贴图（ghost 或待写入残影）；没有贴图时返回 False。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        tname = bst.get('tname') or ''
+        img, dxr, dyr = self._mv_tree_ghost_photo(tname, alpha=alpha)
+        if img is None:
+            return False
+        st = self.mv_state
+        c = self.mv_canvas
+        try:
+            ax_c, ay_c = self._mv_placed_px(int(x), int(y))
+            if self._mv_tm_on() and st.get('tm'):
+                z = int(st['tm'].get('zoom') or 1)
+                disp = img.zoom(z, z) if z > 1 else img
+                left, top = ax_c + dxr * z, ay_c + dyr * z
+            else:
+                disp = img
+                left, top = ax_c + dxr, ay_c + dyr
+            cid = c.create_image(left, top, anchor='nw', image=disp, tags=(tag,))
+            c.tag_raise(cid)
+            refs = getattr(self, '_mv_spr_refs', None)
+            if refs is None:
+                refs = self._mv_spr_refs = {}
+            refs[cid] = disp
+            return True
+        except Exception:
+            _swallow()
+            return False
+
+    def _mv_redraw_tree_pending(self):
+        """重画手持树/石已点下但尚未写入的格（`brush_pending`：同款树贴图残影 + 绿框）。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        pts = list(bst.get('tree_pending') or [])
+        c = getattr(self, 'mv_canvas', None)
+        if c is None or not pts:
+            return
+        try:
+            c.delete('brush_pending')
+        except Exception:
+            _swallow()
+        for (x, y) in pts:
+            try:
+                self._mv_place_tree_ghost('brush_pending', x, y, alpha=0.95)
+                if self._mv_tm_on() and self.mv_state.get('tm'):
+                    z = int(self.mv_state['tm'].get('zoom') or 1)
+                    cx, cy = self._mv_tm_c(x, y)
+                    poly = (cx, cy - 15 * z, cx + 30 * z, cy, cx, cy + 15 * z, cx - 30 * z, cy)
+                    c.create_polygon(*poly, outline='#00E676', fill='', width=1,
+                                     tags=('brush_pending',))
+                else:
+                    s = self._mv_scale_now()
+                    ux, uy = self._mv_cell(x, y)
+                    sx = s * self._mv_xscale()
+                    x0, y0 = ux * sx, uy * s
+                    c.create_rectangle(x0, y0, x0 + sx, y0 + s, outline='#00E676', width=1,
+                                       tags=('brush_pending',))
+            except Exception:
+                _swallow()
+        try:
+            c.tag_raise('brush_pending')
+        except Exception:
+            _swallow()
+
+    def _mv_brush_queue_tree(self, x, y):
+        """手持树/石：点一下先入待写队列 + 画同款树贴图残影，静默 240ms 后批量写入（一次提交多棵）。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        x, y = int(x), int(y)
+        pend = bst.setdefault('tree_pending', [])
+        if (x, y) in pend:
+            return False
+        pend.append((x, y))
+        try:
+            self._mv_redraw_tree_pending()
+        except Exception:
+            _swallow()
+        job = bst.get('tree_job')
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                _swallow()
+        try:
+            bst['tree_job'] = self.after(240, self._mv_brush_tree_flush)
+        except Exception:
+            bst['tree_job'] = None
+        return True
+
+    def _mv_brush_tree_flush(self):
+        """把手持树/石攒下的待写格一次批量写入（`SaveDoc.add_terrain_objects_batch`）+ 局部增量刷新。"""
+        bst = getattr(self, '_mv_brush_st', None) or {}
+        job = bst.get('tree_job')
+        bst['tree_job'] = None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                _swallow()
+        pts = bst.get('tree_pending') or []
+        if not pts:
+            return 0
+        bst['tree_pending'] = []
+        try:
+            c = getattr(self, 'mv_canvas', None)
+            if c is not None:
+                c.delete('brush_pending')
+        except Exception:
+            _swallow()
+        doc = self.doc
+        tname = bst.get('tname') or ''
+        if doc is None:
+            return 0
+        try:
+            self.status.set('正在写入 %d 棵 %s…（批量一次提交）' % (len(pts), tname))
+            self.update_idletasks()
+        except Exception:
+            _swallow()
+        try:
+            r = doc.add_terrain_objects_batch(tname, pts)
+        except Exception as e:
+            bst['skipped'] = int(bst.get('skipped') or 0) + len(pts)
+            bst['placed'] = max(0, int(bst.get('placed') or 0) - len(pts))
+            bst.setdefault('warns', []).append('批量写入失败（已回滚）：%s' % e)
+            self._gift_log('[手持种树失败] %d 棵已回滚：%s' % (len(pts), e))
+            try:
+                self.status.set('写入失败（内存已回滚）：%s' % e)
+            except Exception:
+                _swallow()
+            return 0
+        added = r.get('added') or []
+        skip = r.get('skipped') or []
+        if skip:
+            bst['skipped'] = int(bst.get('skipped') or 0) + len(skip)
+            bst['placed'] = max(0, int(bst.get('placed') or 0) - len(skip))
+            for xy, why in skip[:6]:
+                bst.setdefault('warns', []).append('%s@(%d,%d)' % (why, int(xy[0]), int(xy[1])))
+        cells = [(int(a['x']), int(a['y'])) for a in added]
+        if cells:
+            try:
+                self._mv_after_terrain_edit(sel=cells[-1], cells=cells)
+            except Exception:
+                _swallow()
+        try:
+            if bst.get('on') and bst.get('cell'):
+                self._mv_brush_draw_ghost(bst['cell'])
+        except Exception:
+            _swallow()
+        return len(added)
+
     def _mv_brush_draw_ghost(self, xy):
         c = getattr(self, 'mv_canvas', None)
         bst = getattr(self, '_mv_brush_st', None) or {}
@@ -3412,10 +3697,13 @@ class MapViewPage(object):
         kind = bst.get('kind')
         is_bld = kind == 'bld'
         is_ovl = kind == 'ovl'
+        is_tree = kind == 'tree'
         fw, fh = bst.get('fp') or (1, 1)
-        # 1) 半透明模型跟随（单位/建筑真实模型贴图；覆盖物 = 该格覆盖物 SHP 贴图）
+        # 1) 半透明模型跟随（单位/建筑真实模型贴图；覆盖物/树 = 该格 SHP 贴图）
         if is_ovl:
             self._mv_place_ovl_ghost('brush_ghost', hx, hy, alpha=0.62)
+        elif is_tree:
+            self._mv_place_tree_ghost('brush_ghost', hx, hy, alpha=0.62)
         else:
             self._mv_place_sprite_on_canvas(
                 'brush_ghost', hx, hy, tname, house=house, facing=0,
@@ -3438,8 +3726,8 @@ class MapViewPage(object):
                         x0, y0 = ux * sx, uy * s
                         c.create_rectangle(x0, y0, x0 + sx, y0 + s, outline=col, width=2,
                                            tags=('brush_ghost',))
-            if is_ovl and tname:
-                # 覆盖物名称标签（贴在格子下方；黑描边 + 绿/红字，半透明贴图上也能看清）
+            if (is_ovl or is_tree) and tname:
+                # 覆盖物 / 树名标签（贴在格子下方；黑描边 + 绿/红字，半透明贴图上也能看清）
                 cx, cy = self._mv_placed_px(hx, hy)
                 if self._mv_tm_on() and self.mv_state.get('tm'):
                     z = int(self.mv_state['tm'].get('zoom') or 1)
@@ -3456,14 +3744,20 @@ class MapViewPage(object):
             _swallow()
         if ok:
             bad = ''
-        elif is_ovl and why:
+        elif (is_ovl or is_tree) and why:
             bad = '（不可放：%s）' % why
         else:
             bad = '（不可放：地基占用/有墙）'
-        label_txt = ('覆盖物 ' + tname) if is_ovl else tname
-        st_tip = ('鼠标放置中 [%s]：已放 %d（跳过 %d）｜落点 (%d,%d)%s｜单击/双击放，右键/Esc 收回鼠标'
+        if is_ovl:
+            label_txt = '覆盖物 ' + tname
+        elif is_tree:
+            label_txt = '地形对象 ' + tname
+        else:
+            label_txt = tname
+        tail = '单击/双击放，右键/Esc 收回鼠标' if not is_tree else '单击连续种（停手后批量写入），右键/Esc 收回鼠标'
+        st_tip = ('鼠标放置中 [%s]：已放 %d（跳过 %d）｜落点 (%d,%d)%s｜%s'
                   % (label_txt, int(bst.get('placed') or 0),
-                     int(bst.get('skipped') or 0), hx, hy, bad))
+                     int(bst.get('skipped') or 0), hx, hy, bad, tail))
         self.status.set(st_tip)
 
     def _mv_brush_motion(self, event):
@@ -3530,6 +3824,8 @@ class MapViewPage(object):
         try:
             if kind == 'ovl':
                 ok_put = bool(self._mv_brush_put_ovl(int(x), int(y)))
+            elif kind == 'tree':
+                ok_put = bool(self._mv_brush_queue_tree(int(x), int(y)))
             elif kind == 'bld':
                 ok_put = bool(self.mv_place(cell=(int(x), int(y)), quiet=True))
             else:
@@ -4691,8 +4987,14 @@ class MapViewPage(object):
         self._last_terrain_patch_info = {'n_cells': len(dirty), 'clusters': len(clusters),
                                          'ms': round(cost_ms, 1), 'mode': 'patch'}
         try:
-            self.status.set('覆盖物/树已局部刷新（%d 格 / %d 块，%.0f ms；只改内存，保存才落盘）'
-                            % (len(dirty), len(clusters), cost_ms))
+            bst0 = self._mv_brush_st if getattr(self, '_mv_brush_st', None) else None
+            if bst0 and bst0.get('on'):
+                pass                    # 手持中：下面补画 ghost 会把状态栏改成「鼠标放置中…」
+            elif time.time() < float(getattr(self, '_mv_brush_keep_status_until', 0) or 0):
+                pass                    # 刚结束手持：保留「已收回鼠标…」汇总，别被刷新提示盖掉
+            else:
+                self.status.set('覆盖物/树已局部刷新（%d 格 / %d 块，%.0f ms；只改内存，保存才落盘）'
+                                % (len(dirty), len(clusters), cost_ms))
         except Exception:
             _swallow()
         # 手持连刷中：局部刷新会重画 terr/ovl 图元并改写状态栏 ⇒ 把鼠标 ghost 补回最上层
@@ -4700,6 +5002,8 @@ class MapViewPage(object):
             bst = getattr(self, '_mv_brush_st', None) or {}
             if bst.get('on') and bst.get('cell'):
                 self._mv_brush_draw_ghost(bst['cell'])
+            if bst.get('tree_pending'):
+                self._mv_redraw_tree_pending()
         except Exception:
             _swallow()
 

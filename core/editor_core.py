@@ -10641,6 +10641,8 @@ class SaveDoc(object):
                 else:
                     raise ValueError('目标格有非矿覆盖物（#%d %s），请先删除该覆盖物' % (cur_ov, ovinfo.get('name')))
 
+            # 掩码在插入前算（新树格 +0x138 尚未置位，与插后立刻算同值）—— 避免插后缓存失效重扫
+            mask = self._terrain_occ_mask_for_type(type_key)
             cnt_pos, _g0, n_grp, stride = self._terrain_group_span(pl, tpl['off'])
             end_off = _g0 + n_grp * stride
             pl[end_off:end_off] = bytes(buf)
@@ -10651,8 +10653,8 @@ class SaveDoc(object):
             if cleared_ov:
                 self._after_overlay_edit()
 
-            # 登记格占用（重算偏移后的格起点和 gmap）
-            cells2 = self.cell_offsets()
+            # 登记格占用：插入点之后的格偏移整体 +stride（局部平移，免全档重扫 cell_offsets）
+            cells2 = {xy: (o + stride if o >= end_off else o) for xy, o in cells.items()}
             co2 = cells2[(cx, cy)]
             pl = self.plain
             # 若上面清了矿，恢复该格 Passability（矿原为 PASSABLE_CRUSH）
@@ -10660,12 +10662,10 @@ class SaveDoc(object):
                 land_modes = self._overlay_land_passable_modes(pl, cells2)
                 struct.pack_into('<i', pl, co2 + self.CELL_PASSABILITY_OFF,
                                  self._overlay_target_passability(pl, co2, -1, land_modes, self.overlay_types_save()))
-            gmap = self._cell_chain_gmap(pl)
-            gmap[new_key] = end_off
-            rp = self._cell_chain_push(pl, co2, new_key, gmap, is_building=False)
+            # 全新 key 在格占用链上头插：只需它自己的帧起点（链头已验为空），不用重建全档 gmap
+            rp = self._cell_chain_push(pl, co2, new_key, {new_key: end_off}, is_building=False)
             if not rp.get('ok'):
                 raise RuntimeError('新树挂格占用链失败：%s' % rp.get('note'))
-            mask = self._terrain_occ_mask_for_type(type_key)
             struct.pack_into('<I', pl, co2 + self.CELL_OCC_KIND_OFF,
                              struct.unpack_from('<I', pl, co2 + self.CELL_OCC_KIND_OFF)[0] | mask)
             for dx in (-1, 0, 1):
@@ -10711,6 +10711,223 @@ class SaveDoc(object):
             return {'off': end_off, 'key': new_key, 'uid': uid, 'type_ptr': type_key,
                     'type': tinfo['name'], 'x': cx, 'y': cy, 'hp': int(tinfo['hp'] if hp is None else hp),
                     'group_after': n_grp + 1, 'tables_added': len(ins_plan)}
+        except Exception:
+            self.plain = orig_plain
+            self.records = orig_records
+            self._terrobjs = None
+            self._after_overlay_edit()
+            raise
+
+    def add_terrain_objects_batch(self, type_name, points, hp=None, audit=False, register_table=True):
+        """批量新建 Terrain 对象（树/石/路牌…）—— 手持连刷专用：一次插入 N 条，只重建一次全档缓存。
+
+        `points`：`[(x, y), ...]`。逐点按与 `add_terrain_object` **完全相同**的规则校验：
+          · 地图外/无此格、该格已有地形对象、占用链非空、已有非矿覆盖物 ⇒ 该点跳过（进 `skipped`）；
+          · 该格有矿 ⇒ 自动顶掉矿（与单次一致）；
+        合法点一次插进 Terrains 向量组（244B × N），随后统一修格占用链 / 掩码 / 邻格计数 /
+        场景 UniqueID 计数器 / 全局对象登记表；任何内部错误整体回滚（`self.plain` 恢复原样）并抛异常。
+
+        与「对每个点依次调 add_terrain_object」的最终结果逐字节一致（同模板/自键/UniqueID 序列/登记表顺序）；
+        区别只是全档只读缓存（gmap / cell_offsets / 模板投票 / records 扫描）只算一次。
+        返回 `{'added': [同 add_terrain_object 的 dict, ...], 'skipped': [((x,y), 原因), ...]}`。
+        """
+        tt = self.terrain_type_table()
+        if isinstance(type_name, int):
+            type_key = type_name
+            tinfo = tt.get(type_key)
+        else:
+            type_key = self.terrain_type_key_by_name(type_name)
+            tinfo = tt.get(type_key) if type_key else None
+        if not tinfo:
+            raise ValueError('树种/地形类型 %r 不在本档 TerrainType 类型表里' % (type_name,))
+        pts = [(int(p[0]), int(p[1])) for p in points]
+        added, skipped = [], []
+        if not pts:
+            return {'added': added, 'skipped': skipped}
+
+        orig_plain = self.plain
+        orig_records = self.records
+        try:
+            pl = bytearray(orig_plain)
+            cells = self.cell_offsets()
+            tobjs = self.terrain_objects()
+            # 模板：同类型健康树优先（与单次同口径）
+            tpl = None
+            for t in tobjs:
+                if t['type_ptr'] == type_key and t.get('hp', 0) > 0 and pl[t['off'] + 224:t['off'] + 226] == b'\x00\x00':
+                    tpl = t
+                    break
+            if tpl is None:
+                for t in tobjs:
+                    if t.get('hp', 0) > 0 and pl[t['off'] + 224:t['off'] + 226] == b'\x00\x00':
+                        tpl = t
+                        break
+            if tpl is None:
+                raise RuntimeError('本档没有任何健康 Terrain 对象可作克隆骨架')
+
+            # 掩码在插入前算（与单次提前算同值）
+            mask = self._terrain_occ_mask_for_type(type_key)
+            # UniqueID / 场景计数器（与单次同公式：每棵一步 +16）
+            scen_uid_off = 532
+            cur_scen_uid = struct.unpack_from('<I', pl, scen_uid_off)[0]
+            if not (100000 <= cur_scen_uid <= 100000000):
+                cur_scen_uid = max({struct.unpack_from('<I', pl, t['off'] + 36)[0] for t in tobjs} or {1000000})
+                scen_uid_off = None
+            used_uid = set(struct.unpack_from('<I', pl, t['off'] + 36)[0] for t in tobjs)
+
+            # Terrains 向量组只定位一次（插入点恒在组尾，逐棵 +stride）
+            cnt_pos, g0, n_grp, stride = self._terrain_group_span(pl, tpl['off'])
+            end_off = g0 + n_grp * stride
+            tpl_off = tpl['off']
+
+            ots = self.overlay_types_save()
+            cleared = []                 # 被顶掉矿的格（最后统一重算 Passability）
+            tree_xy = {(t.get('x'), t.get('y')) for t in tobjs}
+            seen = set()
+            uid_now = cur_scen_uid
+            for (cx, cy) in pts:
+                if (cx, cy) in seen:
+                    skipped.append(((cx, cy), '本次已点过'))
+                    continue
+                co = cells.get((cx, cy))
+                if co is None:
+                    skipped.append(((cx, cy), '地图外或无此格 (%d,%d)' % (cx, cy)))
+                    continue
+                if (cx, cy) in tree_xy:
+                    skipped.append(((cx, cy), '该格已有地形对象（树/石头）'))
+                    continue
+                if struct.unpack_from('<I', pl, co + self.CELL_HEAD_OFF)[0] != 0:
+                    skipped.append(((cx, cy), '该格占用链非空（已有单位/建筑等对象）'))
+                    continue
+                cur_ov = struct.unpack_from('<i', pl, co + self.CELL_OVERLAY_OFF)[0]
+                cleared_ov = None
+                if cur_ov != -1:
+                    ovinfo = ots.get(cur_ov) or {}
+                    if not ovinfo.get('tiberium'):
+                        skipped.append(((cx, cy), '目标格有非矿覆盖物（#%d %s）' % (cur_ov, ovinfo.get('name'))))
+                        continue
+                    cleared_ov = ovinfo.get('name')
+                seen.add((cx, cy))
+
+                # 新自键（0x7E000001 段全文唯一，与单次同）
+                new_key = 0x7E000001
+                while pl.find(struct.pack('<I', new_key)) >= 0:
+                    new_key += 4
+                # UniqueID（与单次同：max(cur+1, 1000001)、跳过已用）
+                uid = max(uid_now + 1, 1000001)
+                while uid in used_uid or uid < 1:
+                    uid += 1
+                used_uid.add(uid)
+                if scen_uid_off is not None:
+                    uid_now = max(uid_now, uid) + 16
+
+                buf = bytearray(pl[tpl_off:tpl_off + self.TERRAIN_SIZE])
+                struct.pack_into('<I', buf, 16, new_key)
+                struct.pack_into('<I', buf, 36, uid)
+                struct.pack_into('<I', buf, self.TERRAIN_TYPE_OFF, type_key)
+                lx, ly = (cx << 8) | 0x80, (cy << 8) | 0x80
+                struct.pack_into('<i', buf, self.TERRAIN_POS_X_OFF, lx)
+                struct.pack_into('<i', buf, self.TERRAIN_POS_Y_OFF, ly)
+                struct.pack_into('<i', buf, 0xCC, ly)
+                struct.pack_into('<I', buf, self.OBJ_NEXT_OFF, 0)
+                struct.pack_into('<i', buf, self.TERRAIN_HP_OFF, int(tinfo['hp'] if hp is None else hp))
+                buf[224] = 0
+                buf[225] = 0
+
+                if cur_ov != -1:         # 顶掉矿（插入前按旧偏移写）
+                    struct.pack_into('<i', pl, co + self.CELL_OVERLAY_OFF, -1)
+                    pl[co + self.CELL_OVERLAY_DATA_OFF] = 0
+                    cleared.append((cx, cy))
+
+                pl[end_off:end_off] = bytes(buf)
+                n_grp += 1
+                struct.pack_into('<I', pl, cnt_pos, n_grp)
+
+                # 插入点之后的格偏移整体 +stride（局部平移）
+                cells = {xy: (o + stride if o >= end_off else o) for xy, o in cells.items()}
+                if tpl_off >= end_off:
+                    tpl_off += stride
+                co2 = cells[(cx, cy)]
+                tree_xy.add((cx, cy))
+
+                # 挂格占用链（全新 key、链头已验为空 ⇒ 只需它自己的帧起点）
+                rp = self._cell_chain_push(pl, co2, new_key, {new_key: end_off}, is_building=False)
+                if not rp.get('ok'):
+                    raise RuntimeError('新树挂格占用链失败：%s' % rp.get('note'))
+                struct.pack_into('<I', pl, co2 + self.CELL_OCC_KIND_OFF,
+                                 struct.unpack_from('<I', pl, co2 + self.CELL_OCC_KIND_OFF)[0] | mask)
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        if dx == 0 and dy == 0:
+                            continue
+                        nc = cells.get((cx + dx, cy + dy))
+                        if nc is not None and nc + self.CELL_ADJ_OBJ_COUNT_OFF < len(pl):
+                            p = nc + self.CELL_ADJ_OBJ_COUNT_OFF
+                            pl[p] = min(255, pl[p] + 1)
+
+                added.append({'off': end_off, 'key': new_key, 'uid': uid, 'type_ptr': type_key,
+                              'type': tinfo['name'], 'x': cx, 'y': cy,
+                              'hp': int(tinfo['hp'] if hp is None else hp),
+                              'group_after': n_grp, 'cleared_ov': cleared_ov})
+                end_off += stride
+
+            if not added:
+                return {'added': added, 'skipped': skipped}
+
+            # 场景 UniqueID 计数器回写（最后写一次，与单次逐棵推进的终值一致）
+            if scen_uid_off is not None:
+                struct.pack_into('<I', pl, scen_uid_off, uid_now)
+
+            # 被顶掉矿的格：按最终态重算 Passability（与单次相同规则）
+            if cleared:
+                land_modes = self._overlay_land_passable_modes(pl, cells)
+                for (cx, cy) in cleared:
+                    co2 = cells[(cx, cy)]
+                    struct.pack_into('<i', pl, co2 + self.CELL_PASSABILITY_OFF,
+                                     self._overlay_target_passability(pl, co2, -1, land_modes, ots))
+
+            # 全局对象登记表：先让 self.plain 指向新 pl，`_key_tables` 探测结果才基于新布局
+            self.plain = pl
+            self._terrobjs = None
+            if register_table:
+                new_keys = [a['key'] for a in added]
+                ins_plan = []
+                votes = {}
+                sample_t = tobjs[:20]
+                for st in sample_t:
+                    for tb in self._key_tables(st['key']):
+                        cp = tb['count_pos']
+                        votes.setdefault(cp, {'hit': 0, 'tb': tb})['hit'] += 1
+                good_tabs = [v['tb'] for v in votes.values()
+                             if v['hit'] >= max(1, int(0.9 * len(sample_t)))]
+                # 多表时按 count_pos 倒序插入以免偏移漂移
+                for tb in sorted(good_tabs, key=lambda x: -x['count_pos']):
+                    cpos, ent, n = tb['count_pos'], tb['first'], tb['n']
+                    if 0 <= cpos < ent and ent + 4 * n <= len(pl):
+                        ins_plan.append((ent + 4 * n, cpos, n))
+                blob = b''.join(struct.pack('<I', k) for k in new_keys)
+                for ipos, cpos, oldn in sorted(ins_plan, key=lambda t: -t[0]):
+                    pl[ipos:ipos] = blob
+                    struct.pack_into('<I', pl, cpos, oldn + len(new_keys))
+                for a in added:
+                    a['tables_added'] = len(ins_plan)
+            for a in added:
+                a.setdefault('tables_added', 0)
+
+            self.plain = pl
+            self._invalidate_if_shifted()
+            self._terrobjs = None
+            self._terrtype_table = None
+            if cleared:
+                self._after_overlay_edit()
+            self.records = self._scan_records()
+            if audit:
+                dang = self.audit_swizzle_dangling()[0]
+                newset = {a['key'] for a in added}
+                bad_new = [p for (p, v) in dang if v in newset]
+                if bad_new:
+                    raise RuntimeError('新建后存在指向新树自键的悬空 Swizzle 槽：%r' % bad_new[:5])
+            return {'added': added, 'skipped': skipped}
         except Exception:
             self.plain = orig_plain
             self.records = orig_records

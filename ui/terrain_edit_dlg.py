@@ -80,7 +80,7 @@ class TerrainOverlayPanel(ttk.Frame):
         self.lbl_tr = ttk.Label(self, text='地形对象', style=LB, font=SM)
         self.cb_tree_type = ttk.Combobox(self, width=15)
         self.btn_add_tr = ttk.Button(self, text='种树/放石', style='MvInline.TButton',
-                                     command=self.do_add_tree)
+                                     command=self.arm_tree_place)
         self.btn_del_tr = ttk.Button(self, text='删树/石', style='MvInline.TButton',
                                      command=self.do_del_tree)
         self.more_mb = ttk.Menubutton(self, text='更多 ▾', style='Ghost.TButton')
@@ -171,6 +171,7 @@ class TerrainOverlayPanel(ttk.Frame):
         m.add_command(label='🧹 全图清弹坑（行为 118）', command=self.do_clear_smudges)
         m.add_separator()
         m.add_command(label='🗑 删本格树/石', command=self.do_del_tree)
+        m.add_command(label='🌳 在选中格立即种一棵树/放一块石（不手持）', command=self.do_add_tree)
 
     # ---------------- 基础辅助 ----------------
 
@@ -487,14 +488,47 @@ class TerrainOverlayPanel(ttk.Frame):
             return
         self._after_change(sel, '已删除 %s @(%d,%d)（只改内存，可另存验证）' % (t['type'], sel[0], sel[1]))
 
+    def parse_tree_choice(self):
+        """读「地形对象」下拉框 → `(类型名, None)` 或 `(None, 错误说明)`。"""
+        self.ensure_choices()
+        doc = self._doc()
+        if doc is None:
+            return None, '请先打开一个存档。'
+        nm = (self.cb_tree_type.get() or '').strip()
+        if not nm:
+            return None, '请先在「地形对象」下拉框选好树种/石头名称。'
+        try:
+            tt = doc.terrain_type_table() or {}
+        except Exception:
+            tt = {}
+        names = {(v.get('name') or '').upper() for v in tt.values()}
+        if nm.upper() not in names:
+            return None, '树种/地形类型「%s」不在本档地形对象类型表里。' % nm
+        return nm, None
+
+    def arm_tree_place(self):
+        """「种树/放石」按钮：把当前树种粘到鼠标上（和放单位/覆盖物同款连刷），左键连续放、右键/Esc 收回。"""
+        nm, err = self.parse_tree_choice()
+        if err:
+            try:
+                self.app.status.set(err)
+            except Exception:
+                _swallow()
+            messagebox.showwarning('放置地形对象', err, parent=self)
+            return
+        try:
+            self.app.mv_arm_place('tree')
+        except Exception as e:
+            messagebox.showerror('放置失败', str(e), parent=self)
+
     def do_add_tree(self):
+        """旧行为：立即在地图当前选中格种一棵树/放一块石（「更多 ▾」里保留，不手持）。"""
         sel = self._need_cell()
         if not sel:
             return
-        self.ensure_choices()
-        nm = self.cb_tree_type.get().strip()
-        if not nm:
-            messagebox.showwarning('提示', '请从下拉框选择树种名称。', parent=self)
+        nm, err = self.parse_tree_choice()
+        if err:
+            messagebox.showwarning('不能放置', err, parent=self)
             return
         try:
             r = self._doc().add_terrain_object(nm, sel[0], sel[1])

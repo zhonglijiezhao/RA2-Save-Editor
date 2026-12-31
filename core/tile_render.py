@@ -2408,6 +2408,90 @@ def overlay_sprite_image(ctx, rx, ry, ov_type, data=0, alpha_scale=1.0):
             'w': w, 'h': h}
 
 
+def tree_sprite_image(ctx, rx, ry, type_name, alpha_scale=1.0):
+    """单棵地形对象（树/石）+ 影子 → 半透明 RGBA PNG（连刷 ghost 预览用）。
+
+    `dx, dy` 是贴图左上角相对**格菱形中心**的像素偏移（世界像素、1x，不含 zoom）；
+    画布左上角 = 格中心画布像素 + (dx*zoom, dy*zoom)。
+    与 render_true_map / patch_true_map 共用 `_build_tree_items`（同帧号 / 调色板 /
+    SpawnsTiberium 的 -16px 偏移）；影子画成半透明黑（同 entity_sprite_image 画法）。
+    """
+    if not ctx or not type_name:
+        return None
+    vfs, tdef = ctx.get('vfs'), ctx.get('tdef')
+    pal, pal_u = ctx.get('pal'), ctx.get('pal_unit')
+    if not vfs or not tdef:
+        return None
+    terrain_map = ctx.get('terrain') or {}
+    use_level = ctx.get('use_level', True)
+    lv0 = ctx.get('lv0', 0)
+    Wm, Hm = ctx.get('W') or 0, ctx.get('H') or 0
+
+    def lv_fn(x, y):
+        rec = terrain_map.get((x, y))
+        if rec is not None:
+            return int(rec[2] or 0) if use_level else 0
+        return lv0 if (Wm and Hm) else 0
+
+    rx, ry = int(rx), int(ry)
+    try:
+        items, _fb, _keys = _build_tree_items(
+            vfs, tdef, [(rx, ry, str(type_name))], lv_fn, pal, pal_u)
+    except Exception:
+        return None
+    if not items:
+        return None
+    _s, _rx, ax, ay, shp, body, shadow, tpal = items[0]
+    if not body:
+        return None
+    bx0 = ax + body['x'] - shp['w'] // 2
+    by0 = ay + body['y'] - shp['h'] // 2
+    bx1 = bx0 + int(body['w'])
+    by1 = by0 + int(body['h'])
+    if shadow:
+        sx0 = ax + shadow['x'] - shp['w'] // 2
+        sy0 = ay + shadow['y'] - shp['h'] // 2
+        bx0 = min(bx0, sx0)
+        by0 = min(by0, sy0)
+        bx1 = max(bx1, sx0 + int(shadow['w']))
+        by1 = max(by1, sy0 + int(shadow['h']))
+    bw, bh = int(bx1 - bx0), int(by1 - by0)
+    if bw <= 0 or bh <= 0 or bw > 2048 or bh > 2048:
+        return None
+    rgba = bytearray(bw * bh * 4)
+    a_body = max(0, min(255, int(round(255 * alpha_scale))))
+    a_shad = max(0, min(255, int(round(110 * alpha_scale))))
+    if shadow:
+        x0 = ax + shadow['x'] - shp['w'] // 2 - bx0
+        y0 = ay + shadow['y'] - shp['h'] // 2 - by0
+        for j, i0, i1 in _frame_mask_runs(shadow):
+            yy = y0 + j
+            if yy < 0 or yy >= bh:
+                continue
+            for col in range(max(0, i0), min(i1, bw - x0)):
+                xx = x0 + col
+                if 0 <= xx < bw:
+                    o = (yy * bw + xx) * 4
+                    if rgba[o + 3] == 0:
+                        rgba[o] = rgba[o + 1] = rgba[o + 2] = 0
+                        rgba[o + 3] = a_shad
+    x0 = ax + body['x'] - shp['w'] // 2 - bx0
+    y0 = ay + body['y'] - shp['h'] // 2 - by0
+    for j, i, rgb in _frame_runs(body, tpal):
+        yy = y0 + j
+        if yy < 0 or yy >= bh:
+            continue
+        rgb_mv = memoryview(rgb)
+        for k in range(len(rgb) // 3):
+            xx = x0 + i + k
+            if 0 <= xx < bw:
+                o = (yy * bw + xx) * 4
+                rgba[o:o + 3] = rgb_mv[k * 3:k * 3 + 3]
+                rgba[o + 3] = a_body
+    return {'png': encode_rgba_png(bw, bh, rgba), 'dx': bx0 - ax, 'dy': by0 - ay,
+            'w': bw, 'h': bh}
+
+
 # --------------------------------------------------------------------------- #
 #  局部增量补丁（2026-12-31 性能优化）：覆盖物/树单格编辑后只重烘受影响的小矩形，
 #  不再全图 render_true_map + 整图 PPM 落盘 + 全图 zoom。
