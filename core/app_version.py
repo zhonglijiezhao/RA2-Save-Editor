@@ -12,7 +12,7 @@
 """
 
 SEMVER = '2.0.1'
-BUILD = 624
+BUILD = 626
 
 # 仓库地址（界面上「GitHub ↗」点开的就是它）
 REPO = 'https://github.com/zhonglijiezhao/RA2-Save-Editor'
