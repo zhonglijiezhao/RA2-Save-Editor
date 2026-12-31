@@ -103,9 +103,8 @@ class MapViewPage(object):
                   foreground=ui_theme.T['ink_2'], wraplength=700,
                   justify='left').pack(anchor='w', pady=(4, 0))
         ttk.Label(_note,
-                  text='放置建筑：勾「触发法」= 引擎自己造（有建造动画、模型完整，悬崖 / 水面等不可建'
-                       '地形会被引擎拒绝）；不勾 = 直接落成（立即写档、可指定所属方，引擎仍会播一遍'
-                       '建造动画，读档后 1~2 秒长出来）。\n'
+                  text='放置建筑：引擎原生建造（由引擎自己造，有建造动画、模型完整，悬崖 / 水面等不可建'
+                       '地形会被引擎拒绝），读档约 1 秒生成；触发时机由「事件」下拉选择。\n'
                        '建筑 / 单位框可直接手动输入：类型 ID（如 AMCV）、中文名（如 灰熊）或英文名都能筛选；'
                        '输入后按回车选定，或点「放置 / 放单位」自动识别。括号里的名字优先取 UIName 去 ra2md.csf 查出的游戏内文本。\n'
                        '修旧楼 = 存档在 Buildup 播完前保存 ⇒ 重载后模型显示不全；'
@@ -280,7 +279,7 @@ class MapViewPage(object):
         ttk.Button(r, text='居中', width=6,
                    command=self.mv_center_sel).pack(side='left', padx=(6, 0))
 
-        # ── ③ 放置：建筑 / 单位 / 触发法（都作用于选中格）──
+        # ── ③ 放置：建筑（引擎原生建造）/ 单位（都作用于选中格）──
         _s, b3 = ui_theme.section(f, '放置', '作用于选中格')
 
         r = ttk.Frame(b3, style=SUF)
@@ -309,14 +308,9 @@ class MapViewPage(object):
                    command=self.mv_delete).pack(side='left', padx=(4, 0))
         ttk.Button(r, text='改所属方',
                    command=self.mv_set_owner).pack(side='left', padx=(4, 0))
-        # ★2026-12-26（玩家「菜单要缩小、地图显示要加大」）：触发法 / 事件 / 修旧楼 / 耗能开关
-        #   都是**低频参数**（默认不用改），原来占 2 行整 ⇒ 收进一个「放置方式 ▾」二级菜单。
-        #   菜单按钮挂在**建筑行**末尾（那行 570/628，放得下）⇒ 「放置」区少一整行。
-        #   ⚠ tk.Menu 里要用 tk.Checkbutton（ttk 的勾选在 tk.Menu 里点不动）。
-        #   ★2026-12-26（玩家「菜单右边有大片空白处 在窗口最大化时 可将二级菜单直接在右边显示出来」）：
-        #     右侧空白够宽（如最大化）时直接内联平铺所有功能项，隐藏「方式 ▾」；
-        #     窄窗口放不下时自动收回「方式 ▾」菜单（见 `_mv_reflow_actions`）。
-        self.mv_via = tk.BooleanVar(value=True)
+        # ★2026-12-31（玩家「既然放置建筑已经是触发法 那么触发法的勾就没必要存在了」）：
+        #   建筑放置固定走引擎原生建造（触发法），撤掉「触发法」勾选框；「事件」下拉保留（选触发时机）。
+        #   低频按钮收在「方式 ▾」二级菜单；窗口够宽时内联平铺、隐藏「方式 ▾」（见 `_mv_reflow_actions`）。
         self._mv_ev_var = tk.StringVar(value='流逝时间 1 秒')
         _mb3 = ttk.Menubutton(r, text='方式 ▾', style='Ghost.TButton')
         _m3 = tk.Menu(_mb3, tearoff=0)
@@ -325,8 +319,6 @@ class MapViewPage(object):
 
         inline_b = ttk.Frame(r, style=SUF)
         self._mv_mode_inline = inline_b
-        ttk.Checkbutton(inline_b, text='触发法', variable=self.mv_via,
-                        style='Surface.TCheckbutton').pack(side='left', padx=(0, 4))
         ttk.Label(inline_b, text='事件', style=MU).pack(side='left', padx=(0, 2))
         self.mv_ev = ttk.Combobox(inline_b, width=12, state='readonly',
                                   values=('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'))
@@ -350,11 +342,9 @@ class MapViewPage(object):
             _b.pack(side='left', padx=(0, 4))
             self._mv_attach_tip(_b, _tip_txt)
 
-        # 窄窗口兜底的菜单：用原生 add_checkbutton/add_radiobutton/add_command，
-        # 不再往 tk.Menu 里 pack 子控件（Windows 下原生菜单项才能稳定显示与勾选）。
-        _m3.add_checkbutton(label='⚡ 触发法（引擎自己造）', variable=self.mv_via,
-                            onvalue=True, offvalue=False)
-        _m3.add_command(label='⚡ 立即按当前方式放到选中格（不挂鼠标）', command=self.mv_place)
+        # 窄窗口兜底的菜单：用原生 add_radiobutton/add_command，
+        # 不再往 tk.Menu 里 pack 子控件（Windows 下原生菜单项才能稳定显示）。
+        _m3.add_command(label='⚡ 立即放到选中格（引擎原生建造，不挂鼠标）', command=self.mv_place)
         for _ev in ('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'):
             _m3.add_radiobutton(label='事件：' + _ev, value=_ev, variable=self._mv_ev_var)
         _m3.add_separator()
@@ -1047,24 +1037,16 @@ class MapViewPage(object):
             _swallow()
 
     def _mv_ready_text(self):
-        """一句话说明**这份档**能怎么放建筑（玩家一眼就知道哪种方式可用）。"""
+        """一句话说明**这份档**能否用引擎原生建造放建筑（建筑放置已固定走这条路）。"""
         if not self.doc:
             return ''
         try:
             trig_ok = self.doc.can_place_by_trigger()
         except Exception:
             trig_ok = False
-        try:
-            direct_ok = self.doc.can_add_placed()
-        except Exception:
-            direct_ok = False
-        if trig_ok and direct_ok:
-            return '　｜　触发法 ✅　直接落成 ✅'
-        if direct_ok:
-            return '　｜　触发法 ❌（本档没有触发对象）　直接落成 ✅'
         if trig_ok:
-            return '　｜　触发法 ✅　直接落成 ❌'
-        return '　｜　⚠ 本档没有建筑组也没有触发对象（全新开局）⇒ 两条路都不可用'
+            return '　｜　引擎原生建造 ✅'
+        return '　｜　⚠ 引擎原生建造不可用（本档没有触发/事件对象）'
 
     def mv_choose(self):
         if not self.doc:
@@ -3193,7 +3175,7 @@ class MapViewPage(object):
         ok_put = False
         try:
             if is_bld:
-                ok_put = bool(self.mv_place(cell=(int(x), int(y)), quiet=True, engine_build=True))
+                ok_put = bool(self.mv_place(cell=(int(x), int(y)), quiet=True))
             else:
                 ok_put = bool(self.mv_putunit(cell=(int(x), int(y)), quiet=True))
         except Exception as e:
@@ -4853,8 +4835,8 @@ class MapViewPage(object):
             except Exception:
                 _swallow()
             W, H = self._mv_cell_space()
-            head += ('\n（未挂地图：按存档坐标 %d×%d 画网格；放置建筑可直接用触发法，'
-                     '不依赖地图）' % (W, H))
+            head += ('\n（未挂地图：按存档坐标 %d×%d 画网格；引擎原生建造不依赖地图，可直接放置）'
+                     % (W, H))
             return head
         # 有地图：路径点（两组）/ 单位 / 该格建筑详情 + 落位判定
         # ★§SOV14：路径点**以存档为准**报（地图那份只作对照），否则改完存档点这一格

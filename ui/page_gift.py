@@ -202,7 +202,7 @@ class GiftPage(object):
         """可放置/赠送的建筑类型全集（2026-12-30 放开交集限制）：
 
         ★原写法要求 `rules 建筑 ∩ 档内 Type 对象`，个别建筑（Mod 新增、未在本局实例化
-          的类型对象）会被挡在下拉和手动输入之外；而直接落成/触发法都能处理，这里
+          的类型对象）会被挡在下拉和手动输入之外；而引擎原生建造都能处理，这里
           直接把 **rules 建筑全集 ∪ 档内实例 ∪ 签名库建筑** 全列出，保证玩家想放都能选。
         """
         inst = {b['type'] for b in (self.doc.buildings() or [])}
@@ -1310,15 +1310,15 @@ class GiftPage(object):
         #   状态栏与信息栏的「✅ 放置成功」已由上方 _mv_announce_place 设置，不再覆盖。
         return True
 
-    def mv_place(self, cell=None, quiet=False, force_direct=False, engine_build=None):
-        """地图页：放一栋建筑。cell 指定落点；quiet 静默不弹窗并返回 bool。
+    def mv_place(self, cell=None, quiet=False):
+        """地图页：放一栋建筑 —— **固定走引擎原生建造（触发法）**。cell 指定落点；quiet 静默不弹窗并返回 bool。
 
         ★2026-12-30 定案（源码 + 六联游戏实测）：直接字节克隆无论状态/动画槽怎么写
-        都会主体残缺（A1~A5 全部只画黑墩子或动画碎片），只有触发法让引擎走
+        都会主体残缺（A1~A5 全部只画黑墩子或动画碎片），只有引擎原生建造让引擎走
         Create_One_Of + ForceCreate + Grand_Opening 造出的楼模型 100% 完整。
-        因此 engine_build=True（手持「放置」默认）强制走引擎原生建造（写一次性触发，
-        persistence=0 VOLATILE，读档约 1 秒生成完整楼后触发器自毁）；force_direct=True
-        仅保留给显式实验性字节直写。"""
+        ★2026-12-31（玩家「既然放置建筑已经是触发法 那么触发法的勾就没必要存在了」）：
+        UI 撤掉「触发法」勾选框，建筑放置不再保留字节直写分支 —— 一律写一次性触发
+        （persistence=0 VOLATILE，读档约 1 秒生成完整楼后触发器自毁）。"""
         self._last_place_warnings = []
         if not self.doc:
             if not quiet:
@@ -1341,184 +1341,50 @@ class GiftPage(object):
             messagebox.showerror('失败', '格子 (%d,%d) 超出坐标范围（0..%d / 0..%d）'
                                  % (sel[0], sel[1], lim[0] - 1, lim[1] - 1))
             return False
-        if force_direct:
-            via = False
-        elif engine_build:
-            via = True
-        else:
-            via = bool(getattr(self, 'mv_via', None) and self.mv_via.get())
-        # ---- 先判可用性：不可用时说清原因，并且在另一条路可用时直接问要不要换 ----
-        if via:
-            ok, why, _diag = self.doc.trigger_readiness()
-            other_ok, _ = self.doc.add_placed_readiness(tname)
-            other_name = '直接落成'
-        else:
-            ok, why = self.doc.add_placed_readiness(tname)
-            other_ok, _, _ = self.doc.trigger_readiness()
-            other_name = '⚡ 触发法'
-        # ★2026-12-30（玩家「好多建筑不能放置」）：直接落成因跨类型无签名/无同类骨架等
-        #   不可用时，手持/静默模式自动切换为「引擎原生建造（触发法）」——引擎读档自己造楼，
-        #   任何 rules 里的类型都能造且模型 100% 完整，绝不让玩家卡在「无法放置」。
-        if not ok and not via and (force_direct or quiet):
-            tok, _twhy, _td = self.doc.trigger_readiness()
-            if tok:
-                via = True
-                self._fallback_trigger = True
-                ok = True
+        ok, why, _diag = self.doc.trigger_readiness()
         if not ok:
             if quiet:
                 self._gift_log('[建筑放置不可用(静默)] %s: %s' % (tname, why))
                 return False
             self.status.set('无法放置')
-            tip = ('%s 不可用：\n\n%s\n\n' % ('⚡ 触发法' if via else '直接落成', why))
-            if other_ok:
-                tip += '要不要改用「%s」？（%s）' % (
-                    other_name,
-                    '引擎自己造，有建造动画；但这份档里没有触发机制'
-                    if not via else '立刻写进档案，但没有建造动画')
-                if messagebox.askyesno('换一种方式？', tip):
-                    via = not via
-                    try:
-                        self.mv_via.set(via)
-                    except Exception:
-                        _swallow()
-                else:
-                    return False
-            else:
-                messagebox.showerror(
-                    '这份存档放不了建筑',
-                    tip + '两条路都不可用 —— 这通常是**全新开局的干净档**：\n'
-                          '· 一栋建筑都没有 ⇒ 没有建筑组可克隆；\n'
-                          '· 一个触发/事件对象都没有 ⇒ 也写不了触发。\n\n'
-                          '最快的办法：进游戏里随便盖一栋建筑（或让地图带一个触发器）存一次档，\n'
-                          '再拿那份档来加建筑。')
-                return False
-        if via:
-            _pend = st.setdefault('bld_pending_cells', {})
-            if (int(sel[0]), int(sel[1])) in _pend:
-                # 同一格在本次会话已安排过引擎原生建造：避免重复写触发（画布预览模型即该格的标记）
-                if not quiet:
-                    self.status.set('该格 (%d,%d) 已安排建造 %s（读档后生成），未重复写入' % (
-                        int(sel[0]), int(sel[1]), _pend[(int(sel[0]), int(sel[1]))]))
-                return False
+            messagebox.showerror(
+                '这份存档放不了建筑',
+                '引擎原生建造不可用：\n\n%s\n\n'
+                '这通常是**全新开局的干净档**：一个触发/事件对象都没有 ⇒ 写不了建造触发。\n\n'
+                '最快的办法：进游戏里随便盖一栋建筑（或让地图带一个触发器）存一次档，\n'
+                '再拿那份档来加建筑。' % why)
+            return False
+        _pend = st.setdefault('bld_pending_cells', {})
+        if (int(sel[0]), int(sel[1])) in _pend:
+            # 同一格在本次会话已安排过引擎原生建造：避免重复写触发（画布预览模型即该格的标记）
+            if not quiet:
+                self.status.set('该格 (%d,%d) 已安排建造 %s（读档后生成），未重复写入' % (
+                    int(sel[0]), int(sel[1]), _pend[(int(sel[0]), int(sel[1]))]))
+            return False
         self.status.set('正在放置 %s @(%d,%d)…' % (tname, sel[0], sel[1]))
         self.update_idletasks()
         house = self._picked_house('mv_house')
         try:
-            if via:
-                _ev = {'流逝时间 1 秒': (13, 1), '任何事件(立即)': (8, 0),
-                       '流逝时间 5 秒': (13, 5)}.get(self.mv_ev.get(), (13, 1))
-                info = self.doc.place_building_by_trigger(tname, sel[0], sel[1], house=house,
-                                                          ev_type=_ev[0], ev_arg=_ev[1],
-                                                          persistence=0)
-                st.setdefault('bld_pending_cells', {})[(int(sel[0]), int(sel[1]))] = tname
-            else:
-                # ★2026-12-30：改用 'complete'（健康 done 状态 + 按原生补齐多槽动画对象），
-                #   替代原 'fresh'（534=1/6E4=0 在工具自身判据里就是 stuck 残缺态）。
-                info = self.doc.add_placed_building(tname, sel[0], sel[1], house=house,
-                                                    require_free=True,
-                                                    comp_mode='zero', new_state=False,
-                                                    buildup='complete')
+            _ev = {'流逝时间 1 秒': (13, 1), '任何事件(立即)': (8, 0),
+                   '流逝时间 5 秒': (13, 5)}.get(self.mv_ev.get(), (13, 1))
+            info = self.doc.place_building_by_trigger(tname, sel[0], sel[1], house=house,
+                                                      ev_type=_ev[0], ev_arg=_ev[1],
+                                                      persistence=0)
+            st.setdefault('bld_pending_cells', {})[(int(sel[0]), int(sel[1]))] = tname
         except Exception as e:
-            # 直接落成中途失败（非「格子被占」）时，手持/静默模式也自动回退引擎原生建造
-            _msg_e = str(e)
-            if (not via) and (force_direct or quiet) and ('已经有东西占着' not in _msg_e):
-                try:
-                    info = self.doc.place_building_by_trigger(tname, sel[0], sel[1], house=house)
-                    via = True
-                    self._fallback_trigger = True
-                except Exception as _te:
-                    if quiet:
-                        self._gift_log('[建筑放置失败(静默)] %s @(%d,%d): %s' % (tname, sel[0], sel[1], _te))
-                        return False
-                    self.status.set('放置失败')
-                    messagebox.showerror('放置失败', '%s\n（自动转引擎原生建造也失败：%s）' % (_msg_e, _te))
-                    return False
-            else:
-                if quiet:
-                    self._gift_log('[建筑放置失败(静默)] %s @(%d,%d): %s' % (tname, sel[0], sel[1], e))
-                    return False
-                self.status.set('放置失败')
-                messagebox.showerror('放置失败', str(e))
-                return False
-        if not force_direct and not quiet:
-            try:
-                self.mv_via.set(via)          # 分支可能被上面的"换一种方式"改过
-            except Exception:
-                _swallow()
-        if via:
-            # 触发法：引擎读档后才造，建筑列表里暂时没有它 ⇒ 不要重绘建筑层
-            _wd = info.get('warnings') or []
-            _evname = {'(13, 1)': '流逝时间 1 秒', '(13, 5)': '流逝时间 5 秒',
-                       '(8, 0)': '任何事件'}.get(str((info.get('ev_type'), info.get('ev_arg'))),
-                                                '流逝时间')
-            self._gift_log('[引擎原生建造] %s @(%d,%d) 路径点 %s：%s'
-                           % (tname, sel[0], sel[1], info.get('waypoint'), info))
-            self._mv_invalidate_entities_cache(bld=False)
-            self._fallback_trigger = False
-            # 画布上贴出外观预览模型（不盖大字牌），让玩家实时看到放了什么、放在哪
-            _bspr = False
-            try:
-                _bspr = bool(self._mv_show_placed_sprite(
-                    int(sel[0]), int(sel[1]), tname, house=house or '',
-                    facing=0, kind='building'))
-            except Exception:
-                _bspr = False
-            # 连刷模式下也画一个细橙色圆环标记「这格已排定、进游戏读档后生成」，方便连放不重复点同一格
             if quiet:
-                try:
-                    c = self.mv_canvas
-                    px, py = self._mv_placed_px(int(sel[0]), int(sel[1]))
-                    r = 12
-                    c.create_oval(px - r, py - r, px + r, py + r, outline='#FFB300', width=2,
-                                  tags=('placed_mark',))
-                    c.tag_raise('placed_mark')
-                except Exception:
-                    _swallow()
-            _head = '已安排引擎原生建造：%s @ (%d,%d)（读档约 1 秒生成完整楼）' % (
-                tname, int(sel[0]), int(sel[1]))
-            self._mv_announce_place(
-                int(sel[0]), int(sel[1]), _head,
-                detail=('已由游戏引擎负责原生造楼（模型完整、不会无头/缺件）。地图上的模型是**外观预览**，'
-                        '进游戏读档约 1 秒后真正建出；请点左上角「原地保存」或「另存为…」落盘后查看。'
-                        '占用格/悬崖/水面会被引擎自动跳过。%s'
-                        % (('\n⚠ ' + '；'.join(_wd)) if _wd else '')),
-                label=tname, kind='pending', sprite_ok=_bspr,
-                from_brush=quiet)
-            return True
-        # ★修复：原来只清了 gdata，漏清 bdata（_mv_blds 缓存）⇒ 真图下新建筑贴图不刷新
-        self._mv_invalidate_entities_cache(bld=True)
-        _tips = []
-        if info.get('house_name'):
-            _tips.append('所属方 %s' % info['house_name'])
-        # ★P4 提示（2026-10-17）：两条实测结论必须让玩家看到，否则容易误判成"功能坏了"
-        # ★§188：直接落成会播一遍建造动画（T16 实测），提示说清"读档后等 1~2 秒"。
-        _tips.append('读档后会播一遍建造动画（1~2 秒）再显示完成图，模型/炮塔完整')
-        # ★★★★★ 2026-10-23 §197：**跨类型放置**（本档没有该类型）—— 玩家已在 SAVE0029
-        #   大档实测：GAAIRC 在 (20,179) 放下去**显示完整、能选中、能被打**，
-        #   与旁边同类型克隆的 GAROBO / GATECH 表现一致 ⇒ 可用。
-        if info.get('cross'):
-            _tips.append('ℹ 跨类型：本档原本没有「%s」，用别的建筑当骨架 + 套它的类型签名'
-                         '造出来的（已实测显示/选中/受击都正常）。仍建议先进游戏确认一眼'
-                         '—— 若出现异常，换一栋更大的同类骨架或改用「⚡ 触发法」' % tname)
-        # ★★2026-10-23 §197：**地形**。工具只看"格子有没有被占"，**判断不了自制地形 /
-        #   悬崖 / 水面**；玩家实测 (20,184) 就是自制地形 ⇒ 建筑放上去在游戏里不可交互
-        #   （看起来像"能显示但不能被攻击"）。所以要提醒一句。
-        _tips.append('若进游戏发现新楼"能看见但不能选中/打不掉"，先怀疑**地形**'
-                     '（自制地形、悬崖、水面都不行），换个平地重试')
-        # ★§188：本档若还留着"会自己建建筑"的触发（以前用触发法加楼留下的），
-        #   读档时它们会额外刷建筑 —— 做对照实验时必须先知道这件事。
-        try:
-            _pb = self.doc.pending_build_triggers()
-        except Exception:
-            _pb = []
-        if _pb:
-            _tips.append('⚠ 本档还有 %d 条「将建筑建于」触发（%s）——读档时会额外刷建筑，'
-                         '对照实验前请先在「触发」页禁用它们'
-                         % (len(_pb), '、'.join(n for _s, n in _pb[:4])))
-        if '未写它的建筑清单' in (info.get('note') or ''):
-            _tips.append('该阵营本档还没建筑 ⇒ 它的建筑清单没写，引擎可能把耗电算到玩家头上')
-        self._gift_log('[直接放好] %s @(%d,%d)：%s' % (tname, sel[0], sel[1], info))
+                self._gift_log('[建筑放置失败(静默)] %s @(%d,%d): %s' % (tname, sel[0], sel[1], e))
+                return False
+            self.status.set('放置失败')
+            messagebox.showerror('放置失败', str(e))
+            return False
+        # 引擎读档后才造，建筑列表里暂时没有它 ⇒ 不要重绘建筑层
+        _wd = info.get('warnings') or []
+        self._gift_log('[引擎原生建造] %s @(%d,%d) 路径点 %s：%s'
+                       % (tname, sel[0], sel[1], info.get('waypoint'), info))
+        self._mv_invalidate_entities_cache(bld=False)
+        self._fallback_trigger = False
+        # 画布上贴出外观预览模型（不盖大字牌），让玩家实时看到放了什么、放在哪
         _bspr = False
         try:
             _bspr = bool(self._mv_show_placed_sprite(
@@ -1526,15 +1392,26 @@ class GiftPage(object):
                 facing=0, kind='building'))
         except Exception:
             _bspr = False
+        # 连刷模式下也画一个细橙色圆环标记「这格已排定、进游戏读档后生成」，方便连放不重复点同一格
+        if quiet:
+            try:
+                c = self.mv_canvas
+                px, py = self._mv_placed_px(int(sel[0]), int(sel[1]))
+                r = 12
+                c.create_oval(px - r, py - r, px + r, py + r, outline='#FFB300', width=2,
+                              tags=('placed_mark',))
+                c.tag_raise('placed_mark')
+            except Exception:
+                _swallow()
+        _head = '已安排引擎原生建造：%s @ (%d,%d)（读档约 1 秒生成完整楼）' % (
+            tname, int(sel[0]), int(sel[1]))
         self._mv_announce_place(
-            int(sel[0]), int(sel[1]),
-            '放置成功：建筑 %s @ (%d,%d)（所属方 %s）'
-            % (tname, int(sel[0]), int(sel[1]), info.get('house_name') or house or '?'),
-            detail=('已在地图上贴出真建筑模型，可继续放置。' if _bspr else
-                    '已在地图上实时标出（绿圈处），可继续放置。')
-                   + '修改在内存中（未落盘），完成后点左上角「原地保存」或「另存为…」落盘。\n'
-                   + '\n'.join('· ' + _t for _t in _tips[:4]),
-            label=tname, kind='bld', sprite_ok=_bspr,
+            int(sel[0]), int(sel[1]), _head,
+            detail=('已由游戏引擎负责原生造楼（模型完整、不会无头/缺件）。地图上的模型是**外观预览**，'
+                    '进游戏读档约 1 秒后真正建出；请点左上角「原地保存」或「另存为…」落盘后查看。'
+                    '占用格/悬崖/水面会被引擎自动跳过。%s'
+                    % (('\n⚠ ' + '；'.join(_wd)) if _wd else '')),
+            label=tname, kind='pending', sprite_ok=_bspr,
             from_brush=quiet)
         return True
 
@@ -1771,7 +1648,7 @@ class GiftPage(object):
             '「查卡楼」已下线',
             '这个功能基于的"建造动画字段"经源码审核确认是错位命名（把 StageClass.Rate /\n'
             'UpdateTimer 内部字段当成帧号/相位），它的"修复"建议不可靠。\n\n'
-            '若某栋楼模型残缺：用「放置 → ⚡ 触发法」让引擎原生重建一栋（行为 125：\n'
+            '若某栋楼模型残缺：用「建筑 → 放置」让引擎原生重建一栋（行为 125：\n'
             'ForceCreate + Grand_Opening，模型/动画完全由引擎生成），再删掉旧楼。')
         return
         if not self.doc:
@@ -1913,7 +1790,7 @@ class GiftPage(object):
             '「修完成态」已下线',
             '这个功能的旧配方经源码审核确认改的是任务/计时器内部字段（不是"帧号/相位"），\n'
             '修不了模型残缺（p593 六联对照实验已证）。\n\n'
-            '正确做法：用「建筑 → ⚡ 触发法」让引擎原生重建一栋（行为 125：\n'
+            '正确做法：用「建筑 → 放置」让引擎原生重建一栋（行为 125：\n'
             'ForceCreate + Grand_Opening，模型/动画/账本完整），再把旧楼删掉。')
         return
         if not self.doc:
@@ -1992,9 +1869,8 @@ class GiftPage(object):
             messagebox.showwarning('提示', '请先打开一个存档')
             return
         st = getattr(self, 'mv_state', None)
-        _via = bool(getattr(self, 'mv_via', None) and self.mv_via.get())
-        if not st or (not st.get('ok') and not (_via and self.doc)):
-            messagebox.showwarning('提示', '请先选择并匹配地图（或勾选「触发法」—— 触发法不需要地图）')
+        if not st or (not st.get('ok') and not self.doc):
+            messagebox.showwarning('提示', '请先打开存档（未挂地图时请先在坐标网格里点选格子）')
             return
         sel = st.get('sel')
         if not sel:
