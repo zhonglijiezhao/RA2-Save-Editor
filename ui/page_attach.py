@@ -275,7 +275,7 @@ class AttachPage(object):
             try:
                 delattr(self, '_attach_keep_sel')
             except Exception:
-                pass
+                _swallow()
         self.tma.delete(*self.tma.get_children())
         n = 0
         for iid, vals in (getattr(self, '_attach_rows', None) or []):

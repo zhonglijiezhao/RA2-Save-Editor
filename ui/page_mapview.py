@@ -2315,13 +2315,13 @@ class MapViewPage(object):
             if t:
                 out += '　地形对象：%s（HP %s）' % (t.get('type'), t.get('hp'))
         except Exception:
-            pass
+            _swallow()
         try:
             sm = self.doc.smudge_at_save(x, y) if self.doc else None
             if sm:
                 out += '　弹坑：%s（%d×%d）' % (sm['name'], sm['w'], sm['h'])
         except Exception:
-            pass
+            _swallow()
         return out
 
     def _mv_draw_terrain(self, c):

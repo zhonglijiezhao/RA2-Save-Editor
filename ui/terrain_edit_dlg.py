@@ -98,7 +98,7 @@ class TerrainOverlayPanel(ttk.Frame):
         try:
             self.app._mv_attach_tip(self.more_mb, '弹坑 / 矿密度 / 替换等更多覆盖物与树石操作')
         except Exception:
-            pass
+            _swallow()
 
     # ---------------- 单行自适应档位 ----------------
 
@@ -383,7 +383,7 @@ class TerrainOverlayPanel(ttk.Frame):
                 else:
                     chosen = s.split()[0]
             except Exception:
-                pass
+                _swallow()
         if chosen is None:
             messagebox.showwarning('类型无效', '请从下拉框选择一个覆盖物类型。', parent=self)
             return
@@ -392,7 +392,7 @@ class TerrainOverlayPanel(ttk.Frame):
             if self.var_density.get().strip():
                 density = int(self.var_density.get())
         except Exception:
-            pass
+            _swallow()
         doc = self._doc()
         try:
             r = doc.add_overlay(sel[0], sel[1], chosen, data=density,

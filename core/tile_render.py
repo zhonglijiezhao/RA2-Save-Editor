@@ -1224,7 +1224,7 @@ def ramp_for_rgb(rules, rgb):
             h, s, v = [int(x.strip()) for x in str(raw).split(',')[:3]]
             return _ramp_from_hsv(h, s, v)
         except (TypeError, ValueError):
-            pass
+            _swallow()
     try:
         r, g, b = int(rgb[0]) / 255.0, int(rgb[1]) / 255.0, int(rgb[2]) / 255.0
     except (TypeError, ValueError, IndexError):
