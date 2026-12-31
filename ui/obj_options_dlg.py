@@ -273,6 +273,7 @@ class ObjectOptionsDialog(tk.Toplevel):
             mv_st = getattr(self.app, 'mv_state', None)
             if mv_st is not None:
                 mv_st['blds'] = self.doc.buildings()
+                mv_st['udata'] = None     # 朝向/所属方改动后单位缓存一并作废
                 if getattr(self.app, 'mv_canvas', None) is not None and (mv_st.get('ok') or mv_st.get('sel')):
                     self.app.mv_render()
                 if mv_st.get('sel') and hasattr(self.app, '_mv_power_refresh'):

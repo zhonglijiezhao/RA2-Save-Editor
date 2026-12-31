@@ -1136,11 +1136,23 @@ def _hsv_to_rgb_gamemd(h, s, v):
     return (v, t, p)
 
 
+def _ramp_from_hsv(h, s, v):
+    """HSV → 16 级阵营色 ramp（gamemd 原版系数，供 house_color_ramp / ramp_for_rgb 共用）。"""
+    out = []
+    for i in range(16):
+        ms = int(_f32_of_bits(_SATURATION_FACTOR_BITS[i]) * s)   # trunc toward 0
+        mv = int(_f32_of_bits(_VALUE_FACTOR_BITS[i]) * v)
+        out.append(_hsv_to_rgb_gamemd(h, min(255, ms), min(255, mv)))
+    return out
+
+
 def house_color_ramp(rules, house):
     """所属方名（'Americans' / 'Neutral' …）→ 16 级阵营色 `[(r,g,b)]*16`（无则 None）。
 
     `rules` 是 `_vfs_ini(vfs, 'rulesmd.ini')` 的结果。索引 16+i 用 ramp[i]：
     i=0 最亮（原版 idx16=(252,0,0) 位），i=15 最暗（idx31=(32,0,0) 位）。
+    注意：这里查的是 rulesmd `[<House>] Color=` **静态默认色**（如 YuriCountry→DarkRed），
+    与存档本局实际分配的颜色可能不同；有存档 RGB 时优先用 `ramp_for_rgb`。
     """
     hs = str(house or '').strip().lower()
     if not hs:
@@ -1160,13 +1172,65 @@ def house_color_ramp(rules, house):
         return None
     if len(hsv) != 3:
         return None
-    h, s, v = hsv
-    out = []
-    for i in range(16):
-        ms = int(_f32_of_bits(_SATURATION_FACTOR_BITS[i]) * s)   # trunc toward 0
-        mv = int(_f32_of_bits(_VALUE_FACTOR_BITS[i]) * v)
-        out.append(_hsv_to_rgb_gamemd(h, min(255, ms), min(255, mv)))
-    return out
+    return _ramp_from_hsv(*hsv)
+
+
+def _hsv_ref_rgbs(h, s, v):
+    """同一 HSV 的两种参考 RGB（标准 float 转换 + gamemd 6 扇区整数转换）。"""
+    import colorsys
+    r, g, b = colorsys.hsv_to_rgb(h / 255.0, s / 255.0, v / 255.0)
+    rgb_std = (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
+    return (rgb_std, _hsv_to_rgb_gamemd(h, s, v))
+
+
+def match_color_name(rules, rgb):
+    """把存档读到的所属方 RGB 匹配回 `rulesmd [Colors]` 的标准颜色名（小写）。
+
+    实测（2026-12-31 SAVE057D）：用主色 RGB 对两种参考 RGB 取最小距离，尤里 (152,72,184)
+    精确命中 `purple`（不会误落 purple2/purple3），苏俄命中 `darkred`，中立命中 `grey`。
+    匹配不到返回 None。
+    """
+    if not rgb or len(rgb) < 3:
+        return None
+    r0, g0, b0 = int(rgb[0]), int(rgb[1]), int(rgb[2])
+    if r0 == 0 and g0 == 0 and b0 == 0:
+        return None
+    best_name, best_d = None, None
+    for name, raw in ((rules or {}).get('colors') or {}).items():
+        try:
+            h, s, v = [int(x.strip()) for x in str(raw).split(',')[:3]]
+        except (TypeError, ValueError):
+            continue
+        if len((h, s, v)) != 3:
+            continue
+        for rr, gg, bb in _hsv_ref_rgbs(h, s, v):
+            d = (r0 - rr) ** 2 + (g0 - gg) ** 2 + (b0 - bb) ** 2
+            if best_d is None or d < best_d:
+                best_d, best_name = d, str(name).strip().lower()
+    return best_name
+
+
+def ramp_for_rgb(rules, rgb):
+    """存档里的所属方实际 RGB → 16 级阵营色 ramp（优先复用 `[Colors]` 标准色的原版梯度）。
+
+    命中 `[Colors]` 颜色名时直接用该颜色的 HSV 走 gamemd 16 级公式，保证色盘明暗曲线
+    与游戏一致；`[Colors]` 为空时退回用 RGB 自身转 HSV 生成。
+    """
+    import colorsys
+    cname = match_color_name(rules, rgb)
+    if cname:
+        raw = ((rules or {}).get('colors') or {}).get(cname)
+        try:
+            h, s, v = [int(x.strip()) for x in str(raw).split(',')[:3]]
+            return _ramp_from_hsv(h, s, v)
+        except (TypeError, ValueError):
+            pass
+    try:
+        r, g, b = int(rgb[0]) / 255.0, int(rgb[1]) / 255.0, int(rgb[2]) / 255.0
+    except (TypeError, ValueError, IndexError):
+        return None
+    hh, ss, vv = colorsys.rgb_to_hsv(r, g, b)
+    return _ramp_from_hsv(int(round(hh * 255)), int(round(ss * 255)), int(round(vv * 255)))
 
 
 def remap_pal(pal, ramp):
@@ -1448,7 +1512,8 @@ def _terrain_registry(vfs):
 
 
 def collect_entity_items(vfs, tdef, mp, units=None, buildings=None, pal_unit=None,
-                         terrain=None, lv0=0, use_level=True, decl_size=(0, 0), tick=None):
+                         terrain=None, lv0=0, use_level=True, decl_size=(0, 0), tick=None,
+                         house_colors=None):
     """收集单位/建筑的绘制图层 → (ent_items, unit_fallback, bld_fallback, counters)。
 
     从 render_true_map 原样提取（2026-12-30）：全量渲染与「放置后增量贴单件」共用
@@ -1482,11 +1547,18 @@ def collect_entity_items(vfs, tdef, mp, units=None, buildings=None, pal_unit=Non
     rules_e = _vfs_ini(vfs, 'rulesmd.ini')
     pal_house_cache = {}
 
+    hc_map = {str(k or '').strip().lower(): v for k, v in (house_colors or {}).items()}
+
     def _pal_of(house):
         key = str(house or '').strip().lower()
         if key in pal_house_cache:
             return pal_house_cache[key]
-        ramp = house_color_ramp(rules_e, key)
+        # ★2026-12-31：优先用存档里该 House 的实际颜色（尤里本局 Purple 而非 rulesmd 默认 DarkRed）
+        ramp = None
+        if key and hc_map.get(key):
+            ramp = ramp_for_rgb(rules_e, hc_map[key])
+        if not ramp:
+            ramp = house_color_ramp(rules_e, key)
         p = remap_pal(pal_unit, ramp) if ramp else pal_unit
         pal_house_cache[key] = p
         return p
@@ -1771,7 +1843,7 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
                     mp=None, use_level=True, overlays=None, terrain_objs=None,
                     draw_overlays=True, draw_trees=True,
                     units=None, buildings=None, draw_entities=True, yield_cb=None,
-                    extra_dirs=None):
+                    extra_dirs=None, house_colors=None):
     """真实 TMP 底图 → (w, h, bytearray RGB, meta)。
 
     `mp` 取 `map_render.parse_map` 的结果（IsoMapPack5 原始 (x,y) 等距坐标）。
@@ -2030,7 +2102,8 @@ def render_true_map(game_dir, map_path, vfs=None, scale=1, bg=(12, 12, 12),
         (ent_items, unit_fallback, bld_fallback,
          (n_units, n_blds, n_baux, n_btur_vxl)) = collect_entity_items(
             vfs, tdef, mp, units=units, buildings=buildings, pal_unit=pal_unit,
-            terrain=terrain, lv0=lv0, use_level=use_level, decl_size=(W, H), tick=_tick)
+            terrain=terrain, lv0=lv0, use_level=use_level, decl_size=(W, H), tick=_tick,
+            house_colors=house_colors)
 
     def _rect_of(x0, y0, fr):
         return (x0, y0, x0 + fr['w'], y0 + fr['h'])
@@ -2152,7 +2225,8 @@ def encode_rgba_png(w, h, rgba):
 
 
 def entity_sprite_image(vfs, tdef, mp, row, kind='unit', terrain=None, lv0=0,
-                        use_level=True, decl_size=(0, 0), alpha_scale=1.0):
+                        use_level=True, decl_size=(0, 0), alpha_scale=1.0,
+                        house_colors=None):
     """单个单位/建筑 → {'png', 'x0', 'y0', 'ax', 'ay', 'w', 'h'} 或 None。
 
     `x0, y0` 是贴图左上角在 render_true_map 世界像素坐标系中的位置（与 meta['offset']
@@ -2172,11 +2246,13 @@ def entity_sprite_image(vfs, tdef, mp, row, kind='unit', terrain=None, lv0=0,
     if kind == 'building':
         items, fb, _bf, _c = collect_entity_items(
             vfs, tdef, mp, units=None, buildings=[row], terrain=terrain,
-            lv0=lv0, use_level=use_level, decl_size=decl_size, pal_unit=pal_unit)
+            lv0=lv0, use_level=use_level, decl_size=decl_size, pal_unit=pal_unit,
+            house_colors=house_colors)
     else:
         items, _uf, _bf, _c = collect_entity_items(
             vfs, tdef, mp, units=[row], buildings=None, terrain=terrain,
-            lv0=lv0, use_level=use_level, decl_size=decl_size, pal_unit=pal_unit)
+            lv0=lv0, use_level=use_level, decl_size=decl_size, pal_unit=pal_unit,
+            house_colors=house_colors)
     if not items:
         return None
     rx0, ry0 = int(row.get('x') or 0), int(row.get('y') or 0)

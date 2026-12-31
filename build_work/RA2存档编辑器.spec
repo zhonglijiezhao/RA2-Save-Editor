@@ -78,7 +78,9 @@ a = Analysis(
                    #   ui/trigger_ve 与 vera_trigger.add_action 里都是函数内 import。
                    'errormsg',
                    # ★2026-12-27：地编式「建筑/单位选项」窗口与核心模块（页签内函数内 import）
-                   'obj_options', 'ui.obj_options_dlg'],  # ★2026-11-06 坏档人话提示（ui/page_search 顶部 import；
+                   'obj_options', 'ui.obj_options_dlg',
+                   # ★2026-12-31：覆盖物/弹坑/树石编辑小窗（page_mapview 内函数内 import）
+                   'ui.terrain_edit_dlg'],  # ★2026-11-06 坏档人话提示（ui/page_search 顶部 import；
                                  #   现在静态可被追到，列出防以后改成函数内 import 时被裁掉）
     hookspath=[],
     hooksconfig={},

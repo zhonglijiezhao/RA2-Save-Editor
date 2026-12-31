@@ -560,6 +560,38 @@
    "src": "平地三V3.SAV",
    "votes": 20
   },
+  "SLAV": {
+   "class": "infantry",
+   "comp_guid": "4427584a3998d111b70900a024ddafd1",
+   "comp_size": 81,
+   "loco": "Walk",
+   "params": {
+    "0x270": 0,
+    "0x51C": 28
+   },
+   "size": 1812,
+   "src": "SAVE01BE.SAV",
+   "votes": 5
+  },
+  "SMIN": {
+   "class": "vehicle",
+   "comp_guid": "4127584a3998d111b70900a024ddafd1",
+   "comp_size": 133,
+   "loco": "Drive",
+   "params": {
+    "0x270": 0,
+    "0x51C": 28,
+    "0x940": 0,
+    "0x944": 1,
+    "0x948": 8265516,
+    "0x94C": 0,
+    "0x954": 0,
+    "0x958": 0
+   },
+   "size": 2316,
+   "src": "SAVE01BE.SAV",
+   "votes": 1
+  },
   "SNIPE": {
    "class": "infantry",
    "comp_guid": "4427584a3998d111b70900a024ddafd1",

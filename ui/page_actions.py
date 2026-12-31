@@ -28,6 +28,7 @@ for _p in (_ROOT, os.path.join(_ROOT, 'core')):
 from editor_core import ACTION_TYPES, action_keys
 from editor_core import action_name
 from editor_core import action_note
+from editor_core import ACTION_RECT_TYPES, ACTION_TEXT_TYPES
 from ui.msg import filedialog
 from ui import tree_fit
 from ui.msg import messagebox
@@ -254,7 +255,14 @@ class ActionsPage(object):
         def upd(*_a):
             k = keys[cb.current()]
             pt = ACTION_TYPES[k][1]
-            if pt == 0:
+            if k in ACTION_RECT_TYPES:
+                # ★2026-12-30：行为 40 的 4 个矩形参数（左/上/宽/高）在这里改不了全
+                txt = ('⚠ 行为 40「调整玩家视野大小」有 4 个矩形参数（左/上/宽/高）—— '
+                       '请到「触发」页的触发编辑器里改（本窗口只能改 X）。')
+            elif k in ACTION_TEXT_TYPES:
+                txt = ('⚠ 行为 11/103 的参数是 CSF 文本标签（不是数字）—— '
+                       '请到「触发」页的触发编辑器里改。')
+            elif pt == 0:
                 txt = '该行为没有参数（参数会被忽略）。'
             elif pt == 2:
                 txt = ('所属方型 —— 0美国 1韩国 2法国 3德国 4英国 5利比亚\n'
@@ -270,13 +278,22 @@ class ActionsPage(object):
         upd()
 
         def ok():
+            _k = keys[cb.current()]
+            if _k in ACTION_RECT_TYPES or _k in ACTION_TEXT_TYPES:
+                messagebox.showinfo(
+                    '请在触发编辑器里改',
+                    ('行为 %d 的参数不只一个整数（%s）—— 请到「触发」页打开触发编辑器修改，'
+                     '那里能改完整参数。' % (_k, '视野矩形 左/上/宽/高' if _k in ACTION_RECT_TYPES
+                                            else 'CSF 文本标签')),
+                    parent=dlg)
+                return
             try:
                 v = int(avar.get().strip() or '0')
             except ValueError:
                 messagebox.showwarning('提示', '参数必须是整数', parent=dlg)
                 return
             try:
-                self.doc.set_action(ac, atype=keys[cb.current()], arg=v)
+                self.doc.set_action(ac, atype=_k, arg=v)
             except Exception as e:
                 messagebox.showerror('出错', str(e), parent=dlg)
                 return

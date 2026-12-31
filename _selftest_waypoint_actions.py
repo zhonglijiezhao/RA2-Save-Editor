@@ -45,7 +45,9 @@ print('== A. 清单本身 ==')
 #   `EffectLocation`（this+68 ⇒ 帧 +0x58）补入 8/42/43/58/88/89/90/94/96/99/102/116；
 #   编辑器侧对它们同样是「显示可填路径点框、允许留空写 0」的宽松处理。
 WANT = (8, 41, 42, 43, 48, 55, 58, 80, 88, 89, 90, 94, 95, 96,
-        99, 102, 107, 108, 109, 112, 116, 125, 128)
+        99, 102, 107, 108, 109, 112, 116, 125, 128,
+        # ★2026-12-30 源码核实 EffectLocation：135 超武首选目标 / 137 基地中心 / 140 防御目标
+        135, 137, 140)
 chk(tuple(SaveDoc.WAYPOINT_ACTIONS) == WANT, '路径点行为清单（源码 EffectLocation 核实，共 %d 个）' % len(WANT),
     SaveDoc.WAYPOINT_ACTIONS)
 chk(131 not in SaveDoc.WAYPOINT_ACTIONS, '131（闪烁帧数）不在清单里')

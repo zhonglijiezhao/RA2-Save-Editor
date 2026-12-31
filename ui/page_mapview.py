@@ -71,10 +71,9 @@ class MapViewPage(object):
         self.mv_warn.pack(anchor='w', pady=(4, 0))
         # ★§SOV11：定位行的用法（放在说明里，页面上只留控件，不再多占一行）
         ttk.Label(_note,
-                  text='定位：「X / Y」填格子坐标 → 「跳到格」；「路径点」填号（或从下拉选）→ 「跳到点」。'
-                       '两者都会选中那一格并把视图居中（贴边的格子只能贴边，滚不到正中）。'
-                       '反向也通：在地图上点任意一格，坐标会回填到 X / Y，改完再点「跳到格」；'
-                       '拖远了点「居中选中」回到当前格。缩放以视口中心为锚点，不会一缩放就漂回左上。'
+                  text='定位：在「视图」里给「路径点」填号（或从下拉选）→「跳到点」，选中那一格并居中；'
+                       'X / Y 框按回车也可跳到指定格。在地图上点任意一格，坐标会回填到 X / Y；'
+                       '拖远了点「居中」回到当前格。'
                        '滚轮直接缩放（以指针所在格为锚点），右键按住拖动平移画面。\n'
                        '✏ 写到 X/Y：把「路径点」框里那号路径点**改到** X / Y 的坐标 —— 只写存档'
                        '（原地 4 字节、长度不变、可再改回来），.map 一律不动。'
@@ -84,15 +83,11 @@ class MapViewPage(object):
                   justify='left').pack(anchor='w', pady=(4, 0))
         # ★§SOV12：单元标记（CellTag 挂接点）的用法
         ttk.Label(_note,
-                  text='显示（视图区）：路径点 / 单元标记 / 单位 / 树·石 / 覆盖物 勾选横排（真图默认**全开**：'
-                       '单位+建筑、树/石、覆盖物都按真实贴图画进底图；想关哪层手动取消即可）。'
+                  text='地图显示：真图默认画出单位+建筑（按所属方本局实际颜色换色）、树/石与覆盖物。'
                        '路径点**以存档为准**（引擎读档走存档；标记仿地编 FinalAlert 2）：绿椭圆 + 绿旗 + '
                        '蓝底黄字编号牌 = 存档里的号、画在存档坐标；'
                        '橙外圈 +「号*」= 地图 [Waypoints] 里同号坐标不同（两边不一致，看绿旗）；'
                        '灰旗灰牌 = 只有地图有、存档里没有的号。\n'
-                       '★真图（默认视图）下勾「单位」= 把存档里的**单位与建筑**按真实 SHP 精灵画进底图'
-                       '（所属方 16 级换色、影子帧、朝向帧；体素载具（Voxel=yes）与`TurretAnimIsVoxel`'
-                       '建筑炮塔按 VXL 体素模型画出——含炮塔/炮管部件）；取消勾选即整层撤掉。\n'
                        '单元标记（CellTag 挂接点）：默认开，同一个 CellTag 的格子画成同色。'
                        '**左键按住绿圈黄叉直接拖到新格子松手**即可移动（只把该格的挂接键挪过去，'
                        'CellTag 挂接总数不变、长度不变；目标格已有标记时不落）。'
@@ -108,18 +103,12 @@ class MapViewPage(object):
                        '建筑 / 单位框可直接手动输入：类型 ID（如 AMCV）、中文名（如 灰熊）或英文名都能筛选；'
                        '输入后按回车选定，或点「放置 / 放单位」自动识别。括号里的名字优先取 UIName 去 ra2md.csf 查出的游戏内文本。\n'
                        '修旧楼 = 存档在 Buildup 播完前保存 ⇒ 重载后模型显示不全；'
-                       '用「修成完成态 / 扫描卡住 / 补齐动画」修。\n'
+                       '可删除旧楼后用「放置」重新建造。\n'
                        '图例：红 = 该格已被占 ｜ 深红细线 = 与邻格有高度差（悬崖/斜坡）'
                        '｜ 暗色 = 地图外（边界填充格）。',
                   foreground=ui_theme.T['ink_2'], wraplength=700, justify='left').pack(anchor='w', pady=(4, 0))
         ttk.Label(_note,
-                  text='赠送建筑（原「赠送建筑」页已并入本页「放置」区「赠送」行）：类型/所属方共用建筑行。\n'
-                       '· 就绪未落地(侧栏)：侧栏出现「就绪」图标，进游戏自己选位置放；仅支持 TechLevel≥1 可生产建筑'
-                       '（建造场等不可生产类型请用「直接放好」），固定赠给当前玩家阵营。\n'
-                       '· 直接放好(到选中格)：立即写进当前地图上点选的格子（含三张登记表与格子占用），所属方取建筑行下拉；'
-                       '勾「带建造动画」时进游戏播一遍（1~2 秒）后模型/炮塔完整。\n'
-                       '· 高级「槽2(hex)」：工厂反引槽 2 偏移，只有同一会话内的档需要填，跨档一般留空。\n'
-                       '★ 开档后地图会在后台自动预加载；改完会提示另存为新文件，进游戏前请先备份。',
+                  text='★ 开档后地图会在后台自动预加载；改完会提示另存为新文件，进游戏前请先备份。',
                   foreground=ui_theme.T['ink_2'], wraplength=700, justify='left').pack(anchor='w', pady=(4, 0))
         # ★§289：原来 7 行散控件（30+ 个控件挤一页，多个按钮被窗口右缘切掉）
         #   ⇒ 四张「横条式分区」：地图 / 视图 / 放置 / 选中格。
@@ -142,6 +131,10 @@ class MapViewPage(object):
         # ★2026-12-26（玩家：「用地编打开这个选项 删除」）：按钮已移除
         #   （fa2_open/_fa2_launcher 方法链保留，以后想恢复直接再 pack 一个按钮）。
         ttk.Button(r, text='备份存档', command=self.mv_backup).pack(side='left', padx=(PAD, 0))
+        # ★2026-12-31 覆盖物/弹坑/树石编辑入口：放在「地图」行右侧空白处（「选中格」行已满会挤压按钮文字）
+        self.btn_terr_ovl_dlg = ttk.Button(r, text='🌳 覆盖物/树…',
+                                           command=self.mv_open_terrain_dlg)
+        self.btn_terr_ovl_dlg.pack(side='left', padx=(8, 0))
         # ★2026-12-26（玩家「菜单要缩小、地图显示要加大」）：地形数据源 / 剧场
         #   原来独占一行 ⇒ **挪到「视图」区第二行**（那行只占 316/628，放得下；
         #   语义也更对：它俩是渲染参数，属于视图）。
@@ -159,105 +152,42 @@ class MapViewPage(object):
         self.mv_src_save = tk.BooleanVar(value=True)
         self.mv_src_save.trace_add('write', self._mv_on_src_save)
 
-        # ── ② 视图：缩放 ＋ 叠加开关（低频三个收进「叠加 ▾」，勾选状态照样看得见）──
+        # ── ② 视图：全部平铺成一行（缩放/适应窗口/覆盖物/数据源/剧场/重绘按钮均按玩家要求撤下）──
         _s, b2 = ui_theme.section(f, '视图')
 
-        r = ttk.Frame(b2, style=SUF)
-        r.pack(fill='x')
-        ttk.Label(r, text='缩放', style=LB).pack(side='left')
-        ttk.Button(r, text='－', width=3,
-                   command=lambda: self.mv_zoom(-1)).pack(side='left', padx=(6, 0))
-        ttk.Button(r, text='＋', width=3,
-                   command=lambda: self.mv_zoom(1)).pack(side='left', padx=(3, 0))
-        ttk.Button(r, text='适应窗口', command=self.mv_fit).pack(side='left', padx=(6, 0))
-        # ★2026-12-26（玩家「老的网格地图可以扔掉了 默认就显示单位 建筑 树石 覆盖物」）：
-        #   旧的网格/色块示意地图不再露在界面上 ⇒ 真图（TMP）是唯一地图视图：
-        #   · 「网格」勾选框删掉（`mv_grid` 变量保留：仅真图失败回退旧色块时用）
-        #   · 「真地形」开关删掉（`mv_true` 默认 **True**；失败时不永久关掉，填好游戏目录重绘即可）
-        #   · 「方向」下拉删掉（真图只有原始等距方向；`mv_rot_kind` 默认 0=原始）
         self.mv_grid = tk.BooleanVar(value=True)
         self.mv_true = tk.BooleanVar(value=True)
         self.mv_rot_kind = tk.IntVar(value=0)
         self._cb_mv_rot = None
-        # ★§283：覆盖物 —— 默认开（桥/围栏/矿等 SHP 真图）
         self.mv_ovl = tk.BooleanVar(value=True)
-        ttk.Checkbutton(r, text='覆盖物', variable=self.mv_ovl, command=self.mv_render,
-                        style='Surface.TCheckbutton').pack(side='left', padx=(8, 0))
-        # ★2026-12-26（玩家「全屏下菜单向右排列」）：重绘 是低频渲染参数，靠行尾。
-        ttk.Button(r, text='重绘', command=self.mv_render).pack(side='right', padx=(10, 0))
-
-        # ★★§SOV13（2026-11-04 玩家：「路径点、单元标记、单位、树石这些选项，不用叠加，
-        #   直接向右边排列显示」）⇒ 原来收在「叠加 ▾」里的 4 个勾选**摊平成一行**，
-        #   CellTag 相关的两个命令也摆在这一行右边（勾选与操作放一起更好找）。
-        # ★2026-12-26（玩家「菜单要缩小、地图显示要加大」）：这两行（显示 / 定位）
-        #   收进**可折叠面板**「显示与定位 ▸」—— 标题行常驻、点开才展开。
-        #   控件对象全部保留（自检直接访问 app.mv_gx / app._cb_mv_gwp 等），
-        #   只是默认不占高度：原来 3 行 → 现在 1 行，画布能多拿 ~90px。
-        _pnl, _pbody, _ptail = ui_theme.collapse_panel(
-            b2, '显示与定位', '路径点/单元标记/单位/树石 · 跳到格/跳到点')
-        _pnl.pack(fill='x', pady=(4, 0))
-
-        # ★2026-12-26：地形数据源 / 剧场 从「地图」区挪到**折叠面板的标题行右侧**
-        #   （tail 槽）—— 两个下拉常驻可见，但**不额外占一行高度**。
-        #   语义也更对：它俩是渲染参数（跟缩放/方向同属「视图」）。
-        #   ★2026-12-26（玩家「全屏下菜单向右排列」）：挂到标题行**最右端**
-        #     （side='right'，从右往左：剧场下拉、剧场、地形数据源）。
-        self._cb_theater = ttk.Combobox(
-            _ptail, textvariable=self.mv_theater_var, width=9, state='readonly',
-            values=('TEMPERATE', 'SNOW', 'URBAN', 'NEWURBAN', 'DESERT', 'LUNAR'))
-        self._cb_theater.pack(side='right', padx=(0, 6))
-        self._cb_theater.bind('<<ComboboxSelected>>', lambda e: self._mv_on_theater())
-        ttk.Label(_ptail, text='剧场', style=MU, font=SM).pack(side='right', padx=(0, 4))
-        ttk.Combobox(_ptail, textvariable=self.mv_terr_src, width=12, state='readonly',
-                     values=('地图', '地图+存档补格', '存档')).pack(side='right', padx=(0, 10))
+        # 底层显示变量保持默认 True（地图绘制层读 .get()）
+        self.mv_wp = tk.BooleanVar(value=True)
+        self.mv_marks = tk.BooleanVar(value=True)
+        self.mv_units = tk.BooleanVar(value=True)
+        self.mv_terr = tk.BooleanVar(value=True)
+        self._mv_terr_explicit = False
+        # 数据源下拉撤下，但保留 trace（代码里 mv_terr_src.set() 仍走原有刷新回调）
         self.mv_terr_src.trace_add('write', self._mv_on_terr_src)
 
-        r = ttk.Frame(_pbody, style=SUF)
+        # ★2026-12-31 玩家要求：删掉右侧「存档/剧场/重绘」，剩下的选项一排放下。
+        r = ttk.Frame(b2, style=SUF)
         r.pack(fill='x')
-        ttk.Label(r, text='显示', style=LB).pack(side='left')
-        self.mv_wp = tk.BooleanVar(value=True)
-        ttk.Checkbutton(r, text='路径点', variable=self.mv_wp, command=self.mv_render,
-                        style='Surface.TCheckbutton').pack(side='left', padx=(6, 0))
-        # CellTag 挂接点 = 地图上的「单元标记」，默认显示（同一条 CellTag 同色）
-        self.mv_marks = tk.BooleanVar(value=True)
-        ttk.Checkbutton(r, text='单元标记', variable=self.mv_marks,
-                        command=self._mv_on_marks,
-                        style='Surface.TCheckbutton').pack(side='left', padx=(10, 0))
-        # ★2026-12-26（玩家「默认就显示单位 建筑 树石 覆盖物」）：单位+建筑（含树/石）
-        #   默认开；仍是勾选框，想关掉可手动取消。
-        self.mv_units = tk.BooleanVar(value=True)
-        ttk.Checkbutton(r, text='单位', variable=self.mv_units,
-                        command=self._mv_toggle_units,
-                        style='Surface.TCheckbutton').pack(side='left', padx=(10, 0))
-        self.mv_terr = tk.BooleanVar(value=True)
-        # 兼容旧字段（`_mv_on_terr_toggle` 会置 True）：现在树/石就按勾选走（默认开）
-        self._mv_terr_explicit = False
-        ttk.Checkbutton(r, text='树/石', variable=self.mv_terr, command=self._mv_on_terr_toggle,
-                        style='Surface.TCheckbutton').pack(side='left', padx=(10, 0))
         ttk.Button(r, text='📋 列出标记…',
-                   command=self.mv_list_markers).pack(side='left', padx=(14, 0))
+                   command=self.mv_list_markers).pack(side='left', padx=(0, 0))
         ttk.Button(r, text='🧹 删该格标记',
-                   command=self.mv_delete_markers).pack(side='left', padx=(4, 0))
-
-        # ★§SOV11（2026-11-04 玩家要求）：地图动辄 1024×1024，靠拖滚动条找一格太费劲
-        #   ⇒ 加一行「定位」：填 (x,y) 或路径点号，选中那一格并**把视图居中**到它；
-        #   反方向也给：点地图任意格 ⇒ 坐标回填到这两个框里（可微调后再跳）。
-        # ★2026-12-26：并入上面的「显示与定位」折叠面板（默认收起）。
-        r = ttk.Frame(_pbody, style=SUF)
-        r.pack(fill='x', pady=(4, 0))
-        ttk.Label(r, text='定位', style=LB).pack(side='left')
-        ttk.Label(r, text='X', style=MU, font=SM).pack(side='left', padx=(6, 0))
+                   command=self.mv_delete_markers).pack(side='left', padx=(8, 10))
+        # ★2026-12-31 玩家要求：删除「定位」标签与「跳到格」按钮。
+        #   X/Y 输入框保留（按回车仍可跳格，且「✏ 写到X/Y」读取 X/Y 坐标；点地图格子也会回填）。
         self.mv_gx = tk.StringVar()
         self._e_mv_gx = ttk.Entry(r, textvariable=self.mv_gx, width=4)
+        ttk.Label(r, text='X', style=MU, font=SM).pack(side='left', padx=(0, 0))
         self._e_mv_gx.pack(side='left', padx=(2, 0))
-        ttk.Label(r, text='Y', style=MU, font=SM).pack(side='left', padx=(6, 0))
         self.mv_gy = tk.StringVar()
         self._e_mv_gy = ttk.Entry(r, textvariable=self.mv_gy, width=4)
+        ttk.Label(r, text='Y', style=MU, font=SM).pack(side='left', padx=(6, 0))
         self._e_mv_gy.pack(side='left', padx=(2, 0))
         for _e in (self._e_mv_gx, self._e_mv_gy):
             _e.bind('<Return>', lambda e: self.mv_goto_xy())
-        ttk.Button(r, text='跳到格', width=7,
-                   command=self.mv_goto_xy).pack(side='left', padx=(4, 0))
         ttk.Label(r, text='路径点', style=LB).pack(side='left', padx=(10, 0))
         self.mv_gwp = tk.StringVar()
         # 可键入号，也能从下拉挑（下拉项 = 本图 [Waypoints] ∪ 存档里有的号）
@@ -308,57 +238,34 @@ class MapViewPage(object):
                    command=self.mv_delete).pack(side='left', padx=(4, 0))
         ttk.Button(r, text='改所属方',
                    command=self.mv_set_owner).pack(side='left', padx=(4, 0))
-        # ★2026-12-31（玩家「既然放置建筑已经是触发法 那么触发法的勾就没必要存在了」）：
-        #   建筑放置固定走引擎原生建造（触发法），撤掉「触发法」勾选框；「事件」下拉保留（选触发时机）。
-        #   低频按钮收在「方式 ▾」二级菜单；窗口够宽时内联平铺、隐藏「方式 ▾」（见 `_mv_reflow_actions`）。
+        # ★2026-12-31（玩家「地图选位页面 流逝时间1秒 补动画 通电 断电 查断电 … 这些功能删除」）：
+        #   建筑行撤下「事件」下拉（流逝时间 1 秒）与 补动画/通电/断电/查断电（内联 + 「方式 ▾」菜单项全撤）。
+        #   `mv_ev` / `_mv_ev_var` 保留为**不 pack 的隐藏控件**，默认「流逝时间 1 秒」——
+        #   放置建筑触发参数（page_gift.py 的 `self.mv_ev.get()`）与内部方法链照旧可用。
         self._mv_ev_var = tk.StringVar(value='流逝时间 1 秒')
         _mb3 = ttk.Menubutton(r, text='方式 ▾', style='Ghost.TButton')
         _m3 = tk.Menu(_mb3, tearoff=0)
         _mb3['menu'] = _m3
         _mb3.pack(side='right', padx=(6, 0))
 
-        inline_b = ttk.Frame(r, style=SUF)
-        self._mv_mode_inline = inline_b
-        ttk.Label(inline_b, text='事件', style=MU).pack(side='left', padx=(0, 2))
-        self.mv_ev = ttk.Combobox(inline_b, width=12, state='readonly',
+        self._mv_mode_inline = None
+        self.mv_ev = ttk.Combobox(b3, width=12, state='readonly',
                                   values=('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'))
-        self.mv_ev.current(0)                       # ★默认 1 秒：实测唯一稳的那条
-        self.mv_ev.pack(side='left', padx=(0, 6))
+        self.mv_ev.current(0)                       # ★默认 1 秒（不 pack，不显示）
         self.mv_ev.bind('<<ComboboxSelected>>',
                         lambda e: self._mv_ev_var.set(self.mv_ev.get()))
         self._mv_ev_var.trace_add('write',
                                   lambda *a: self.mv_ev.set(self._mv_ev_var.get()))
         st_obj = ttk.Style(self)
         st_obj.configure('MvInline.TButton', padding=(6, 1))
-        # ★S-6（2026-12-30 源码审核）：下线「修完成态」「查卡楼」两个黑箱入口
-        #   （旧配方改的是 CurrentMission/QueuedMission/MissionStatus/UpdateTimer 内部字段/
-        #    Stage.Rate，不是"帧号/相位"；p593 起残缺楼统一走「触发法」引擎原生重建）。
-        for _txt, _tip_txt, _cmd in (
-                ('补动画', '补齐建筑动画 (anim)', self.mv_add_anim),
-                ('通电', '通电（选中格）：开启建筑耗能/工作', lambda: self.mv_set_power(True)),
-                ('断电', '断电（选中格）：关闭建筑耗能/工作', lambda: self.mv_set_power(False)),
-                ('查断电', '扫描全档断电的建筑', self.mv_scan_power)):
-            _b = ttk.Button(inline_b, text=_txt, command=_cmd, style='MvInline.TButton')
-            _b.pack(side='left', padx=(0, 4))
-            self._mv_attach_tip(_b, _tip_txt)
 
-        # 窄窗口兜底的菜单：用原生 add_radiobutton/add_command，
-        # 不再往 tk.Menu 里 pack 子控件（Windows 下原生菜单项才能稳定显示）。
+        # 「方式 ▾」菜单只留立即放置入口；方法链 mv_add_anim/mv_set_power/mv_scan_power 保留不删。
         _m3.add_command(label='⚡ 立即放到选中格（引擎原生建造，不挂鼠标）', command=self.mv_place)
-        for _ev in ('流逝时间 1 秒', '任何事件(立即)', '流逝时间 5 秒'):
-            _m3.add_radiobutton(label='事件：' + _ev, value=_ev, variable=self._mv_ev_var)
-        _m3.add_separator()
-        # ★S-6：修完成态 / 查卡楼 已下线（模型残缺请用「触发法」引擎原生重建）
-        _m3.add_command(label='✨ 补齐建筑动画(anim)', command=self.mv_add_anim)
-        _m3.add_separator()
-        _m3.add_command(label='⚡ 通电（选中格）', command=lambda: self.mv_set_power(True))
-        _m3.add_command(label='⛔ 断电（选中格）', command=lambda: self.mv_set_power(False))
-        _m3.add_command(label='🔍 扫描全档断电', command=self.mv_scan_power)
 
         r = ttk.Frame(b3, style=SUF)
         r.pack(fill='x', pady=(4, 0))
         ttk.Label(r, text='单位', style=LB).pack(side='left')
-        self.mv_unit = ttk.Combobox(r, width=14)
+        self.mv_unit = ttk.Combobox(r, width=10)
         self.mv_unit.pack(side='left', padx=(5, 0))
         self.mv_unit.bind('<KeyRelease>',
                           lambda e: self._on_place_combo_key(e, 'unit'))
@@ -367,13 +274,13 @@ class MapViewPage(object):
                           lambda e: self._commit_place_combo('unit'))
         # ★2026-10-17：单位所属方（写记录 +352/+560 的 House 键）—— 默认沿用模板
         ttk.Label(r, text='所属', style=LB).pack(side='left', padx=(5, 0))
-        self.mv_u_house = ttk.Combobox(r, width=13, state='readonly',
+        self.mv_u_house = ttk.Combobox(r, width=10, state='readonly',
                                        values=(UNIT_HOUSE_INHERIT,))
         self.mv_u_house.current(0)
         self.mv_u_house.pack(side='left', padx=(5, 0))
         # ★2026-10-18：等级**只由 +0x150 决定**（+0x164 绝对不能碰）；默认「新兵」
         ttk.Label(r, text='等级', style=LB).pack(side='left', padx=(5, 0))
-        self.mv_u_vet = ttk.Combobox(r, width=6, state='readonly',
+        self.mv_u_vet = ttk.Combobox(r, width=4, state='readonly',
                                      values=UNIT_VET_CHOICES)
         self.mv_u_vet.current(1)
         self.mv_u_vet.pack(side='left', padx=(5, 0))
@@ -387,11 +294,15 @@ class MapViewPage(object):
         self.mv_u_nudge = tk.BooleanVar(value=False)
         ttk.Checkbutton(r, text='挪平地', variable=self.mv_u_nudge,
                         style='Surface.TCheckbutton').pack(side='left', padx=(5, 0))
-        # ★§216：单位模板库（学习/查看）、刷单位 —— 低频，收进菜单
+        # ★2026-12-31 玩家要求：「删除该格单位」从底部「选中格」区挪到单位行
+        #   （文字与同行「删除建筑」风格一致不带 emoji；「更多 ▾」菜单/平铺组排在它后面 pack，
+        #     宽度不够时优先保证本按钮全文可见）
+        ttk.Button(r, text='删除该格单位', style='MvInline.TButton',
+                   command=self.mv_delete_units).pack(side='left', padx=(4, 0))
+        # ★§216：单位模板库（学习/查看）收进菜单；「刷单位」已按玩家要求从界面删除
+        #   （回调 `mv_spawn_team` 方法链保留）。
         _mb = ttk.Menubutton(r, text='更多 ▾', style='Ghost.TButton')
         _m = tk.Menu(_mb, tearoff=0)
-        _m.add_command(label='🔫 刷单位（小队法）…', command=self.mv_spawn_team)
-        _m.add_separator()
         _m.add_command(label='📚 学习模板（从本档学）', command=self.mv_learn_sig)
         _m.add_command(label='模板库…', command=self.mv_show_sig)
         _m.add_command(label='规则目录…', command=self.mv_pick_rules)
@@ -410,7 +321,6 @@ class MapViewPage(object):
         self._mv_more_inline = inline_u
         st_obj.configure('MvInline.TButton', padding=(6, 1))
         for _txt, _tip_txt, _cmd in (
-                ('刷单位…', '刷单位（小队法）', self.mv_spawn_team),
                 ('学习模板', '学习模板（从本档学）', self.mv_learn_sig),
                 ('模板库…', '查看单位模板库', self.mv_show_sig),
                 ('规则目录…', '选择规则目录', self.mv_pick_rules)):
@@ -418,35 +328,26 @@ class MapViewPage(object):
             _b.pack(side='left', padx=(0, 4))
             self._mv_attach_tip(_b, _tip_txt)
 
-        # ★2026-12-30（玩家要求）：原「赠送建筑」页并入本页「放置」区，共用上方建筑类型/所属方。
+        # 赠送行已从界面撤下（2026-12-31 玩家要求），仅初始化底层兼容变量
         self._gift_build_into_map(b3, SUF, LB, MU)
 
         # 自适应展开/收起（右侧空白够宽就平铺，不够宽才收进二级菜单）
         self._mv_inline_mode_on = None
         self._mv_inline_more_on = None
         self._mv_inline_gift_on = None
-        for _row in (self._mv_mode_inline.master, self._mv_more_inline.master,
-                     self._mv_gift_inline.master):
-            _row.bind('<Configure>', self._mv_reflow_actions, add='+')
+        for _inl in (self._mv_mode_inline, self._mv_more_inline):
+            if _inl is not None:
+                _inl.master.bind('<Configure>', self._mv_reflow_actions, add='+')
         self.after_idle(self._mv_reflow_actions)
 
-        # ── ④ 选中格：单位级操作（按格，不做框选）★§268 ──
-        _s, b4 = ui_theme.section(f, '选中格', '单位操作')
-
-        r = ttk.Frame(b4, style=SUF)
-        r.pack(fill='x')
-        ttk.Button(r, text='📋 复制该格',
-                   command=self.mv_copy_units).pack(side='left')
-        ttk.Button(r, text='📌 粘贴到此格',
-                   command=self.mv_paste_units).pack(side='left', padx=(PAD, 0))
-        ttk.Button(r, text='➡ 把源格单位移到此格',
-                   command=self.mv_move_units).pack(side='left', padx=(PAD, 0))
-        ttk.Button(r, text='🗑 删除该格单位',
-                   command=self.mv_delete_units).pack(side='left', padx=(PAD, 0))
+        # ★2026-12-31（玩家要求）：原「④ 选中格」整区撤下 ——
+        #   复制该格 / 粘贴到此格 / 把源格单位移到此格 从界面删除；
+        #   删除该格单位 已挪到上方「单位」行。
+        #   底层方法链 mv_copy_units/mv_paste_units/mv_move_units 保留（内部会写
+        #   `mv_clip_lbl.config(...)`），故保留**不 pack** 的兼容标签与剪贴板变量。
         self.mv_clip = None
-        self.mv_clip_lbl = ttk.Label(r, text='剪贴板：空', style=MU)
-        # ★2026-12-26（玩家「全屏下菜单向右排列」）：剪贴板状态靠行尾
-        self.mv_clip_lbl.pack(side='right', padx=(10, 0))
+        self.mv_clip_lbl = ttk.Label(b3, text='剪贴板：空', style=MU)
+        # 覆盖物/树编辑入口已挪到上方「地图」行（btn_terr_ovl_dlg 在上面已创建）
 
         cw = ttk.Frame(f)
         cw.pack(fill='both', expand=True, pady=(6, 4))
@@ -526,6 +427,16 @@ class MapViewPage(object):
 
     def _mv_reset(self, lazy=False):
         """重置地图页。`lazy=True` ⇒ **只准备好，不渲染**（开档时用，切页再画，§272）。"""
+        # 换档 ⇒ 非模态「覆盖物/弹坑/树石」小窗若开着，立刻切到新档并清掉旧档目标格与下拉残留
+        try:
+            _dlg = getattr(self, '_terr_ovl_dlg', None)
+            if _dlg is not None:
+                if not _dlg.winfo_exists():
+                    self._terr_ovl_dlg = None
+                elif getattr(_dlg, 'doc', None) is not self.doc:
+                    _dlg.on_doc_changed(self.doc)
+        except Exception:
+            _swallow()
         st = getattr(self, 'mv_state', None)
         if st is None:
             return
@@ -797,12 +708,22 @@ class MapViewPage(object):
             gk = {}
             for _ in range(40):
                 try:
-                    gk = dict(doc.house_keys() or {})
+                    # house_keys() 返回 {名字: 键}，这里反成 {键: 名字} 供数字 house 查询
+                    gk = {v: k for k, v in (doc.house_keys() or {}).items()}
                 except Exception:
                     gk = {}
                 if gk or not getattr(doc, '_house_keys_busy', False):
                     break
                 time.sleep(0.05)
+            # 本局各方实际颜色（读存档 House 对象 RGB，不用 rulesmd 默认 DarkRed）
+            hc = {}
+            for _nm in (gk.values() if gk else ()):
+                try:
+                    _rgb = doc.house_rgb(_nm)
+                except Exception:
+                    _rgb = None
+                if _rgb:
+                    hc[str(_nm).strip().lower()] = _rgb
             bdata = []
             for b in blds:
                 x, y = b.get('x'), b.get('y')
@@ -867,7 +788,8 @@ class MapViewPage(object):
                         draw_overlays=params['draw_ovl'], draw_trees=params['draw_tree'],
                         units=udata if params['want_u'] else None,
                         buildings=bdata if params['want_u'] else None,
-                        draw_entities=params['want_u'], yield_cb=ycb)
+                        draw_entities=params['want_u'], yield_cb=ycb,
+                        house_colors=hc)
                     pack.update({'w': w, 'h': h, 'buf': buf, 'meta': meta})
                 except _MvBgCancelled:
                     raise
@@ -1903,6 +1825,29 @@ class MapViewPage(object):
         menu.add_command(label='格子 (%d,%d)　左键按住绿圈黄叉可拖动' % (x, y),
                          state='disabled')
         menu.add_separator()
+        # ── 覆盖物 / 弹坑 / 地形对象（树）快捷操作（2026-12-31） ──
+        try:
+            _o = self.doc.overlay_at_save(x, y)
+            if _o:
+                _why = self.doc.overlay_restricted_reason(_o['idx'], for_new=False)
+                if _why:
+                    menu.add_command(label='🧱 覆盖物 %s（受限不可删）' % _o['name'], state='disabled')
+                else:
+                    menu.add_command(label='🧱 删覆盖物：%s' % _o['name'],
+                                     command=lambda xx=x, yy=y: self.mv_del_ovl_quick(xx, yy))
+            sm = self.doc.smudge_at_save(x, y)
+            if sm:
+                menu.add_command(label='🕳 删弹坑：%s（%d×%d 整块）' % (sm['name'], sm['w'], sm['h']),
+                                 command=lambda xx=x, yy=y: self.mv_del_smudge_quick(xx, yy))
+            t = self.doc.terrain_at(x, y)
+            if t:
+                menu.add_command(label='🌳 删树/地形对象：%s（HP %s）' % (t['type'], t['hp']),
+                                 command=lambda xx=x, yy=y: self.mv_del_tree_quick(xx, yy))
+        except Exception:
+            _swallow()
+        menu.add_command(label='🛠 覆盖物 / 树 新建与清理…',
+                         command=lambda xx=x, yy=y: self.mv_open_terrain_dlg(cell=(xx, yy)))
+        menu.add_separator()
         if ms:
             for m in ms[:10]:
                 nm = m.get('trigger_name') or (m.get('trigger') or '?')
@@ -2281,6 +2226,24 @@ class MapViewPage(object):
         """存档里的**单位**（步兵/载具实例记录）→ `[(x, y, 类型, 所属方)]`（旧接口）。"""
         return [(r['x'], r['y'], r['type'], r['house']) for r in self._mv_unit_rows()]
 
+    def _mv_house_colors(self):
+        """本局所属方实际颜色 `{house小写名: (r,g,b)}`（读存档 House `+0x570D`，不碰 Tk 控件）。"""
+        out = {}
+        if not self.doc:
+            return out
+        try:
+            names = list(self.doc.house_keys() or {})
+        except Exception:
+            names = []
+        for nm in names:
+            try:
+                rgb = self.doc.house_rgb(nm)
+            except Exception:
+                rgb = None
+            if rgb:
+                out[str(nm).strip().lower()] = rgb
+        return out
+
     def _mv_blds(self):
         """存档里的**建筑** → `[{'x','y','type','house'}]`（house 键转名字；缓存 `bdata`）。"""
         st = self.mv_state
@@ -2309,14 +2272,21 @@ class MapViewPage(object):
         return out
 
     def _mv_terr_text(self, x, y):
-        """信息栏补充文字：该格有没有 Terrain 对象（树/石/路牌）。"""
+        """信息栏补充文字：该格有没有 Terrain 对象（树/石/路牌）或弹坑。"""
+        out = ''
         try:
             t = self.doc.terrain_at(x, y) if self.doc else None
+            if t:
+                out += '　地形对象：%s（HP %s）' % (t.get('type'), t.get('hp'))
         except Exception:
-            t = None
-        if not t:
-            return ''
-        return '　地形对象：%s（HP %s）' % (t.get('type'), t.get('hp'))
+            pass
+        try:
+            sm = self.doc.smudge_at_save(x, y) if self.doc else None
+            if sm:
+                out += '　弹坑：%s（%d×%d）' % (sm['name'], sm['w'], sm['h'])
+        except Exception:
+            pass
+        return out
 
     def _mv_draw_terrain(self, c):
         """Terrain 对象（树 / 石头 / 路牌 / 花…）标记 —— 深绿圆点，勾选框「树/石」控制（默认关）。
@@ -2831,8 +2801,10 @@ class MapViewPage(object):
     # ------------------------------------------------------------------ #
     def _mv_spr_photo(self, tname, cls, x, y, house='', facing=0, kind='unit', alpha=1.0):
         """→ (photo_1x, dx_rel, dy_rel) 或 (None, None)：相对格菱形中心的像素偏移。"""
+        hc = self._mv_house_colors()
         key = (kind, str(tname or '').upper(), str(cls or ''), str(house or ''),
-               int(facing or 0) & 0xFFFF, round(float(alpha), 3))
+               int(facing or 0) & 0xFFFF, round(float(alpha), 3),
+               hc.get(str(house or '').strip().lower()))
         cache = getattr(self, '_mv_spr_cache', None)
         if cache is None:
             cache = self._mv_spr_cache = {}
@@ -2858,7 +2830,8 @@ class MapViewPage(object):
             info = tr.entity_sprite_image(
                 vfs, tdef, mp, row, kind=kind, terrain=mp.get('terrain'),
                 lv0=int(tm.get('lv0') or 0), use_level=True,
-                decl_size=tuple(mp.get('decl_size') or (0, 0)), alpha_scale=alpha)
+                decl_size=tuple(mp.get('decl_size') or (0, 0)), alpha_scale=alpha,
+                house_colors=hc)
             if not info:
                 cache[key] = (None, None, None)
                 return cache[key]
@@ -3496,7 +3469,8 @@ class MapViewPage(object):
             scale=1, use_level=True, mp=st['mp'],
             overlays=ovl, terrain_objs=trees,
             draw_overlays=draw_ovl, draw_trees=draw_tree,
-            units=us_rows, buildings=bd_rows, draw_entities=want_u)
+            units=us_rows, buildings=bd_rows, draw_entities=want_u,
+            house_colors=self._mv_house_colors())
         img = self._mv_photo_from_buf(w, h, buf)
         if z > 1:
             img = img.zoom(z, z)            # 放大交给 Tk（C 层，比 py 逐像素快）
@@ -4112,6 +4086,130 @@ class MapViewPage(object):
             self._mv_power_refresh()
         except Exception:
             _swallow()
+        # 覆盖物/树编辑小窗开着时，点选格子自动同步坐标
+        try:
+            self._mv_sync_terrain_dlg()
+        except Exception:
+            _swallow()
+
+    # ---------------- ★2026-12-31 覆盖物 / 弹坑 / 树石删建入口 ----------------
+    def mv_open_terrain_dlg(self, cell=None):
+        """打开非模态「覆盖物 / 弹坑 / 树石编辑」小窗（单例复用）。"""
+        if not self.doc:
+            messagebox.showwarning('提示', '请先打开一个存档')
+            return
+        from ui.terrain_edit_dlg import TerrainOverlayDialog
+        dlg = getattr(self, '_terr_ovl_dlg', None)
+        if dlg is not None:
+            try:
+                if not dlg.winfo_exists():
+                    dlg = None
+            except Exception:
+                dlg = None
+        if dlg is None:
+            dlg = TerrainOverlayDialog(self, self.doc)
+            self._terr_ovl_dlg = dlg
+        else:
+            try:
+                if getattr(dlg, 'doc', None) is not self.doc and hasattr(dlg, 'on_doc_changed'):
+                    dlg.on_doc_changed(self.doc)
+                else:
+                    dlg.doc = self.doc
+                    dlg._reload_choices()
+            except Exception:
+                _swallow()
+        st = self.mv_state or {}
+        target = cell or st.get('sel')
+        if target:
+            dlg.set_cell(int(target[0]), int(target[1]))
+        try:
+            dlg.deiconify()
+            dlg.lift()
+        except Exception:
+            _swallow()
+        return dlg
+
+    def _mv_sync_terrain_dlg(self):
+        dlg = getattr(self, '_terr_ovl_dlg', None)
+        if dlg is None:
+            return
+        try:
+            if not dlg.winfo_exists():
+                self._terr_ovl_dlg = None
+                return
+        except Exception:
+            self._terr_ovl_dlg = None
+            return
+        try:
+            if getattr(dlg, 'doc', None) is not self.doc:
+                dlg.on_doc_changed(self.doc)
+        except Exception:
+            _swallow()
+        sel = (self.mv_state or {}).get('sel')
+        if sel and tuple(dlg.cell or ()) != (int(sel[0]), int(sel[1])):
+            dlg.set_cell(int(sel[0]), int(sel[1]))
+
+    def _mv_after_terrain_edit(self, sel=None):
+        """覆盖物/弹坑/树改动后刷新画布：真图模式重烘底图，普通模式重画标记。"""
+        st = getattr(self, 'mv_state', None)
+        if st is not None:
+            st['gdata'] = None
+            st['udata'] = None
+            if sel:
+                st['sel'] = (int(sel[0]), int(sel[1]))
+        try:
+            if self._mv_tm_on():
+                self._mv_render_true()
+            else:
+                self.mv_render()
+        except Exception:
+            try:
+                self.mv_render()
+            except Exception:
+                _swallow()
+        if sel:
+            try:
+                self._mv_refresh_sel()
+                self.mv_info.config(text=self._mv_info_text(int(sel[0]), int(sel[1])))
+            except Exception:
+                _swallow()
+
+    def mv_del_ovl_quick(self, x, y):
+        """右键菜单：直接删该格覆盖物（不弹确认，只改内存）。"""
+        try:
+            r = self.doc.remove_overlay(x, y)
+        except Exception as e:
+            self.status.set('删覆盖物失败：%s' % e)
+            return
+        if r['removed']:
+            self._mv_after_terrain_edit((x, y))
+            self.status.set('已删除 (%d,%d) 覆盖物（只改内存，保存才落盘）' % (x, y))
+        elif r['skipped']:
+            self.status.set('未删：%s' % r['skipped'][0][1])
+
+    def mv_del_smudge_quick(self, x, y):
+        """右键菜单：删除该格所属整块弹坑。"""
+        try:
+            r = self.doc.remove_smudge_at(x, y)
+        except Exception as e:
+            self.status.set('删弹坑失败：%s' % e)
+            return
+        if r['removed_cells']:
+            self._mv_after_terrain_edit((x, y))
+            self.status.set('已删弹坑 %s（%d 格）' % (r['name'], r['removed_cells']))
+
+    def mv_del_tree_quick(self, x, y):
+        """右键菜单：直接删该格树/地形对象（带内部回滚保护，失败不污染内存）。"""
+        t = self.doc.terrain_at(x, y)
+        try:
+            r = self.doc.remove_terrain_at(x, y)
+        except Exception as e:
+            self.status.set('删树失败（内存已回滚）：%s' % e)
+            messagebox.showerror('删除失败', '删除失败，本次改动已回滚未写入：\n%s' % e)
+            return
+        if r.get('removed'):
+            self._mv_after_terrain_edit((x, y))
+            self.status.set('已删除 %s @(%d,%d)（只改内存，保存才落盘）' % (t['type'] if t else '树', x, y))
 
     # ---------------- ★§SOV11（2026-11-04）按坐标 / 路径点定位并居中 ----------------
     def _mv_cell_space(self):

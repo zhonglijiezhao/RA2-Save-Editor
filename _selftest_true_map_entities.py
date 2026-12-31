@@ -353,6 +353,14 @@ def main():
     ck(_g1 > 10,
        '树 (by+1，s 更大) 在碉堡前面 ⇒ 树冠盖住碉堡上半区（绿像素 %d）' % _g1)
 
+    print('★ 单位 facing 必须取自 PrimaryFacing（ro+924），不是 SoundRandomSeed（ro+988）')
+    import struct as _st
+    _pl = S['doc'].plain
+    _recs = [r for r in (S['doc'].unit_records() or []) if r.get('size', 0) > 990]
+    ck(len(_recs) > 0 and all(
+        r['facing'] == _st.unpack_from('<H', _pl, r['off'] + 924)[0] for r in _recs),
+       'unit_records() 的 facing 与记录 +924 一致（抽查 %d 条）' % len(_recs))
+
     print('\n结果：%d 通过 / %d 失败' % (len(OK), len(FAIL)))
     return 1 if FAIL else 0
 

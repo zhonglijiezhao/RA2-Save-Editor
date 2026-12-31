@@ -4763,6 +4763,33 @@ class SaveDoc(object):
 
     def set_action(self, ac, atype=None, arg=None, team=None, waypoint=None, trigger=None,
                    tag=None, tech_name=None, value2=None, rect=None, text=None):
+        """改一条行为的类型 / 参数（**失败时完整回滚，绝不留半改状态**）—— 参数说明见 `_set_action_impl`。"""
+        _orig_plain = bytes(self.plain)
+        _orig_ac = dict(ac) if isinstance(ac, dict) else None
+        _orig_pe = dict(self.pending_events)
+        _orig_pa = dict(self.pending_actions)
+        _orig_pt = dict(self.pending_attach)
+        try:
+            return self._set_action_impl(ac, atype=atype, arg=arg, team=team, waypoint=waypoint,
+                                         trigger=trigger, tag=tag, tech_name=tech_name,
+                                         value2=value2, rect=rect, text=text)
+        except Exception:
+            self.plain[:] = _orig_plain
+            if _orig_ac is not None and isinstance(ac, dict):
+                ac.clear()
+                ac.update(_orig_ac)
+            self.pending_events.clear()
+            self.pending_events.update(_orig_pe)
+            self.pending_actions.clear()
+            self.pending_actions.update(_orig_pa)
+            self.pending_attach.clear()
+            self.pending_attach.update(_orig_pt)
+            self._objs = None
+            self._actions = None
+            raise
+
+    def _set_action_impl(self, ac, atype=None, arg=None, team=None, waypoint=None, trigger=None,
+                         tag=None, tech_name=None, value2=None, rect=None, text=None):
         """改一条行为的类型 / 参数（**行为 80/107 还能改小队与路径点**）
 
         `ac` 需要带偏移，两种写法都认（§255 修正）：
@@ -4911,6 +4938,13 @@ class SaveDoc(object):
         _pt = ac.get('ptype')
         if _pt is None:
             _pt = action_ptype(ac.get('type', 0))
+        # ★★ 2026-12-31（审核缺陷 4）：文本行为 11/103 的 +164 / +72 恒 0 —— 哪怕调用方
+        #   只改类型没传 text/arg，也不能让旧类型残留在 +164 的数值留在槽里。
+        if ac.get('type') in ACTION_TEXT_TYPES:
+            _relv = ACT_VAR_OFF - OBJ_TYPE_OFF
+            self.plain[off + _relv:off + _relv + 4] = b'\x00' * 4
+            self.plain[off + 8:off + 12] = b'\x00' * 4
+            ac['arg'] = 0
         if ac.get('type') in ACTION_RECT_TYPES:
             _rr = ac.get('rect') or (ac.get('arg', 0), 0, 0, 0)
             ac['arg_text'] = '左 %s 上 %s 宽 %s 高 %s' % tuple(_rr)
@@ -9462,16 +9496,13 @@ class SaveDoc(object):
         """Terrain 对象总数（树 + 石头 + 路牌…）。"""
         return len(self.terrain_objects())
 
-    # ================= §282 覆盖物 Overlay：**存档里没有**（结论） =================
-    #   玩家 2026-10-26 11:41 给了「空图 + 只放覆盖物」的测试档并贴了地编截图，要求读出来。
-    #   排查过程（都做过，别重复）：
-    #   ① 把格对象 348 字节的**每一个偏移**都扫了一遍，统计"非零格数"和"同一 tile 下是否恒定"：
-    #      所有稀疏字段（非零 < 400 格）的 tile 确定性都是 **0.99~1.00** ⇒ 全是地形派生；
-    #   ② `+0x100` 一度很像 overlay（143 格 / 4 组 / 形状与截图吻合），但被 ① 证伪；
-    #   ③ 覆盖物**在存档里没有独立字段**：RA2 的 Overlay 是"格上的一层"，引擎读档时
-    #      从**地图文件**的 `[OverlayPack]`（LCW/Format80 压缩，512×512 数组）重建。
-    #   ⇒ 要显示覆盖物，只能解地图的 OverlayPack（见 docs §282，块结构已确认，指令流待调）。
-    #   唯一在存档里出现过的"覆盖物类对象"是隧道入口 TWNK1（CLSID `c32d270e…`）。
+    # ================= §282 覆盖物 Overlay：存于存档格记录（更正旧结论） =================
+    #   ★旧注释曾误判「覆盖物在存档里没有独立字段、靠地图 OverlayPack 重建」——已作废。
+    #   源码+跨档实测（2026-12-31）定案：OverlayClass 落地 Mark() 后把自己 Delete_Me()，
+    #   覆盖物状态直接写在 CellClass 348B 格记录里：帧 +0x58(88) = OverlayTypeIndex(-1=无)、
+    #   帧 +0x132(306) = OverlayData（矿密度/墙连接码/桥帧号），即下文 CELL_OVERLAY_OFF /
+    #   CELL_OVERLAY_DATA_OFF 与 overlay_cells()/overlay_at()。+0x100 确实是地形变体索引不是覆盖物。
+    #   删/建接口见下方 remove_overlays / add_overlay / clear_all_smudges 等方法（首版不碰桥梁/矿脉）。
 
     def overlay_names(self, ini_path=None):
         """`{索引: 名字}` —— 从 `rules(md).ini` 的 `[OverlayTypes]` 段读。
@@ -9753,6 +9784,906 @@ class SaveDoc(object):
                 cand.sort()
                 return (cand[0][3], cand[0][4], d)
         return best
+
+    # ================= 覆盖物 / 弹坑 / 地形对象 增删（2026-12-31 源码+实测实现） =================
+    # 依据 ra2-decomp 源码（cell.h / overlay.cpp / terrain.cpp / saveload.cpp / swizzle.cpp / map.cpp）：
+    #   ① 覆盖物不是独立实例向量：OverlayClass 落地 Mark() 写好 Cell 字段后即 Delete_Me()。
+    #      覆盖物状态就在 CellClass 348B 格记录裸块里（帧偏移 = this偏移 + 20）：
+    #        +88 (0x58) int32  OverlayTypeIndex（-1=无，下标对应存档 OverlayTypeClass 向量）
+    #        +92 (0x5C) int32  SmudgeTypeIndex（-1=无，下标对应存档 SmudgeTypeClass 向量）
+    #        +96 (0x60) int32  Passability（0 LAND/1 CRUSH/2 BLOCKED/3 BEACH/4 WATER/6 NO/7 OUTSIDE）
+    #        +100(0x64) int32  WallOwnerIndex
+    #        +306(0x132) u8    OverlayData（矿密度 / 墙 高4位损坏阶段+低4位连接掩码 / 桥帧号）
+    #        +307(0x133) u8    SmudgeData（在该弹坑 Width×Height 块内的偏移序号）
+    #      ★ 墙连接掩码 icon 低 4 位（与 8 邻格实测吻合率 1.0）：bit0→(0,-1)、bit1→(1,0)、bit2→(0,1)、bit3→(-1,0)。
+    #      ★ 读档 CellClass::Load 只重映射指针，不重算 Passability（Map.Overpass 仅新开局调用）⇒ 必须自维护。
+    #   ② 行为 118（TACTION_CLEAR_SMUDGES）调 Clear_Smudges（map.cpp:11045）：弹坑是多格贴图，
+    #      主格原点 = (x - data%Width, y - data//Width)，按矩形整块把 Smudge 置 SMUDGE_NONE(-1)。
+    #   ③ TerrainClass（CLSID ce2d270e…）是独立 244B 记录，存于 Terrains 向量 [count][N×244B]；
+    #      占格链与单位共用（_cell_chain_push/_cell_chain_unlink，Next 在帧 off+68），
+    #      OccupationFlags(+312) 只碰 0x04/0x08/0x10 子格位（由类型 Temperate/SnowOccupationBits 决定），
+    #      8 邻格 +310（AdjacentObjectCount）各 +1；树自键须从全局对象登记表与 Swizzle 引用中剔净。
+
+    OVERLAY_TYPE_CLSID = bytes.fromhex('79cef25a3406d211aca4006008055bb5')
+    SMUDGE_TYPE_CLSID = bytes.fromhex('78cef25a3406d211aca4006008055bb5')
+    TERRAIN_TYPE_CLSID = bytes.fromhex('7bcef25a3406d211aca4006008055bb5')
+    CELL_SMUDGE_OFF = 92               # 帧偏移 0x5C，int32
+    CELL_PASSABILITY_OFF = 96          # 帧偏移 0x60，int32
+    CELL_WALL_OWNER_OFF = 100          # 帧偏移 0x64，int32
+    CELL_LAND_OFF = 256                # 帧偏移（this+236 LandType），int32
+    CELL_ADJ_OBJ_COUNT_OFF = 310       # 帧偏移（this+290），uint8
+    CELL_OCC_FLAGS_TERRAIN_MASK = 0x1C # 树可能占的 0x04/0x08/0x10 三位并集
+
+    # PassabilityType 枚举（passblty.hh）
+    PASS_LAND, PASS_CRUSH, PASS_BLOCKED, PASS_BEACH, PASS_WATER = 0, 1, 2, 3, 4
+    PASS_PARTIALLY, PASS_NO, PASS_OUTSIDE = 5, 6, 7
+
+    def _vector_group_offsets(self, clsid, min_step=400, max_step=1600, min_len=10):
+        """扫 CLSID 命中位置，找「相邻等距连续段」中最大的那个向量组 → 排序后的 [记录off, ...]。
+
+        用于 OverlayTypeClass / SmudgeTypeClass / TerrainTypeClass 等 Save_Vector 内联对象组定位。
+        实测 OverlayTypeClass 组在不同档记录间距有 720/768 两种（变长尾随版本不同），但同组内部严格等距，
+        且组首前 u32 == 组条数。
+        """
+        pl = self.plain
+        pos, i = [], 0
+        while True:
+            j = pl.find(clsid, i)
+            if j < 0:
+                break
+            pos.append(j)
+            i = j + 1
+        if not pos:
+            return []
+        best_seg = []
+        seg = [pos[0]]
+        segs = []
+        for p in pos[1:]:
+            if min_step <= p - seg[-1] <= max_step:
+                seg.append(p)
+            else:
+                segs.append(seg)
+                seg = [p]
+        segs.append(seg)
+        # 优先选「组首前 u32 == 段长」的段；同分取最长
+        scored = []
+        for s in segs:
+            cnt_ok = (s[0] >= 4 and struct.unpack_from('<I', pl, s[0] - 4)[0] == len(s))
+            scored.append((1 if cnt_ok else 0, len(s), s))
+        scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        if scored and scored[0][1] >= min_len:
+            best_seg = scored[0][2]
+        return sorted(best_seg)
+
+    def overlay_types_save(self):
+        """从**存档自带** OverlayTypeClass 向量读覆盖物类型表 → `{下标: dict}`（下标即 OverlayTypeIndex）。
+
+        每个 dict：`{'off','name','wall','crushable','tiberium','crate','overrides','is_rock','is_rubble',
+        'is_veins','is_veinmonster','explodes','land'}`。名字是英文 ID（如 GASAND/GAWALL/GOLD01），
+        不依赖外部 rules.ini，Mod 新增覆盖物同样自动收录。
+        """
+        memo = getattr(self, '_ovtypes_save', None)
+        if memo is not None:
+            return memo
+        pl = self.plain
+        seg = self._vector_group_offsets(self.OVERLAY_TYPE_CLSID)
+        out = {}
+        for idx, off in enumerate(seg):
+            out[idx] = {
+                'off': off,
+                'name': self._cstr_at(pl, off + 56, 32),
+                'crushable': bool(pl[off + 577]),
+                'land': struct.unpack_from('<i', pl, off + 684)[0],
+                'wall': bool(pl[off + 700]),
+                'tiberium': bool(pl[off + 701]),
+                'crate': bool(pl[off + 702]),
+                'is_veinmonster': bool(pl[off + 705]),
+                'is_veins': bool(pl[off + 706]),
+                'explodes': bool(pl[off + 708]),
+                'overrides': bool(pl[off + 710]),
+                'is_rubble': bool(pl[off + 712]),
+                'is_rock': bool(pl[off + 713]),
+            }
+        self._ovtypes_save = out
+        return out
+
+    def smudge_types_save(self):
+        """从存档自带 SmudgeTypeClass 向量读弹坑类型表 → `{下标: {'off','name','w','h'}}`。"""
+        memo = getattr(self, '_smtypes_save', None)
+        if memo is not None:
+            return memo
+        pl = self.plain
+        seg = self._vector_group_offsets(self.SMUDGE_TYPE_CLSID)
+        out = {}
+        for idx, off in enumerate(seg):
+            w = struct.unpack_from('<i', pl, off + 684)[0]
+            h = struct.unpack_from('<i', pl, off + 688)[0]
+            out[idx] = {'off': off, 'name': self._cstr_at(pl, off + 56, 32), 'w': max(1, w), 'h': max(1, h)}
+        self._smtypes_save = out
+        return out
+
+    def overlay_at_save(self, cx, cy):
+        """读存档里某格覆盖物详情（不查 .map、不依赖 ini）→ dict / None。"""
+        co = self.cell_offsets().get((int(cx), int(cy)))
+        if co is None:
+            return None
+        idx = struct.unpack_from('<i', self.plain, co + self.CELL_OVERLAY_OFF)[0]
+        if idx == -1:
+            return None
+        info = self.overlay_types_save().get(idx)
+        if info is None:
+            return {'x': int(cx), 'y': int(cy), 'idx': idx, 'name': '#%d' % idx, 'unknown_type': True}
+        d = {'x': int(cx), 'y': int(cy), 'idx': idx}
+        d.update(info)
+        d['data'] = self.plain[co + self.CELL_OVERLAY_DATA_OFF]
+        d['passability'] = struct.unpack_from('<i', self.plain, co + self.CELL_PASSABILITY_OFF)[0]
+        return d
+
+    def smudge_at_save(self, cx, cy):
+        """读存档里某格弹坑详情（含所属弹坑块原点与尺寸）→ dict / None。"""
+        co = self.cell_offsets().get((int(cx), int(cy)))
+        if co is None:
+            return None
+        pl = self.plain
+        idx = struct.unpack_from('<i', pl, co + self.CELL_SMUDGE_OFF)[0]
+        if idx == -1:
+            return None
+        info = self.smudge_types_save().get(idx) or {'name': '#%d' % idx, 'w': 1, 'h': 1}
+        w, h = max(1, info['w']), max(1, info['h'])
+        data = pl[co + 307]
+        x, y = int(cx), int(cy)
+        ox, oy = x - (data % w), y - (data // w)
+        return {'x': x, 'y': y, 'idx': idx, 'name': info['name'], 'w': w, 'h': h,
+                'ox': ox, 'oy': oy, 'smudge_data': data}
+
+    def overlay_restricted_reason(self, idx, for_new=True):
+        """返回该覆盖物索引不支持删/建的中文原因；支持则返回 None。
+
+        与玩家约定首版不碰：桥梁/桥面类（含低桥）、矿脉藤蔓/矿脉洞。
+        箱子（Crate）读档时引擎强制清除（CellClass::Load），所以**禁止新建**，但删除允许。
+        """
+        info = self.overlay_types_save().get(idx)
+        name = (info['name'] if info else '') or ''
+        up = name.upper()
+        is_bridge = (bool(info and info.get('overrides'))
+                     or 'BRIDGE' in up or 'LOBRDG' in up or 'LOBRDB' in up
+                     or idx in (24, 25) or 0xCD <= idx <= 0xE6)
+        if is_bridge:
+            return '桥梁/桥面类覆盖物牵扯桥墩、桥头与桥面通行标志，暂不支持' + ('新建' if for_new else '删除')
+        is_vein = bool(info and (info.get('is_veins') or info.get('is_veinmonster'))) or 'VEIN' in up
+        if is_vein:
+            return '矿脉藤蔓/矿脉洞与矿脉怪联动，暂不支持' + ('新建' if for_new else '删除')
+        if for_new and (bool(info and info.get('crate')) or 'CRATE' in up or 'BOX' in up):
+            return '箱子类覆盖物在引擎读档时会被强制清除，新建不会保留'
+        return None
+
+    def _after_overlay_edit(self):
+        """覆盖物/弹坑原地写入后清按内容缓存（这些缓存键只看明文长度，原地改不会自动失效）。"""
+        self._ovlcells = None
+        self._ovldata = None
+
+    def _overlay_land_passable_modes(self, pl, cells):
+        """统计本档「同 LandType 无覆盖物格」的 Passability 众数 → `{land_type: passable}`。"""
+        stat = {}
+        for co in cells.values():
+            if co + 260 > len(pl):
+                continue
+            if struct.unpack_from('<i', pl, co + self.CELL_OVERLAY_OFF)[0] != -1:
+                continue
+            land = struct.unpack_from('<i', pl, co + self.CELL_LAND_OFF)[0]
+            p = struct.unpack_from('<i', pl, co + self.CELL_PASSABILITY_OFF)[0]
+            stat.setdefault(land, {}).setdefault(p, 0)
+            stat[land][p] += 1
+        return {land: max(d.items(), key=lambda kv: kv[1])[0] for land, d in stat.items() if d}
+
+    def _overlay_target_passability(self, pl, co, ov_idx, land_modes, ots):
+        """按源码 CellClass::Recalc_Passability 计算写入后的 Passability。"""
+        if ov_idx is not None and ov_idx != -1:
+            info = ots.get(ov_idx) or {}
+            if info.get('crushable'):
+                return self.PASS_CRUSH
+            if info.get('wall'):
+                return self.PASS_BLOCKED
+            if info.get('is_rock'):
+                return self.PASS_NO
+            if info.get('is_rubble'):
+                return self.PASS_LAND
+            return struct.unpack_from('<i', pl, co + self.CELL_PASSABILITY_OFF)[0]
+        land = struct.unpack_from('<i', pl, co + self.CELL_LAND_OFF)[0]
+        if land in land_modes:
+            return land_modes[land]
+        cur = struct.unpack_from('<i', pl, co + self.CELL_PASSABILITY_OFF)[0]
+        if cur in (self.PASS_BLOCKED, self.PASS_NO):
+            return self.PASS_LAND
+        return cur
+
+    def _wall_icon_at(self, pl, cells, x, y, ov_idx):
+        """计算某格墙在 `(x,y)` 处的低 4 位连接掩码（同 Overlay 索引判定，实测吻合率 1.0）。"""
+        icon = 0
+        for bit, (dx, dy) in ((1, (0, -1)), (2, (1, 0)), (4, (0, 1)), (8, (-1, 0))):
+            co = cells.get((x + dx, y + dy))
+            if co is None:
+                continue
+            if struct.unpack_from('<i', pl, co + self.CELL_OVERLAY_OFF)[0] == ov_idx:
+                icon |= bit
+        return icon
+
+    def _refresh_walls_around(self, pl, cells, points):
+        """刷新 points 及其四正方向邻格中所有墙格的 `OverlayData` 低 4 位连接掩码（保留高 4 位损坏阶段）。"""
+        targets = set()
+        for (x, y) in points:
+            targets.add((x, y))
+            for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+                targets.add((x + dx, y + dy))
+        ots = self.overlay_types_save()
+        n = 0
+        for (x, y) in sorted(targets):
+            co = cells.get((x, y))
+            if co is None:
+                continue
+            idx = struct.unpack_from('<i', pl, co + self.CELL_OVERLAY_OFF)[0]
+            if idx == -1 or not (ots.get(idx) or {}).get('wall'):
+                continue
+            old = pl[co + self.CELL_OVERLAY_DATA_OFF]
+            new = (old & 0xF0) | self._wall_icon_at(pl, cells, x, y, idx)
+            if new != old:
+                pl[co + self.CELL_OVERLAY_DATA_OFF] = new
+                n += 1
+        return n
+
+    def remove_overlays(self, xy_list, force=False):
+        """删除指定格集合的覆盖物（原地写，长度不变）。返回统计与明细 dict。
+
+        同步处理：OverlayTypeIndex→-1、OverlayData→0、Passability 按无覆盖物规则恢复；
+        涉及墙时刷新周围四正方向邻格的墙连接码（源码 Wall_Update 规则）。
+        """
+        pl = bytearray(self.plain)
+        cells = self.cell_offsets()
+        ots = self.overlay_types_save()
+        removed, skipped = [], []
+        wall_touch = set()
+        for (x, y) in xy_list:
+            x, y = int(x), int(y)
+            co = cells.get((x, y))
+            if co is None:
+                skipped.append(((x, y), '地图外或无此格'))
+                continue
+            idx = struct.unpack_from('<i', pl, co + self.CELL_OVERLAY_OFF)[0]
+            if idx == -1:
+                continue
+            reason = self.overlay_restricted_reason(idx, for_new=False)
+            if reason and not force:
+                skipped.append(((x, y), reason))
+                continue
+            info = ots.get(idx) or {}
+            struct.pack_into('<i', pl, co + self.CELL_OVERLAY_OFF, -1)
+            pl[co + self.CELL_OVERLAY_DATA_OFF] = 0
+            if info.get('wall'):
+                struct.pack_into('<i', pl, co + self.CELL_WALL_OWNER_OFF, -1)
+                wall_touch.add((x, y))
+            removed.append({'x': x, 'y': y, 'idx': idx, 'name': info.get('name') or ('#%d' % idx)})
+        if removed or wall_touch:
+            land_modes = self._overlay_land_passable_modes(pl, cells)
+            for r in removed:
+                co = cells[(r['x'], r['y'])]
+                struct.pack_into('<i', pl, co + self.CELL_PASSABILITY_OFF,
+                                 self._overlay_target_passability(pl, co, -1, land_modes, ots))
+            refreshed = self._refresh_walls_around(pl, cells, wall_touch)
+            self.plain = pl
+            self._after_overlay_edit()
+        else:
+            refreshed = 0
+        return {'removed': len(removed), 'skipped': skipped, 'items': removed,
+                'walls_refreshed': refreshed}
+
+    def remove_overlay(self, cx, cy, force=False):
+        """单格删除覆盖物包装。"""
+        return self.remove_overlays([(int(cx), int(cy))], force=force)
+
+    def add_overlay(self, cx, cy, ov_type, data=None, overwrite=False):
+        """在指定格新建普通覆盖物（原地写，长度不变）。
+
+        `ov_type`：覆盖物类型下标 int 或英文 ID 名（如 'GASAND'、'GAWALL'、'GOLD1'，大小写不敏感）。
+        `data`：OverlayData（矿=密度默认 1；墙=自动算连接掩码无需指定；其它默认 0）。
+        `overwrite=True` 时允许替换该格已有的普通覆盖物。
+        """
+        cx, cy = int(cx), int(cy)
+        ots = self.overlay_types_save()
+        if isinstance(ov_type, str) and not ov_type.strip().lstrip('-').isdigit():
+            nm = ov_type.strip().upper()
+            matches = [i for i, v in ots.items() if v['name'].upper() == nm]
+            if not matches:
+                # 前缀/包含匹配兜底（如输入 SAND 找不到时给出明确报错）
+                raise ValueError('存档覆盖物类型表里找不到类型名 %r' % ov_type)
+            ov_idx = matches[0]
+        else:
+            ov_idx = int(ov_type)
+        info = ots.get(ov_idx)
+        if info is None:
+            raise ValueError('覆盖物类型索引 %d 不在存档类型表中（共 %d 种）' % (ov_idx, len(ots)))
+        reason = self.overlay_restricted_reason(ov_idx, for_new=True)
+        if reason:
+            raise ValueError('%s（%s）' % (reason, info['name']))
+
+        pl = bytearray(self.plain)
+        cells = self.cell_offsets()
+        co = cells.get((cx, cy))
+        if co is None:
+            raise ValueError('地图外或无此格 (%d,%d)' % (cx, cy))
+        # 源码 OverlayClass::Unlimbo：格子上有 Terrain 对象（树/石头）时拒绝放置覆盖物
+        if self.terrain_at(cx, cy) is not None:
+            raise ValueError('该格 (%d,%d) 上有地形对象（树/石头等），引擎规则不允许叠放覆盖物' % (cx, cy))
+        cur_idx = struct.unpack_from('<i', pl, co + self.CELL_OVERLAY_OFF)[0]
+        wall_touch = set()
+        if cur_idx != -1:
+            if not overwrite:
+                raise ValueError('该格已有覆盖物（类型 #%d），如需替换请勾选覆盖' % cur_idx)
+            old_info = ots.get(cur_idx) or {}
+            r_old = self.overlay_restricted_reason(cur_idx, for_new=False)
+            if r_old:
+                raise ValueError('原有覆盖物不能覆盖：' + r_old)
+            if old_info.get('wall'):
+                wall_touch.add((cx, cy))
+        # 格子须存在且非占用单位格？覆盖物与单位可以共存（如矿上站兵），无需拦截。
+
+        land_modes = self._overlay_land_passable_modes(pl, cells)
+        struct.pack_into('<i', pl, co + self.CELL_OVERLAY_OFF, ov_idx)
+        if info.get('wall'):
+            pl[co + self.CELL_OVERLAY_DATA_OFF] = 0
+            wall_touch.add((cx, cy))
+        elif info.get('tiberium'):
+            d = 1 if data is None else int(data)
+            pl[co + self.CELL_OVERLAY_DATA_OFF] = max(1, min(15, d))
+        else:
+            d = 0 if data is None else int(data)
+            pl[co + self.CELL_OVERLAY_DATA_OFF] = max(0, min(255, d))
+
+        struct.pack_into('<i', pl, co + self.CELL_PASSABILITY_OFF,
+                         self._overlay_target_passability(pl, co, ov_idx, land_modes, ots))
+        if info.get('wall'):
+            # WallOwnerIndex 参考本档同类墙现有值（多为 -1）
+            owners = [struct.unpack_from('<i', pl, c2 + self.CELL_WALL_OWNER_OFF)[0]
+                      for (x2, y2), c2 in cells.items()
+                      if struct.unpack_from('<i', pl, c2 + self.CELL_OVERLAY_OFF)[0] == ov_idx]
+            wown = -1
+            if owners:
+                import collections as _c
+                wown = _c.Counter(owners).most_common(1)[0][0]
+            struct.pack_into('<i', pl, co + self.CELL_WALL_OWNER_OFF, wown)
+            self._refresh_walls_around(pl, cells, wall_touch)
+            # 注意上面 _refresh_walls_around 只刷现有墙；本格也是墙会被一并刷上正确 icon
+
+        self.plain = pl
+        self._after_overlay_edit()
+        return {'x': cx, 'y': cy, 'idx': ov_idx, 'name': info['name'],
+                'data': pl[co + self.CELL_OVERLAY_DATA_OFF],
+                'passability': struct.unpack_from('<i', pl, co + self.CELL_PASSABILITY_OFF)[0]}
+
+    def _smudge_rect_ops(self, pl, cells, cx, cy, smtypes):
+        """返回删除 (cx,cy) 所属那一整块弹坑需要改写的 (co, idx, name) 列表（不执行写入）。"""
+        co = cells.get((cx, cy))
+        if co is None:
+            return []
+        idx = struct.unpack_from('<i', pl, co + self.CELL_SMUDGE_OFF)[0]
+        if idx == -1:
+            return []
+        info = smtypes.get(idx) or {'w': 1, 'h': 1, 'name': '#%d' % idx}
+        w, h = max(1, info['w']), max(1, info['h'])
+        data = pl[co + 307]
+        ox, oy = cx - (data % w), cy - (data // w)
+        out = []
+        for yy in range(oy, oy + h):
+            for xx in range(ox, ox + w):
+                c2 = cells.get((xx, yy))
+                if c2 is not None:
+                    out.append((c2, idx, info['name'], (xx, yy)))
+        return out
+
+    def remove_smudge_at(self, cx, cy):
+        """删除某格所属的**整块**弹坑（与引擎删弹坑口径一致，避免留下半块残图）。"""
+        cx, cy = int(cx), int(cy)
+        pl = bytearray(self.plain)
+        cells = self.cell_offsets()
+        ops = self._smudge_rect_ops(pl, cells, cx, cy, self.smudge_types_save())
+        if not ops:
+            return {'removed_cells': 0, 'name': None, 'cx': cx, 'cy': cy}
+        idx, name = ops[0][1], ops[0][2]
+        for c2, _i, _nm, _xy in ops:
+            struct.pack_into('<i', pl, c2 + self.CELL_SMUDGE_OFF, -1)
+            pl[c2 + 307] = 0
+        self.plain = pl
+        return {'removed_cells': len(ops), 'smudge_idx': idx, 'name': name, 'cx': cx, 'cy': cy}
+
+    def clear_all_smudges(self):
+        """全图清除所有弹坑/污染痕迹 —— 与触发行为 118（Clear_Smudges）完全等价。"""
+        pl = bytearray(self.plain)
+        cells = self.cell_offsets()
+        smtypes = self.smudge_types_save()
+        visited_blocks = set()
+        blocks, touched = 0, set()
+        for (x, y), co in sorted(cells.items(), key=lambda kv: kv[1]):
+            if co in touched:
+                continue
+            if struct.unpack_from('<i', pl, co + self.CELL_SMUDGE_OFF)[0] == -1:
+                continue
+            ops = self._smudge_rect_ops(pl, cells, x, y, smtypes)
+            blocks += 1
+            for c2, _i, _nm, _xy in ops:
+                touched.add(c2)
+                struct.pack_into('<i', pl, c2 + self.CELL_SMUDGE_OFF, -1)
+                pl[c2 + 307] = 0
+        if touched:
+            self.plain = pl
+        return {'blocks': blocks, 'cells': len(touched)}
+
+    # ---------- 地形对象 Terrain（树/石头/路牌等）删除与新建 ----------
+
+    def terrain_type_table(self):
+        """从存档自带 TerrainTypeClass 向量读树种/地形类型表 → `{type_key: dict}`。
+
+        树的 `type_ptr`（帧 `off+0xDC`）就是类型记录的 `off+16` 自键。
+        每条含：`{'off','name','key','hp','bits_t','bits_s'}`（字段偏移均经跨档实测核对）。
+        """
+        memo = getattr(self, '_terrtype_table', None)
+        if memo is not None:
+            return memo
+        pl = self.plain
+        pos, i = [], 0
+        while True:
+            j = pl.find(self.TERRAIN_TYPE_CLSID, i)
+            if j < 0:
+                break
+            pos.append(j)
+            i = j + 1
+        out = {}
+        for off in pos:
+            if off + 708 > len(pl):
+                continue
+            key = struct.unpack_from('<I', pl, off + 16)[0]
+            nm = self._cstr_at(pl, off + 56, 32)
+            hp = struct.unpack_from('<i', pl, off + 180)[0]
+            bt = struct.unpack_from('<i', pl, off + 700)[0]
+            bs = struct.unpack_from('<i', pl, off + 704)[0]
+            if not key or not (0 <= bt <= 7 and 0 <= bs <= 7):
+                continue
+            out[key] = {'off': off, 'name': nm, 'key': key, 'hp': hp, 'bits_t': bt, 'bits_s': bs}
+        self._terrtype_table = out
+        return out
+
+    def terrain_type_key_by_name(self, name):
+        """按类型名（如 'TREE01'，大小写不敏感）找类型自键 → int / None。"""
+        nm = str(name).strip().upper()
+        for k, v in self.terrain_type_table().items():
+            if v['name'].upper() == nm:
+                return k
+        return None
+
+    def _terrain_occ_mask_for_type(self, type_ptr):
+        """推某树种在本档地图上的实际占格掩码（OccupationFlags 低 5 位中的 0x1C 部分）。
+
+        源码 Set_Occupy_Bit 按 Temperate/SnowOccupationBits 置 0x04/0x08/0x10；本档没有剧场字段，
+        故优先用「本档该类型已有树的 OccupationFlags & 0x1C 众数」——直接等于地图实际掩码。
+        档内还没有该类型时按温/雪两套理论值（bits_t/bits_s）择与本档其它树掩码更接近者。
+        """
+        pl = self.plain
+        cells = self.cell_offsets()
+        same, all_v = {}, []
+        want_tt = self.terrain_type_table().get(type_ptr) or {}
+        for t in self.terrain_objects():
+            co = cells.get((t['x'], t['y']))
+            if co is None:
+                continue
+            m = struct.unpack_from('<I', pl, co + self.CELL_OCC_KIND_OFF)[0] & self.CELL_OCC_FLAGS_TERRAIN_MASK
+            if not m:
+                continue
+            all_v.append(m)
+            if t['type_ptr'] == type_ptr:
+                same[m] = same.get(m, 0) + 1
+        if same:
+            return max(same.items(), key=lambda kv: kv[1])[0]
+        bt, bs = want_tt.get('bits_t', 4), want_tt.get('bits_s', 4)
+
+        def b2m(bits):
+            return ((0x04 if bits & 1 else 0) | (0x08 if bits & 2 else 0) | (0x10 if bits & 4 else 0))
+        mt, ms = b2m(bt), b2m(bs)
+        if not all_v:
+            return mt or 0x10
+        from collections import Counter
+        mode_m = Counter(all_v).most_common(1)[0][0]
+        return mt if abs(bin(mt ^ mode_m).count('1') <= bin(ms ^ mode_m).count('1')) else ms
+
+    def _terrain_group_span(self, pl, off):
+        """定位某 Terrain 记录所在的 `Terrains` 向量组 → `(cnt_pos, g0, n, stride=244)`。"""
+        g = self.TERRAIN_GUID
+        g0 = off
+        while g0 - self.TERRAIN_SIZE >= 0 and pl[g0 - self.TERRAIN_SIZE:g0 - self.TERRAIN_SIZE + 16] == g:
+            g0 -= self.TERRAIN_SIZE
+        g1 = off + self.TERRAIN_SIZE
+        while g1 + 16 <= len(pl) and pl[g1:g1 + 16] == g:
+            g1 += self.TERRAIN_SIZE
+        n = (g1 - g0) // self.TERRAIN_SIZE
+        cnt_pos = g0 - 4
+        if n <= 0 or cnt_pos < 0 or struct.unpack_from('<I', pl, cnt_pos)[0] != n:
+            raise RuntimeError('定位 Terrains 组计数失败（段长 %d 与组首前 u32 不符）⇒ 拒绝删改' % n)
+        return cnt_pos, g0, n, self.TERRAIN_SIZE
+
+    def remove_terrain_objects(self, targets, audit=False):
+        """批量删除 Terrain 对象（树/石头等）→ 统计 dict。
+
+        参数 `targets`：元素为 `terrain_objects()` 的记录 dict、记录帧起点 `off` int、或 `(x, y)` 元组。
+        任何一步校验失败或产生未清除的指针引用时回滚内存并抛异常（绝不污染存档）。
+        """
+        orig_plain = self.plain
+        orig_records = self.records
+        pl = bytearray(orig_plain)
+        try:
+            all_t = self.terrain_objects()
+            by_off = {t['off']: t for t in all_t}
+            picked = {}
+            for tg in targets:
+                if isinstance(tg, dict):
+                    off = tg['off']
+                elif isinstance(tg, (tuple, list)):
+                    hit = self.terrain_at(tg[0], tg[1])
+                    if hit is None:
+                        continue
+                    off = hit['off']
+                else:
+                    off = int(tg)
+                if off in by_off:
+                    picked[off] = by_off[off]
+            if not picked:
+                return {'removed': 0, 'items': [], 'msg': '没有可删除的地形对象'}
+
+            cells = self.cell_offsets()
+            gmap = self._cell_chain_gmap(pl)
+            del_offs = sorted(picked.keys(), reverse=True)
+            del_keys = {picked[o]['key'] for o in del_offs}
+            cnt_pos, _g0, n_grp, stride = self._terrain_group_span(pl, del_offs[0])
+            # 确认所有目标都在同一个组内（若跨多段，分别定位并各自减组计数）
+            group_cnts = {}
+            for o in del_offs:
+                cp, _a, n0, _st = self._terrain_group_span(pl, o)
+                group_cnts[cp] = (n0, group_cnts.get(cp, (n0, 0))[1] + 1)
+
+            adj_points = []
+            chain_fail = []
+            for o in del_offs:
+                t = picked[o]
+                key = t['key']
+                co = cells.get((t['x'], t['y']))
+                if co is not None:
+                    # 从格占用链摘除（自动维护链头或前驱 Next）
+                    head = struct.unpack_from('<I', pl, co + self.CELL_HEAD_OFF)[0]
+                    if head != 0:
+                        # 先看 key 是否在链上
+                        cur, seen = head, set()
+                        in_chain = False
+                        while cur and cur not in seen:
+                            seen.add(cur)
+                            if cur == key:
+                                in_chain = True
+                                break
+                            gg = gmap.get(cur)
+                            if gg is None:
+                                break
+                            cur = struct.unpack_from('<I', pl, gg + self.OBJ_NEXT_OFF)[0]
+                        if in_chain:
+                            ru = self._cell_chain_unlink(pl, co, key, gmap)
+                            if not ru.get('ok'):
+                                chain_fail.append((key, ru.get('note')))
+                    # OccupationFlags：链上已无其它对象时清 0x1C，仍有其它对象时只清 0x10 保护步兵子格
+                    rem_head = struct.unpack_from('<I', pl, co + self.CELL_HEAD_OFF)[0]
+                    fflags = struct.unpack_from('<I', pl, co + self.CELL_OCC_KIND_OFF)[0]
+                    if rem_head == 0:
+                        struct.pack_into('<I', pl, co + self.CELL_OCC_KIND_OFF,
+                                         fflags & ~self.CELL_OCC_FLAGS_TERRAIN_MASK)
+                    else:
+                        struct.pack_into('<I', pl, co + self.CELL_OCC_KIND_OFF,
+                                         fflags & ~self.CELL_KIND_TERRAIN)
+                    # 8 邻格 AdjacentObjectCount 减 1（源码 TerrainClass::Limbo）
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            if dx == 0 and dy == 0:
+                                continue
+                            nc = cells.get((t['x'] + dx, t['y'] + dy))
+                            if nc is not None and nc + self.CELL_ADJ_OBJ_COUNT_OFF < len(pl):
+                                p = nc + self.CELL_ADJ_OBJ_COUNT_OFF
+                                v = pl[p]
+                                if v > 0:
+                                    pl[p] = v - 1
+            if chain_fail:
+                raise RuntimeError('部分树的格子占用链摘除失败：%r' % chain_fail[:4])
+
+            # 删记录字节（从大到小）+ 各自组计数减对应条数
+            for o in del_offs:
+                del pl[o:o + stride]
+            for cp, (n0, dec) in group_cnts.items():
+                struct.pack_into('<I', pl, cp, struct.unpack_from('<I', pl, cp)[0] - dec)
+
+            # ---- ③ 剔纯键登记表条目（严格保护对象内部字节不被误删） ----
+            # ★2026-12-31 跨档抓到的事故教训（QS_20261118 0→12 悬空）：
+            #   共用 sweep_key_refs() 里「[u32 1][key] 单元素向量启发式」会把 BuildingClass 内部
+            #   「值 1 后面恰好存了树自键的 Swizzle 槽」误判成向量项并**删掉 4 字节**，
+            #   导致该建筑内部后续字段整体错位 4B（vtable 还在但指针槽全歪 → Swizzle 悬空弹框）。
+            #   ⇒ 本方法铁律：**任何 del 4 字节的表项区间都绝不能落在已识别对象记录 [ci, ci+20+size) 内**；
+            #      对象内部 Swizzle 槽的残留引用一律**原地写 0**（swizzle.cpp：id==0 直接 return，不改长度）。
+            defs = self._swizzle_defs()
+            obj_spans = []
+            for raw, size, _offs in defs:
+                q = pl.find(raw)
+                while q >= 0:
+                    if q + 24 <= len(pl):
+                        vt = struct.unpack_from('<I', pl, q + 20)[0]
+                        if 0x7C0000 <= vt <= 0x800000:
+                            obj_spans.append((q, q + 20 + size))
+                    q = pl.find(raw, q + 16)
+
+            obj_spans.sort()
+
+            def overlaps_obj(s, e):
+                # 找起点 < e 且终点 > s 的对象段（用二分加速）
+                import bisect as _bis
+                starts = _starts_cache[0]
+                idx = _bis.bisect_right(starts, s) - 1
+                # 向前回看少数几个长对象即可（对象裸块最大 ~90KB，表项不跨对象）
+                for j in range(max(0, idx - 40), idx + 1):
+                    a, b = obj_spans[j]
+                    if b > s and a < e:
+                        return True
+                return False
+            _starts_cache = [[a for a, _b in obj_spans]]
+
+            self.plain = pl
+            self._invalidate_if_shifted()
+            self._terrobjs = None
+            alive_keys = [t['key'] for t in self.terrain_objects()]
+            tab_cands = {}
+            if alive_keys:
+                for (coff, cnt, eoff) in self._locate_key_lists(alive_keys):
+                    tab_cands[coff] = (cnt, eoff)
+            # 少量被删 key 的 _key_tables 补充（兜住 _locate_key_lists 漏掉的纯键表）
+            for k in sorted(del_keys)[:24]:
+                for tb in self._key_tables(k):
+                    coff, cnt, eoff = tb['count_pos'], tb['n'], tb['first']
+                    if coff + 4 == eoff and cnt >= 5:
+                        tab_cands.setdefault(coff, (cnt, eoff))
+
+            for coff in sorted(tab_cands.keys(), reverse=True):
+                if not (0 <= coff <= len(pl) - 4):
+                    continue
+                cnt = struct.unpack_from('<I', pl, coff)[0]
+                eoff = coff + 4
+                if cnt < 5 or cnt != tab_cands[coff][0] or eoff + 4 * cnt > len(pl):
+                    continue
+                if overlaps_obj(coff, eoff + 4 * cnt):
+                    continue
+                hits = [t for t in range(cnt)
+                        if struct.unpack_from('<I', pl, eoff + 4 * t)[0] in del_keys]
+                for t in sorted(hits, reverse=True):
+                    del pl[eoff + 4 * t:eoff + 4 * t + 4]
+                if hits:
+                    struct.pack_into('<I', pl, coff, cnt - len(hits))
+
+            # ---- ④ 对象内部所有 Swizzle 指针槽里仍指向被删自键的：原地写 0（长度不变） ----
+            zeroed_slots = 0
+            for raw, size, offs in defs:
+                if not offs:
+                    continue
+                q = pl.find(raw)
+                while q >= 0:
+                    if q + 24 <= len(pl) and 0x7C0000 <= struct.unpack_from('<I', pl, q + 20)[0] <= 0x800000:
+                        t_off = q + 20
+                        for o in offs:
+                            sp = t_off + o
+                            if sp + 4 <= len(pl) and struct.unpack_from('<I', pl, sp)[0] in del_keys:
+                                struct.pack_into('<I', pl, sp, 0)
+                                zeroed_slots += 1
+                    q = pl.find(raw, q + 16)
+
+            self._terrobjs = None
+            self._terrtype_table = None
+
+            dang = self.audit_swizzle_dangling()[0] if audit else []
+            bad_new = [p for (p, v) in dang if v in del_keys]
+            if bad_new:
+                raise RuntimeError('删除后仍有 Swizzle 槽指向被删树自键：%r' % bad_new[:5])
+
+            self.records = self._scan_records()
+            self._invalidate_if_shifted()
+            self._terrobjs = None
+            self._terrtype_table = None
+            self._after_overlay_edit()
+            return {'removed': len(del_offs), 'keys': sorted(del_keys),
+                    'group_before': n_grp, 'items': [{'off': o, 'x': picked[o]['x'], 'y': picked[o]['y'],
+                                                      'type': picked[o]['type']} for o in del_offs],
+                    'dangling_total': (len(dang) if audit else None)}
+        except Exception:
+            self.plain = orig_plain
+            self.records = orig_records
+            self._terrobjs = None
+            self._unsafe_leftover = None
+            self._after_overlay_edit()
+            raise
+
+    def remove_terrain_at(self, cx, cy):
+        """删除指定格上的 Terrain 对象（没有则返回 removed=0）。"""
+        return self.remove_terrain_objects([(int(cx), int(cy))])
+
+    def add_terrain_object(self, type_name, cx, cy, hp=None, audit=False, register_table=True):
+        """在指定格新建 Terrain 对象（树/石头等，克隆 244B 骨架 + 换目标树种/坐标/血量）。
+
+        `type_name`：类型名（如 'TREE01'，须在本档 TerrainType 表内）或类型自键 int。
+        新自键登记进「树全覆盖的全局对象登记表」，写入格占用链/OccupationFlags/邻格计数。
+        """
+        cx, cy = int(cx), int(cy)
+        tt = self.terrain_type_table()
+        if isinstance(type_name, int):
+            type_key = type_name
+            tinfo = tt.get(type_key)
+        else:
+            type_key = self.terrain_type_key_by_name(type_name)
+            tinfo = tt.get(type_key) if type_key else None
+        if not tinfo:
+            raise ValueError('树种/地形类型 %r 不在本档 TerrainType 类型表里' % (type_name,))
+
+        orig_plain = self.plain
+        orig_records = self.records
+        try:
+            pl = bytearray(orig_plain)
+            cells = self.cell_offsets()
+            co = cells.get((cx, cy))
+            if co is None:
+                raise ValueError('地图外或无此格 (%d,%d)' % (cx, cy))
+            if self.terrain_at(cx, cy) is not None:
+                raise ValueError('该格 (%d,%d) 已有地形对象（树/石头）' % (cx, cy))
+            if struct.unpack_from('<I', pl, co + self.CELL_HEAD_OFF)[0] != 0:
+                raise ValueError('该格 (%d,%d) 占用链非空（已有单位/建筑等对象），不放树以免叠占' % (cx, cy))
+
+            # 选模板：优先同类型健康树，其次任意健康树
+            tobjs = self.terrain_objects()
+            tpl = None
+            for t in tobjs:
+                if t['type_ptr'] == type_key and t.get('hp', 0) > 0 and pl[t['off'] + 224:t['off'] + 226] == b'\x00\x00':
+                    tpl = t
+                    break
+            if tpl is None:
+                for t in tobjs:
+                    if t.get('hp', 0) > 0 and pl[t['off'] + 224:t['off'] + 226] == b'\x00\x00':
+                        tpl = t
+                        break
+            if tpl is None:
+                raise RuntimeError('本档没有任何健康 Terrain 对象可作克隆骨架')
+
+            # 分配不冲突的新自键（Swizzle 用键，取 0x7E000001 段全文唯一值，与 add_unit_by_synth 一致）
+            new_key = 0x7E000001
+            while pl.find(struct.pack('<I', new_key)) >= 0:
+                new_key += 4
+
+            # ★★2026-12-31 游戏实测修复（T5 重载弹框 double-free 根因）：
+            #   AbstractClass 的 UniqueID（this+16 → 帧 off+36）被 TargetTracker 等索引表用作查找/移除键。
+            #   克隆时只改 Swizzle 自键而不改 UniqueID ⇒ 多棵新树与模板树共用同一 UniqueID；
+            #   运行中某棵树析构时 ~TerrainClass 调 TargetTracker.Remove_Index(Fetch_ID()) 按 ID 删错节点，
+            #   已释放树的指针残留在 TargetTracker 里，重载 Clear_Scenario→Delete_All_Objects 的
+            #   「while (TargetTracker.Count()) delete Fetch_By_Position(0)」（0x5344BA）二次 delete 崩溃！
+            #   全局计数器 Scen->UniqueID 位于 plain 裸块 +532（Put_All 第一行直写 ScenarioClass 裸块），
+            #   分配新 UniqueID 后必须同步推进它，防止游戏后续自造对象时再次追上撞车。
+            scen_uid_off = 532
+            cur_scen_uid = struct.unpack_from('<I', pl, scen_uid_off)[0]
+            if not (100000 <= cur_scen_uid <= 100000000):
+                cur_scen_uid = max({struct.unpack_from('<I', pl, t['off'] + 36)[0] for t in tobjs} or {1000000})
+                scen_uid_off = None
+            # 收集本档已有 UniqueID（检查现有树的 off+36 及全部对象裸块 +36 合理范围值）
+            used_uid = set(struct.unpack_from('<I', pl, t['off'] + 36)[0] for t in tobjs)
+            uid = max(cur_scen_uid + 1, 1000001)
+            while uid in used_uid or uid < 1:
+                uid += 1
+            # 预留一点余量，把计数器再往前推，减少连续新建时追号开销
+            if scen_uid_off is not None:
+                new_scen_uid = max(cur_scen_uid, uid) + 16
+                struct.pack_into('<I', pl, scen_uid_off, new_scen_uid)
+
+            buf = bytearray(pl[tpl['off']:tpl['off'] + self.TERRAIN_SIZE])
+            struct.pack_into('<I', buf, 16, new_key)
+            struct.pack_into('<I', buf, 36, uid)
+            struct.pack_into('<I', buf, self.TERRAIN_TYPE_OFF, type_key)
+            lx, ly = (cx << 8) | 0x80, (cy << 8) | 0x80
+            struct.pack_into('<i', buf, self.TERRAIN_POS_X_OFF, lx)
+            struct.pack_into('<i', buf, self.TERRAIN_POS_Y_OFF, ly)
+            struct.pack_into('<i', buf, 0xCC, ly)          # y 的孪生副本（实测与 +0xB4 全等）
+            struct.pack_into('<I', buf, self.OBJ_NEXT_OFF, 0)   # Next 稍后由 _cell_chain_push 写入
+            struct.pack_into('<i', buf, self.TERRAIN_HP_OFF, int(tinfo['hp'] if hp is None else hp))
+            buf[224] = 0     # IsOnFire
+            buf[225] = 0     # IsCrumbling
+
+            # 若格上有矿/覆盖物：源码 TerrainClass::Unlimbo 会顶掉矿，这里只自动顶掉矿类，其它挡路覆盖物拒绝
+            cur_ov = struct.unpack_from('<i', pl, co + self.CELL_OVERLAY_OFF)[0]
+            cleared_ov = None
+            if cur_ov != -1:
+                ovinfo = self.overlay_types_save().get(cur_ov) or {}
+                if ovinfo.get('tiberium'):
+                    struct.pack_into('<i', pl, co + self.CELL_OVERLAY_OFF, -1)
+                    pl[co + self.CELL_OVERLAY_DATA_OFF] = 0
+                    cleared_ov = ovinfo.get('name')
+                else:
+                    raise ValueError('目标格有非矿覆盖物（#%d %s），请先删除该覆盖物' % (cur_ov, ovinfo.get('name')))
+
+            cnt_pos, _g0, n_grp, stride = self._terrain_group_span(pl, tpl['off'])
+            end_off = _g0 + n_grp * stride
+            pl[end_off:end_off] = bytes(buf)
+            struct.pack_into('<I', pl, cnt_pos, n_grp + 1)
+            self.plain = pl
+            self._invalidate_if_shifted()
+            self._terrobjs = None
+            if cleared_ov:
+                self._after_overlay_edit()
+
+            # 登记格占用（重算偏移后的格起点和 gmap）
+            cells2 = self.cell_offsets()
+            co2 = cells2[(cx, cy)]
+            pl = self.plain
+            # 若上面清了矿，恢复该格 Passability（矿原为 PASSABLE_CRUSH）
+            if cleared_ov:
+                land_modes = self._overlay_land_passable_modes(pl, cells2)
+                struct.pack_into('<i', pl, co2 + self.CELL_PASSABILITY_OFF,
+                                 self._overlay_target_passability(pl, co2, -1, land_modes, self.overlay_types_save()))
+            gmap = self._cell_chain_gmap(pl)
+            gmap[new_key] = end_off
+            rp = self._cell_chain_push(pl, co2, new_key, gmap, is_building=False)
+            if not rp.get('ok'):
+                raise RuntimeError('新树挂格占用链失败：%s' % rp.get('note'))
+            mask = self._terrain_occ_mask_for_type(type_key)
+            struct.pack_into('<I', pl, co2 + self.CELL_OCC_KIND_OFF,
+                             struct.unpack_from('<I', pl, co2 + self.CELL_OCC_KIND_OFF)[0] | mask)
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nc = cells2.get((cx + dx, cy + dy))
+                    if nc is not None and nc + self.CELL_ADJ_OBJ_COUNT_OFF < len(pl):
+                        p = nc + self.CELL_ADJ_OBJ_COUNT_OFF
+                        pl[p] = min(255, pl[p] + 1)
+
+            # 把 new_key 登记进「树覆盖率最高的全局对象表」（只挑覆盖多数树的表，不塞局部表）
+            ins_plan = []
+            if register_table:
+                votes = {}
+                sample_t = tobjs[:20]
+                for st in sample_t:
+                    for tb in self._key_tables(st['key']):
+                        cp = tb['count_pos']
+                        votes.setdefault(cp, {'hit': 0, 'tb': tb})['hit'] += 1
+                good_tabs = [v['tb'] for v in votes.values()
+                             if v['hit'] >= max(1, int(0.9 * len(sample_t)))]
+                # 多表时按 count_pos 倒序插入以免偏移漂移
+                for tb in sorted(good_tabs, key=lambda x: -x['count_pos']):
+                    cpos, ent, n = tb['count_pos'], tb['first'], tb['n']
+                    if 0 <= cpos < ent and ent + 4 * n <= len(pl):
+                        exists = any(struct.unpack_from('<I', pl, ent + 4 * i)[0] == new_key for i in range(n))
+                        if not exists:
+                            ins_plan.append((ent + 4 * n, cpos))
+                for ipos, cpos in sorted(ins_plan, key=lambda t: -t[0]):
+                    pl[ipos:ipos] = struct.pack('<I', new_key)
+                    struct.pack_into('<I', pl, cpos, struct.unpack_from('<I', pl, cpos)[0] + 1)
+
+            self.plain = pl
+            self._invalidate_if_shifted()
+            self._terrobjs = None
+            self._terrtype_table = None
+            self.records = self._scan_records()
+            dang = self.audit_swizzle_dangling()[0] if audit else []
+            bad_new = [p for (p, v) in dang if v == new_key]
+            if bad_new:
+                raise RuntimeError('新建后存在指向新树自键的悬空 Swizzle 槽：%r' % bad_new[:5])
+            return {'off': end_off, 'key': new_key, 'uid': uid, 'type_ptr': type_key,
+                    'type': tinfo['name'], 'x': cx, 'y': cy, 'hp': int(tinfo['hp'] if hp is None else hp),
+                    'group_after': n_grp + 1, 'tables_added': len(ins_plan)}
+        except Exception:
+            self.plain = orig_plain
+            self.records = orig_records
+            self._terrobjs = None
+            self._after_overlay_edit()
+            raise
 
     def cell_overlay_info(self, cx, cy, ini_path=None, map_path=None):
         """信息栏/放置校验用：`{index,name,label,category,blocks,source}`。
@@ -14795,8 +15726,12 @@ class SaveDoc(object):
     #             +0x1E8 读出来正是 [8,2,10,10,…]        …12/12
     #   ★`+0x1EC`（盟友）= u32 位掩码，bit i = 第 i 个 House（单阵营图是单 bit，
     #     大任务档 `SAVE0029` 里是 1627/1643 这种多 bit 联盟）—— 本版**不做读写**。
-    #   ★颜色（`Color`）在存档里是**颜色方案指针**（+0x5714/+0x5718 → 0x7E3880/0x7E38B0），
-    #     明文里根本没有 `[Colors]` 的 RGB（`DarkBlue=154,64,243` 全文件 0 命中）—— 别去碰。
+    #   ★颜色（2026-12-31 实测 SAVE057D 等 6 档纠正）：`+0x5714`/`+0x5718` 在 12 个 House 里
+    #     **全是同一个固定静态指针** `0x7E3880`/`0x7E38B0`，不是本局颜色指针！
+    #     本局各方实际颜色在序列化流 **`+0x570D`（3 字节 RGB 主色）** 与 **`+0x5710`（3 字节 RGB 副色）**
+    #     （序列化流紧凑排列、不按 4 字节对齐）：如尤里主色 (152,72,184) 紫 / 副色 (152,0,185)，
+    #     苏俄主色 (248,76,72) / 副色 (240,0,0)，中立灰。rulesmd 的 `[<House>] Color=` 只是静态默认
+    #     （如 `[YuriCountry] Color=DarkRed`），与地图/本局实际分配的颜色方案可能不同。
     #   ★`+0x1F0` 是**起始资金**（地编 `Credits=` × 100），不是当前金钱；
     #     当前金钱走 `Balance`（House +800，见 `houses()` / `set_house_money()`）。
     #   ★House 对象约 90 KB（内含 `ThreatPosedEstimates[130][130]`），定位只能按 GUID 扫。
@@ -14813,6 +15748,7 @@ class SaveDoc(object):
     HOUSE_ISHUMAN_OFF = 0x200      # u8：IsHuman（人类玩家国家标志）
     HOUSE_CURPLAYER_OFF = HOUSE_ISHUMAN_OFF   # 旧名兼容别名，勿当「当前玩家」用
     HOUSE_PLAYERCTRL_OFF = 0x201  # u8：IsPlayerControl（地编「玩家控制」）
+    HOUSE_COLOR_RGB_OFF = 0x570D  # 3 字节 RGB：本局所属方实际主色（`+0x5710` 为副色 RGB）
     HOUSE_ATTR_LIMITS = {'iq': (0, 5), 'tech': (0, 10), 'credits': (0, 2147483647)}
 
     def house_obj_off(self, house):
@@ -14841,6 +15777,26 @@ class SaveDoc(object):
             memo = (len(self.plain), pos)
             self._house_off_memo = memo
         return memo[1].get(key)
+
+    def house_rgb(self, house):
+        """读本局所属方实际主色 RGB `(r, g, b)`（`+0x570D` 三字节）；读不到或全 0 返回 None。
+
+        注意这是本局运行时颜色（地图/遭遇战分配后的颜色方案），与 `rulesmd.ini`
+        `[<House>] Color=` 静态默认值可能不同（典型：尤里默认 DarkRed，本局实际 Purple）。
+        """
+        try:
+            o = self.house_obj_off(house)
+        except Exception:
+            return None
+        if o is None:
+            return None
+        pl = self.plain
+        if o + self.HOUSE_COLOR_RGB_OFF + 3 > len(pl):
+            return None
+        r, g, b = pl[o + self.HOUSE_COLOR_RGB_OFF: o + self.HOUSE_COLOR_RGB_OFF + 3]
+        if r == 0 and g == 0 and b == 0:
+            return None
+        return (int(r), int(g), int(b))
 
     def house_attr(self, house):
         """读一个所属方的地编属性 → `{key,name,off,iq,tech,credits,player_ctrl}`。
@@ -21908,6 +22864,35 @@ class SaveDoc(object):
     def add_action(self, sid, atype, arg=0, name=None, waypoint=None, cell=None, team=None,
                    trigger=None, tag=None, tech_name=None, value2=None, rect=None,
                    text=None):
+        """给触发**追加一条行为**（事务式：任何参数/写入失败都完整回滚明文，绝不留脏序号）。
+
+        实现与参数说明见 `_add_action_impl`。
+        """
+        _orig_plain = bytes(self.plain)
+        _orig_records = self.records
+        _orig_pe = dict(self.pending_events)
+        _orig_pa = dict(self.pending_actions)
+        _orig_pt = dict(self.pending_attach)
+        try:
+            return self._add_action_impl(
+                sid, atype, arg=arg, name=name, waypoint=waypoint, cell=cell, team=team,
+                trigger=trigger, tag=tag, tech_name=tech_name, value2=value2, rect=rect,
+                text=text)
+        except Exception:
+            self.plain[:] = _orig_plain
+            self.records = _orig_records
+            self.invalidate_caches(rescan=False)
+            self.pending_events.clear()
+            self.pending_events.update(_orig_pe)
+            self.pending_actions.clear()
+            self.pending_actions.update(_orig_pa)
+            self.pending_attach.clear()
+            self.pending_attach.update(_orig_pt)
+            raise
+
+    def _add_action_impl(self, sid, atype, arg=0, name=None, waypoint=None, cell=None, team=None,
+                         trigger=None, tag=None, tech_name=None, value2=None, rect=None,
+                         text=None):
         """给触发**追加一条行为**（§193 修正版）。
 
         ★2026-10-23 修正（原实现在 7MB 小档上"静默无效"的根因）：
@@ -21951,11 +22936,8 @@ class SaveDoc(object):
         k = ((max(keys) + 0x1000) if keys else 0x02A75020) & 0xFFFFFFFF
         while pl.find(struct.pack('<I', k)) >= 0:
             k = (k + 0x1000) & 0xFFFFFFFF
-        # 物理插入点之后（含原位置恰在 pos 的对象）的行为序号 +1（先做：此时偏移还没变）
-        for a in acts:
-            if a['obj'] >= pos:
-                v = struct.unpack_from('<I', pl, a['obj'] + 0x38)[0]
-                pl[a['obj'] + 0x38:a['obj'] + 0x3C] = struct.pack('<I', v + 1)
+        # 注：后续行为序号 +1 平移挪到下方 `pl[pos:pos] = bytes(buf)` 紧前面执行 ——
+        #     保证所有参数校验 / ensure_waypoint_at 等可能抛错的步骤都先跑完（且外层有整包回滚兜底）。
         # ---- 造对象（克隆模板，清运行期指针，保留 0..36 类签名）----
         buf = bytearray(pl[tpl:tpl + ACTION_SIZE])
         for off in range(40, ACTION_SIZE, 4):
@@ -22020,11 +23002,15 @@ class SaveDoc(object):
                 struct.pack('<I', tkk)
         if atype in ACTION_TECH_NAME_TYPES:
             # `TechnoID`（帧 +104，25B 定长槽）= 科技/建筑型号串；整槽先清零再写 ≤24 字符。
-            _tname = str(tech_name if tech_name is not None
-                         else (name if atype in (106, 125) else '')).strip().upper()
+            # ★2026-12-31（审核缺陷 2）修复：旧三元 `name if atype in (106,125) else ''`
+            #   在 name=None 时经 str(None) 变成字面量 'NONE'，绕过非空检查；随后 125 分支
+            #   又用 `name or ''` 把型号槽覆盖成空串 ⇒ GUI 加 125 显示成功但型号为空。
+            _tn_src = tech_name if tech_name is not None else (
+                name if (atype in (106, 125) and name is not None) else '')
+            _tname = str(_tn_src).strip().upper()
             if atype in (106, 125) and not _tname:
-                raise RuntimeError(
-                    '行为 %d 必须给 tech_name（型号名，如 AEGIS / GAPILE / 建筑ID）' % atype)
+                raise ValueError(
+                    '行为 %d 必须给 tech_name（型号名，如 AEGIS / CABHUT / 建筑ID）' % atype)
             if _tname:
                 buf[TECH_ID_OFF:TECH_ID_OFF + TECH_ID_SIZE] = \
                     _tname.encode('ascii', 'ignore')[:TECH_ID_SIZE - 1].ljust(TECH_ID_SIZE, b'\x00')
@@ -22032,7 +23018,7 @@ class SaveDoc(object):
                 buf[OBJ_ARG_OFF:OBJ_ARG_OFF + 4] = struct.pack('<I', 0)
                 buf[ACT_VAR_OFF:ACT_VAR_OFF + 4] = struct.pack('<I', int(arg) & 0xFFFFFFFF)
         if atype == 125:
-            _n125 = str(tech_name if tech_name is not None else (name or '')).strip().upper()
+            # 型号串上面 ACTION_TECH_NAME_TYPES 块已整槽写入（这里只处理路径点落点）
             if waypoint is None and cell is None:
                 raise RuntimeError('行为 125「将建筑建于…」必须同时给型号名'
                                    '与 waypoint（路径点号）或 cell（目标格子 x,y）')
@@ -22044,8 +23030,6 @@ class SaveDoc(object):
                         raise RuntimeError('路径点号已用满且没有可复用的已有路径点')
                     wp = near[0]
                 waypoint = wp
-            buf[TECH_ID_OFF:TECH_ID_OFF + TECH_ID_SIZE] = \
-                _n125.encode('ascii', 'ignore')[:TECH_ID_SIZE - 1].ljust(TECH_ID_SIZE, b'\x00')
             buf[88:92] = struct.pack('<I', int(waypoint))
         if atype in ACTION_VALUE2_TYPES and value2 is not None:
             # 129/132 第二参数 Value2 在帧 +92（this+72）
@@ -22098,6 +23082,11 @@ class SaveDoc(object):
                 waypoint = self.ensure_waypoint_at(int(cell[0]), int(cell[1]))
             if waypoint:
                 buf[0x58:0x5C] = struct.pack('<I', int(waypoint))
+        # 物理插入点之后（含原位置恰在 pos 的对象）的行为序号 +1（此时所有校验已过，偏移也未变）
+        for a in acts:
+            if a['obj'] >= pos:
+                v = struct.unpack_from('<I', pl, a['obj'] + 0x38)[0]
+                pl[a['obj'] + 0x38:a['obj'] + 0x3C] = struct.pack('<I', v + 1)
         pl[pos:pos] = bytes(buf)
         self.invalidate_caches(rescan=True)
         pl = self.plain

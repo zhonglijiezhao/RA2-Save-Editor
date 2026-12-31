@@ -123,48 +123,20 @@ def resolve_type_choice(text, entries):
 
 class GiftPage(object):
     def _gift_build_into_map(self, b3, SUF='Surface.TFrame', LB='Surface.TLabel', MU='Muted.TLabel'):
-        """赠送建筑嵌入「地图 · 选位」页「放置」区（2026-12-30 玩家要求合并，去掉独立页签）。
+        """2026-12-31 玩家要求：「赠送（就绪到建造栏）」整排从地图页撤下，玩家直接用上方放置。
 
-        · 类型与所属方直接共用上面建筑行的 `mv_type` / `mv_house`（类型框支持手输 ID/中文名）；
-        · 「就绪未落地(侧栏)」：只写侧栏槽，不需要地图和落点，固定赠给当前玩家阵营；
-        · 「直接放好(到选中格)」：落在地图上当前点选的格子（`mv_state['sel']`）。
+        只保留底层变量与不显示的隐藏 Entry（`gift_slot2` 不 pack），使 `_gift_do`、
+        `hasattr(app, 'gift_mode' / 'gift_buildup' / 'gift_slot2')` 等内部/自检调用不报错；
+        界面不再创建「赠送 / 就绪未落地 / 直接放好 / 赠送并另存为 / 赠送设置 / 带建造动画 / 槽2」控件。
         """
         self.gift_mode = tk.StringVar(value='ready')
         self.gift_buildup = tk.BooleanVar(value=True)
-        self.gift_type = None           # 兼容旧代码 `if self.gift_type` 判断；类型统一走 mv_type
+        self.gift_type = None
         self.gift_house = None
-
-        row = ttk.Frame(b3, style=SUF)
-        row.pack(fill='x', pady=(4, 0))
-        ttk.Label(row, text='赠送', style=LB).pack(side='left')
-        ttk.Radiobutton(row, text='就绪未落地(侧栏)', variable=self.gift_mode,
-                        value='ready').pack(side='left', padx=(5, 0))
-        ttk.Radiobutton(row, text='直接放好(到选中格)', variable=self.gift_mode,
-                        value='placed').pack(side='left', padx=(4, 0))
-        ttk.Button(row, text='🎁 赠送并另存为…', command=self._gift_do).pack(side='left', padx=(6, 0))
-
-        _mbg = ttk.Menubutton(row, text='赠送设置 ▾', style='Ghost.TButton')
-        _mg = tk.Menu(_mbg, tearoff=0)
-        _mbg['menu'] = _mg
-        _mg.add_checkbutton(label='带建造动画（进游戏播一遍，播完模型/炮塔完整）',
-                            variable=self.gift_buildup)
-        _mg.add_command(label='高级：槽2 偏移(hex)…', command=self._gift_ask_slot2)
-        _mbg.pack(side='right', padx=(5, 0))
-
-        inline_g = ttk.Frame(row, style=SUF)
-        self._mv_gift_inline = inline_g
-        ttk.Checkbutton(inline_g, text='带建造动画', variable=self.gift_buildup,
-                        style='Surface.TCheckbutton').pack(side='left', padx=(0, 4))
-        ttk.Label(inline_g, text='槽2(hex)', style=MU).pack(side='left', padx=(4, 2))
-        self.gift_slot2 = ttk.Entry(inline_g, width=8)
-        self.gift_slot2.pack(side='left', padx=(0, 2))
-        self._mv_attach_tip(self.gift_slot2,
-                            '高级：槽2 偏移（hex）。只有同一会话内的档需要填；跨档一般留空。')
+        # 隐藏 Entry：不 pack ⇒ 界面上完全不出现，仅供内部方法 .get()/.insert() 兼容使用
+        self.gift_slot2 = ttk.Entry(b3, width=8)
+        self._mv_gift_inline = None
         self._mv_inline_gift_on = None
-        self._mv_attach_tip(row.winfo_children()[2],
-                            '类型 / 所属方共用上方建筑行。\n'
-                            '· 就绪未落地：在侧栏生成「就绪」图标（仅支持 TechLevel≥1 可生产建筑）。\n'
-                            '· 直接放好：放到地图上点选的格子，进游戏播一遍建造动画后模型完整。')
 
     def _gift_ask_slot2(self):
         import tkinter.simpledialog as _sd

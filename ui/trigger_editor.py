@@ -26,6 +26,8 @@ for _p in (_ROOT, os.path.join(_ROOT, 'core')):
 from editor_core import ACTION_TYPES, action_keys, event_keys
 from editor_core import ACTION_TRIG_TYPES
 from editor_core import ACTION_TAG_TYPES
+from editor_core import ACTION_RECT_TYPES, ACTION_TEXT_TYPES, ACTION_TEAM_VALUE_TYPES
+from editor_core import ACTION_VALUE2_TYPES, ACTION_TECH_NAME_TYPES
 from editor_core import ENGINE_PTYPE_TEXT
 from editor_core import EVENT_TYPES
 from editor_core import action_name
@@ -272,7 +274,8 @@ class TriggerEditor(tk.Toplevel):
         #   以前 106 只有一个参数框、又没有这一支 ⇒ 参数框空、什么都填不进去（玩家反馈）。
         self.var_ac_tech = tk.StringVar()
         self.row_tech = ttk.Frame(ac)
-        ttk.Label(self.row_tech, text='科技类型').pack(side='left')
+        self.lbl_tech = ttk.Label(self.row_tech, text='科技类型')
+        self.lbl_tech.pack(side='left')
         self.cb_ac_tech = ttk.Combobox(self.row_tech, textvariable=self.var_ac_tech, width=16)
         self.cb_ac_tech.pack(side='left', padx=6)
         self.lbl_tech_hint = ttk.Label(
@@ -281,6 +284,35 @@ class TriggerEditor(tk.Toplevel):
                  '这里 = 科技类型名，如 AEGIS / GAPILE）',
             foreground=ui_theme.T['muted'])
         self.lbl_tech_hint.pack(side='left')
+
+        # ★★ 2026-12-30（玩家：行为 40 参数不对、而且不能调整）：
+        #   源码 `TActionClass::TriggerRect` 是 4 个 int32（X, Y, Width, Height），
+        #   地编里就是「拆分」后那 4 格（左 / 上 / 宽 / 高）。这里照地编给 4 个输入框。
+        self.var_ac_rx = tk.StringVar()
+        self.var_ac_ry = tk.StringVar()
+        self.var_ac_rw = tk.StringVar()
+        self.var_ac_rh = tk.StringVar()
+        self.row_rect = ttk.Frame(ac)
+        ttk.Label(self.row_rect, text='视野矩形').pack(side='left')
+        for _lb, _v in (('左', self.var_ac_rx), ('上', self.var_ac_ry),
+                        ('宽', self.var_ac_rw), ('高', self.var_ac_rh)):
+            ttk.Label(self.row_rect, text=_lb).pack(side='left', padx=(6, 0))
+            ttk.Entry(self.row_rect, textvariable=_v, width=6).pack(side='left', padx=(2, 0))
+        ttk.Label(self.row_rect,
+                  text='（= 源码 TriggerRect 的 X / Y / Width / Height，存于行为对象 +72..+87）',
+                  foreground=ui_theme.T['muted']).pack(side='left', padx=(8, 0))
+
+        # ★★ 2026-12-30：附加数值行 ——
+        #   · 104 闪烁作战小队：帧数（+164）    · 105 对话气泡：气泡帧号 1/2/3（+164）
+        #   · 129 设置超武充能百分比 / 132 设置超武冷却总时间：Value2（+92）
+        self.var_ac_extra = tk.StringVar()
+        self.row_extra = ttk.Frame(ac)
+        self.lbl_extra = ttk.Label(self.row_extra, text='附加数值')
+        self.lbl_extra.pack(side='left')
+        ttk.Entry(self.row_extra, textvariable=self.var_ac_extra, width=10).pack(side='left', padx=6)
+        self.lbl_extra_hint = ttk.Label(self.row_extra, text='',
+                                        foreground=ui_theme.T['muted'])
+        self.lbl_extra_hint.pack(side='left')
 
         body = ttk.Frame(ac)
         body.pack(fill='both', expand=True, pady=(6, 0))
@@ -766,8 +798,18 @@ class TriggerEditor(tk.Toplevel):
             return
         self.after_change('已删事件 %s' % event_name(r['type']))
 
-    def _ac_text(self, atype, arg, team=0, waypoint=0, trigger=None, tag=None, tech=''):
+    def _ac_text(self, atype, arg, team=0, waypoint=0, trigger=None, tag=None, tech='',
+                 rect=None, text='', value2=None):
         """「参数含义」列的文字：80/107 显示「小队名 · 路径点」，触发型显示「→ 哪条触发」。"""
+        if atype in ACTION_RECT_TYPES:
+            # ★★ 2026-12-30：行为 40 = 视野矩形（左/上/宽/高），与地编 4 格同序
+            try:
+                _r = tuple(rect) if rect else (int(arg or 0), 0, 0, 0)
+                return '左 %s 上 %s 宽 %s 高 %s' % _r
+            except Exception:
+                return '左 %s 上 ? 宽 ? 高 ?' % arg
+        if atype in ACTION_TEXT_TYPES:
+            return '文本 → %s' % (text or '（未填 CSF 标签）')
         if atype == 106:
             # ★2026-11-17：106 设置科技等级 = 科技类型（+104 ASCII）+ 等级（+164）。
             #   等级 0–10 可建造；-1 或大于 10 = 不可建造（玩家口径），显示时标出来。
@@ -789,7 +831,12 @@ class TriggerEditor(tk.Toplevel):
             nm = nm or ('小队 %08X' % team if team else '（没选小队）')
             if atype in self.doc.SPAWN_ACTIONS:
                 return '%s · 路径点 %s' % (nm, waypoint)
+            if atype in ACTION_TEAM_VALUE_TYPES:
+                return '%s · %s %s' % (nm, '闪烁帧数' if atype == 104 else '气泡帧号', arg)
             return nm
+        if atype in ACTION_VALUE2_TYPES:
+            return '超武槽位 %s · %s %s' % (arg, '充能%' if atype == 129 else '冷却',
+                                          value2 if value2 is not None else 0)
         if atype == self.doc.CRATE_ACTION:
             # ★★2026-11-05：`108 创建工具箱` = 奖励箱类型（+164）+ **路径点（+0x58）**
             box = self.doc._arg_text(action_ptype(atype), arg) or '（未设置）'
@@ -897,12 +944,21 @@ class TriggerEditor(tk.Toplevel):
                     tm, wp = 0, 0
                     tg = None
                     ttag = None
+                _irect = it.get('rect') if isinstance(it, dict) else None
+                _itext = (it.get('text') if isinstance(it, dict) else '') or ''
+                if t in ACTION_RECT_TYPES:
+                    _argcol = ','.join(str(x) for x in (_irect or (a, 0, 0, 0)))
+                elif t in ACTION_TEXT_TYPES:
+                    _argcol = _itext
+                else:
+                    _argcol = (ttag if t in ACTION_TAG_TYPES else
+                               (wp if t in self.doc.SPAWN_ACTIONS else a))
                 self.tv_ac.insert('', 'end', iid=str(i), values=(
-                    i, t, action_name(t),
-                    (ttag if t in ACTION_TAG_TYPES else
-                     (wp if t in self.doc.SPAWN_ACTIONS else a)),
+                    i, t, action_name(t), _argcol,
                     self._ac_text(t, a, tm, wp, tg, ttag,
-                                  (it.get('tech_name') if isinstance(it, dict) else ''))))
+                                  (it.get('tech_name') if isinstance(it, dict) else ''),
+                                  rect=_irect, text=_itext,
+                                  value2=(it.get('value2') if isinstance(it, dict) else None))))
             return
         for i, a in enumerate(self._det.get('actions') or [], 1):
             # ★§219.8：援军行为 80/107 的参数在 +0x44（小队键）/+0x58（路径点），
@@ -921,6 +977,11 @@ class TriggerEditor(tk.Toplevel):
                 _tk = a.get('team_key') or a.get('team') or 0
                 argcol = next((t['sid'] for t in (self.doc.team_types() or [])
                                if t.get('key') == _tk), _tk)
+            elif a.get('type') in ACTION_RECT_TYPES:
+                # ★★ 2026-12-30：行为 40 参数列显示 4 个矩形值（与地编 4 格同序）
+                argcol = ','.join(str(x) for x in (a.get('rect') or (a['arg'], 0, 0, 0)))
+            elif a.get('type') in ACTION_TEXT_TYPES:
+                argcol = a.get('text') or ''
             self.tv_ac.insert('', 'end', iid=str(i), values=(
                 i, a['type'], action_name(a['type']), argcol,
                 self._ac_text(a['type'], a['arg'],
@@ -928,7 +989,9 @@ class TriggerEditor(tk.Toplevel):
                               a.get('waypoint') or 0,
                               a.get('trigger'),
                               a.get('tag') or a.get('tag_key'),
-                              a.get('tech_name') or '')))
+                              a.get('tech_name') or '',
+                              rect=a.get('rect'), text=a.get('text') or '',
+                              value2=a.get('value2'))))
 
     # ---------------- 触发设置 ----------------
     def apply_name(self):
@@ -1524,10 +1587,55 @@ class TriggerEditor(tk.Toplevel):
                     lab = next((l for l, s in _ch if s and s == str(cur).upper()), None)
                     combo.set(lab or self._tag_ref_text(cur))
                 return
-            if ptype in (12, 13, 16, 17, 18, 25, 26, 41):
+            if ptype == 13:
+                # ★★ 2026-12-30：ptype 13 是**文本**（行为 11/103），存档里存的是
+                #   CSF 标签名（源码 `Text[32]` @obj+129），不是编号 ——
+                #   下拉给 ra2md.csf 的标签名（带正文预览，写入时取「｜」前的标签名）。
+                try:
+                    from game_tables import arg_choices   # noqa: F401（保持模块加载）
+                    tb = self.doc.game_lists() if self.doc else None
+                    keys = (tb or {}).get('csf_keys') or []
+                    if keys:
+                        tx = (tb or {}).get('csf_text') or {}
+                        vals = []
+                        # ★2026-12-31：不再截断前 1500 条（审核实测 azsgt:a001 等后排标签找不到）。
+                        for k in keys:
+                            s = ' '.join((tx.get(k) or '').split())[:20]
+                            vals.append('%s｜%s' % (k, s) if s else k)
+                        # 全量 CSF 标签可能上万：同一存档内反复点选时别每次重设整个下拉列表
+                        _ck = (id(self.doc), len(vals), tuple(vals[:4]))
+                        if (getattr(self, '_csf_vals_key', None) != _ck
+                                or len(combo['values'] or ()) != len(vals)):
+                            combo['values'] = vals
+                            self._csf_vals_key = _ck
+                        if isinstance(cur, str) and cur:
+                            hit = next((v for v in vals
+                                        if v.split('｜')[0] == cur), cur)
+                            combo.set(hit)
+                        return
+                except Exception:
+                    _swallow()
+                combo['values'] = []
+                return
+            if ptype == 30:
+                # ★2026-12-30：ptype 30 = 路径点编号（17/18/59/63/64/65/66/101）——
+                #   源码这些行为拿 `Data.Value` 当路径点号（`Get_Waypoint_Cell(Data.Value)`），
+                #   存 +164。下拉 = 本档路径点表。
+                try:
+                    wps = self.doc.waypoints_save() or {}
+                    combo['values'] = ['%d @%s' % (n, cc) for n, cc in sorted(wps.items())]
+                    if isinstance(cur, int) and cur in wps:
+                        combo.set('%d @%s' % (cur, wps[cur]))
+                    elif cur is not None:
+                        combo.set(str(cur))
+                except Exception:
+                    _swallow()
+                    combo['values'] = []
+                return
+            if ptype in (12, 16, 17, 18, 25, 26, 41):
                 # ★★§SOV20 / 2026-11-04：这些 ptype 的参数是**游戏列表里的编号**，
                 #   地编就是按表下拉、把编号存进存档的：
-                #     12 影片(artmd [Movies]) 13 文本(ra2md.csf) 16 音效(soundmd [SoundList])
+                #     12 影片(artmd [Movies]) 16 音效(soundmd [SoundList])
                 #     17 音乐(thememd [Themes]) 18 语音(evamd [DialogList])
                 #     25 动画(rulesmd [Animations]) 26 粒子系统([ParticleSystems])
                 #     41 武器/弹头([WeaponTypes] 优先、缺则 [Warheads]，行为 42 用)
@@ -1795,15 +1903,26 @@ class TriggerEditor(tk.Toplevel):
         except Exception:
             _swallow()
 
-    def _show_tech(self, show):
-        """「科技类型」那一行只在行为 106 时出现（同 `_show_wp` 的套路）。
+    def _show_tech(self, show, atype=None):
+        """「科技类型 / 建筑型号」行只在行为 106 / 125 时出现（同 `_show_wp` 的套路）。
 
         显示时顺带把候选填进下拉 —— 来源是**规则文件的四个注册表**
         （建筑 / 载具 / 步兵 / 飞机），玩家口径「能建造的建筑 + 能被生产的单位」。
         取不到规则文件就保持空白（框可编辑，手打类型 ID 照样能写）。
+        106 标签为「科技类型」，125（将建筑建于…）标签为「建筑型号」（写同一个 +104 槽）。
         """
         try:
             if show:
+                if int(atype or 0) == 125:
+                    self.lbl_tech.config(text='建筑型号')
+                    self.lbl_tech_hint.config(
+                        text='（必填：建筑 ID，如 CABHUT / GAPILE → 写行为 +104；'
+                             '落点填下方「路径点」；上面「参数」框不用填）')
+                else:
+                    self.lbl_tech.config(text='科技类型')
+                    self.lbl_tech_hint.config(
+                        text='（上面「参数」= 等级：0–10 可建造；-1 或大于 10 = 不可建造。'
+                             '这里 = 科技类型名，如 AEGIS / GAPILE）')
                 if not self.row_tech.winfo_ismapped():
                     self.row_tech.pack(fill='x', pady=(6, 0), before=self.frm_ac_body)
                 # 每个存档只填一次（换档按路径失效）；561 个候选，别每次按键都重设
@@ -1821,6 +1940,56 @@ class TriggerEditor(tk.Toplevel):
                 self.row_tech.pack_forget()
         except Exception:
             _swallow()
+
+    def _show_rect(self, show):
+        """「视野矩形」那一行只在行为 40 时出现。"""
+        try:
+            if show:
+                if not self.row_rect.winfo_ismapped():
+                    self.row_rect.pack(fill='x', pady=(6, 0), before=self.frm_ac_body)
+            else:
+                self.row_rect.pack_forget()
+        except Exception:
+            _swallow()
+
+    def _show_extra(self, show):
+        """「附加数值」那一行只在 104/105/129/132 时出现。"""
+        try:
+            if show:
+                if not self.row_extra.winfo_ismapped():
+                    self.row_extra.pack(fill='x', pady=(6, 0), before=self.frm_ac_body)
+            else:
+                self.row_extra.pack_forget()
+        except Exception:
+            _swallow()
+
+    def _set_extra_mode(self, atype):
+        """按行为类型换「附加数值」行的标签与说明；不相关就隐藏。"""
+        try:
+            t = int(atype)
+        except Exception:
+            return
+        if t == 104:
+            self.lbl_extra.config(text='闪烁帧数')
+            self.lbl_extra_hint.config(text='（小队闪烁多少游戏帧：15 帧 = 1 秒；写行为 +164）')
+            self._show_extra(True)
+        elif t == 105:
+            self.lbl_extra.config(text='气泡帧号')
+            self.lbl_extra_hint.config(
+                text='（talkbubl.shp 帧号 0=无 / 1=* / 2=? / 3=!；写行为 +164。「参数」= 作战小队）')
+            self._show_extra(True)
+        elif t == 129:
+            self.lbl_extra.config(text='充能百分比')
+            self.lbl_extra_hint.config(
+                text='（0–100，写行为 +92 的 Value2；「参数」= 超武编号，写 +164）')
+            self._show_extra(True)
+        elif t == 132:
+            self.lbl_extra.config(text='冷却总时间')
+            self.lbl_extra_hint.config(
+                text='（写行为 +92 的 Value2；「参数」= 超武编号，写 +164）')
+            self._show_extra(True)
+        else:
+            self._show_extra(False)
 
     def _trig_from_text(self):
         """从参数框文字里取触发 sid（`01000000 AAAAAA（自己）` → `01000000`）。"""
@@ -1845,6 +2014,30 @@ class TriggerEditor(tk.Toplevel):
 
     def _ac_payload(self, atype):
         """按行为类型算提交用的 `(arg, kwargs)` —— 小队型走小队+路径点，触发型走 trigger。"""
+        if atype in ACTION_RECT_TYPES:
+            # ★★ 2026-12-30：行为 40「调整玩家视野大小」= 4 个矩形字段（源码 TriggerRect）
+            vals = []
+            for _nm, _var in (('左(X)', self.var_ac_rx), ('上(Y)', self.var_ac_ry),
+                              ('宽(W)', self.var_ac_rw), ('高(H)', self.var_ac_rh)):
+                s = (_var.get() or '').strip()
+                try:
+                    vals.append(int(s) if s else 0)
+                except ValueError:
+                    raise ValueError('视野矩形的「%s」要填整数（现在是 %r）' % (_nm, s))
+            return vals[0], {'rect': tuple(vals)}
+        if atype in ACTION_TEXT_TYPES:
+            # ★★ 2026-12-30：行为 11/103 的参数是 Text[32]（CSF 标签名，如 azsgt:a001）
+            s = (self.var_acarg.get() or '').strip()
+            if '｜' in s:
+                s = s.split('｜')[0].strip()
+            tok = s.split()[0] if s.split() else ''
+            if not tok:
+                raise ValueError('行为 11/103 要填 CSF 文本标签（如 azsgt:a001 / MISSION:ALL01a）')
+            if any(ord(c) > 127 for c in tok):
+                raise ValueError('CSF 文本标签只能用 ASCII 字符（%r 不行）' % tok)
+            if len(tok.encode('ascii', 'ignore')) > 31:
+                raise ValueError('CSF 文本标签太长：源码 Text[32] 最多 31 字符')
+            return 0, {'text': tok}
         if atype == 106:
             # ★2026-11-17：106「设置科技等级」= 科技类型（对象 +104，8B ASCII）+ 等级（+164）。
             #   实测 01000000：(+104='AEGIS', +164=5, +72=0)。
@@ -1860,6 +2053,23 @@ class TriggerEditor(tk.Toplevel):
             if lv < -1:
                 raise ValueError('106 的等级不能小于 -1（要"不可建造"就填 -1 或大于 10 的数）')
             return lv, {'tech_name': tn}
+        if atype == 125:
+            # ★2026-12-31（审核缺陷 2）修复：125 以前落到 WAYPOINT_ACTIONS 分支，只传 waypoint
+            #   不传 tech_name ⇒ 写进存档的是空型号。现在型号走「建筑型号」框（+104），
+            #   落点走路径点（+0x58），二者缺一不提交。
+            tn = self._tech_from_text()
+            if not tn:
+                raise ValueError('125「将建筑建于…」要先填「建筑型号」（如 CABHUT / GAPILE）')
+            raw_wp = (self.var_wp.get() or '').strip()
+            if not raw_wp:
+                raise ValueError('125「将建筑建于…」要填路径点号（建筑建在那个路径点）')
+            try:
+                wp = int(raw_wp)
+            except ValueError:
+                raise ValueError('125 的路径点必须是整数')
+            if wp < 0:
+                raise ValueError('125 的路径点号不能是负数')
+            return 0, {'tech_name': tn, 'waypoint': wp}
         if atype in ACTION_TRIG_TYPES:
             # ★§SOV07：触发型参数写**对象 +100**（实例键），不是通用 +72
             sid = self._trig_from_text()
@@ -1879,6 +2089,13 @@ class TriggerEditor(tk.Toplevel):
             tkey = self._team_key_from_text(self.var_acarg.get())
             if not tkey:
                 raise ValueError('这条行为的参数是「作战小队」—— 先在「参数」里选一支')
+            if atype in ACTION_TEAM_VALUE_TYPES:
+                # ★2026-12-30：104 闪烁作战小队 = 小队 + 帧数（+164）；
+                #   105 对话气泡 = 小队 + 气泡帧号 1/2/3（+164，源码 `Team` + `Data.Value`）
+                _nv = self._parse_arg(self.var_ac_extra.get() or '0')
+                if atype == 105 and _nv not in (0, 1, 2, 3):
+                    raise ValueError('105 的气泡帧号只能是 0（无气泡）/ 1(*) / 2(?) / 3(!)')
+                return _nv, {'team': tkey}
             if atype in self.doc.SPAWN_ACTIONS:
                 try:
                     wp = int((self.var_wp.get() or '0').strip())
@@ -1886,6 +2103,12 @@ class TriggerEditor(tk.Toplevel):
                     raise ValueError('路径点必须是整数')
                 return 0, {'team': tkey, 'waypoint': wp}
             return 0, {'team': tkey}
+        if atype in ACTION_VALUE2_TYPES:
+            # ★2026-12-30：129 设超武充能% / 132 设超武冷却总时间 ——
+            #   源码 `Data.Value`（+164）= 超武下标（「参数」框），
+            #   `Value2`（+92）= 充能% / 冷却时间（「附加数值」框）。
+            _v2 = self._parse_arg(self.var_ac_extra.get() or '0')
+            return self._parse_arg(self.var_acarg.get() or '0'), {'value2': _v2}
         if atype == self.doc.CRATE_ACTION:
             # ★★2026-11-05（玩家：箱子要刷到路径点）：奖励箱类型走 +164，路径点走 +0x58
             try:
@@ -1916,6 +2139,16 @@ class TriggerEditor(tk.Toplevel):
         j = self.cb_ac.current()
         if 0 <= j < len(keys) and ACTION_TYPES[keys[j]][1] == 2:
             self._default_country_arg(self.var_acarg)
+        if 0 <= j < len(keys):
+            _t = keys[j]
+            # ★2026-12-30：切到 40 时矩形框空着就先填 0；104/105/129/132 同理
+            if _t in ACTION_RECT_TYPES:
+                for _v in (self.var_ac_rx, self.var_ac_ry, self.var_ac_rw, self.var_ac_rh):
+                    if not (_v.get() or '').strip():
+                        _v.set('0')
+            if _t in ACTION_TEAM_VALUE_TYPES or _t in ACTION_VALUE2_TYPES:
+                if not (self.var_ac_extra.get() or '').strip():
+                    self.var_ac_extra.set('0')
         self._ac_hint()
 
     def _ac_hint(self):
@@ -1944,10 +2177,16 @@ class TriggerEditor(tk.Toplevel):
             k_cb = (self._ac_keys[self.cb_ac.current()]
                     if self.cb_ac.current() >= 0 else None)
             k = k_cb if (k_row is None or k_cb != k_row) else k_row
+            if k is None:
+                self._show_rect(False)
+                self._show_extra(False)
             if k is not None:
                 pt = action_ptype(k)
+                # ★2026-12-30：按类型显示/隐藏「视野矩形」（40）与「附加数值」（104/105/129/132）
+                self._show_rect(k in ACTION_RECT_TYPES)
+                self._set_extra_mode(k)
                 if self.doc.is_team_action(k):
-                    # ★§283.9：小队型（4/5/7/80/107）的「参数」= 作战小队；
+                    # ★§283.9：小队型（4/5/7/80/107/104/105）的「参数」= 作战小队；
                     #   只有 80/107 另外带一个路径点输入。
                     _ch = self._fill_team_values(
                         self.cb_acarg, self._team_key_from_text(self.var_acarg.get())) or []
@@ -1955,10 +2194,17 @@ class TriggerEditor(tk.Toplevel):
                     _spawn = k in self.doc.WAYPOINT_ACTIONS
                     self._set_wp_hint(k)
                     self._show_wp(_spawn)
-                    self._show_tech(k == 106)
-                    nt = ('小队型：参数下拉 = 作战小队（本档 %d 个）' % len(_ch)) + \
-                         ('；「路径点」= 刷出来的位置' if _spawn else '') + \
-                         ('　' + nt if nt else '')
+                    self._show_tech(k in (106, 125), k)
+                    if k in ACTION_TEAM_VALUE_TYPES:
+                        nt = ('小队型 + 数值：参数下拉 = 作战小队（本档 %d 个）；'
+                              '下面「%s」= %s（写 +164）'
+                              % (len(_ch), '闪烁帧数' if k == 104 else '气泡帧号',
+                                 '15 帧 = 1 秒' if k == 104 else '1=* 2=? 3=!')) + \
+                             ('　' + nt if nt else '')
+                    else:
+                        nt = ('小队型：参数下拉 = 作战小队（本档 %d 个）' % len(_ch)) + \
+                             ('；「路径点」= 刷出来的位置' if _spawn else '') + \
+                             ('　' + nt if nt else '')
                 else:
                     try:
                         cur = self._parse_arg(self.var_acarg.get())
@@ -1968,11 +2214,17 @@ class TriggerEditor(tk.Toplevel):
                         cur = self._trig_from_text()
                     elif pt == 38:                     # ★§SOV31：标签型参数 = 标签 sid
                         cur = self._tag_from_text()
+                    elif pt == 13:                     # ★2026-12-30：文本型 = CSF 标签名
+                        cur = (self.var_acarg.get() or '').strip().split('｜')[0].strip() or None
                     self._fill_arg_values(self.cb_acarg, pt, cur)
                     # ★★2026-11-05：108 创建工具箱 在**非小队型**这一支，也要显示「路径点」
                     self._set_wp_hint(k)
                     self._show_wp(k in self.doc.WAYPOINT_ACTIONS)
-                    self._show_tech(k == 106)
+                    self._show_tech(k in (106, 125), k)
+                    if k == 125:
+                        nt = ('将建筑建于…：「建筑型号」框必填建筑 ID（写行为 +104，如 CABHUT）；'
+                              '「路径点」框填落点路径点号（写 +0x58）；「参数」框对 125 无意义可留空') + \
+                             ('　' + nt if nt else '')
                     if pt == 2:
                         _hs = self.doc.country_order() or []
                         _pl = next((h for h in _hs if h['is_player']), None)
@@ -2021,6 +2273,26 @@ class TriggerEditor(tk.Toplevel):
                               '8 显示全图 / 12 一次核弹 / 17 一片矿 …）'
                               '（实测存在行为对象 +164，不是 +72）') + \
                              ('　' + nt if nt else '')
+                    elif k in ACTION_RECT_TYPES:
+                        nt = ('视野矩形：4 个整数 = 源码 `TriggerRect`（X/Y/Width/Height，'
+                              '行为对象 +72..+87），与地编「拆分」后那 4 格（左/上/宽/高）'
+                              '一一对应；改完点「改选中」') + ('　' + nt if nt else '')
+                    elif k in ACTION_TEXT_TYPES:
+                        nt = ('文本触发：参数 = CSF 文本标签（源码 `Text[32]`，行为对象 +129），'
+                              '如 azsgt:a001 / MISSION:ALL01a；下拉是 ra2md.csf 的标签名') + \
+                             ('　' + nt if nt else '')
+                    elif k in ACTION_VALUE2_TYPES:
+                        nt = ('超武：上面「参数」= 超武槽位号（源码 `house->SuperWeapon[Data.Value]`，'
+                              '+164）；下面「%s」= 数值（源码 `Value2`，+92）'
+                              % ('充能百分比 0–100' if k == 129 else '冷却总时间')) + \
+                             ('　' + nt if nt else '')
+                    elif pt == 30:
+                        nt = ('路径点编号（存在行为对象 +164，不是 +0x58）：'
+                              '引擎拿这个号去查本档路径点表') + ('　' + nt if nt else '')
+                    elif pt == 20:
+                        nt = ('超武槽位号：源码 `house->SuperWeapon[Data.Value]`'
+                              '（该阵营超武数组下标，0 起，不是 [SuperWeaponTypes] 的类型号）') + \
+                             ('　' + nt if nt else '')
         except Exception:
             _swallow()
         # ★2026-10-20：附带「引擎口径」的参数类型（来自地图 [Actions] 真实数据），
@@ -2052,8 +2324,21 @@ class TriggerEditor(tk.Toplevel):
             self.cb_ac.current(self._ac_keys.index(a['type']))
         else:
             self.cb_ac.set('%d  %s' % (a['type'], action_name(a['type'])))
-        if self.doc.is_team_action(a['type']):
-            # ★§283.9：小队型（4/5/7/80/107）—— 小队键在 +0x44；只有 80/107 有路径点
+        if a['type'] in ACTION_RECT_TYPES:
+            # ★★ 2026-12-30：行为 40 —— 回填 4 个矩形字段（左/上/宽/高）
+            _r = a.get('rect') or (a.get('arg') or 0, 0, 0, 0)
+            self.var_ac_rx.set(str(_r[0]))
+            self.var_ac_ry.set(str(_r[1]))
+            self.var_ac_rw.set(str(_r[2]))
+            self.var_ac_rh.set(str(_r[3]))
+            self.var_acarg.set('')
+            self.var_wp.set('')
+        elif a['type'] in ACTION_TEXT_TYPES:
+            # ★★ 2026-12-30：行为 11/103 —— 参数框 = CSF 文本标签（Text[32]）
+            self.var_acarg.set(a.get('text') or '')
+            self.var_wp.set('')
+        elif self.doc.is_team_action(a['type']):
+            # ★§283.9：小队型（4/5/7/80/107/104/105）—— 小队键在 +0x44；只有 80/107 有路径点
             self._fill_team_values(self.cb_acarg,
                                    a.get('team') or a.get('team_key') or 0)
             self.var_wp.set(str(a.get('waypoint') or 0)
@@ -2070,14 +2355,15 @@ class TriggerEditor(tk.Toplevel):
             # ★★2026-11-05：108 创建工具箱 —— 参数框 = 箱子类型，另有「路径点」
             self.var_acarg.set(self.doc._arg_text(action_ptype(a['type']), a['arg']))
             self.var_wp.set(str(a.get('waypoint') or ''))
-        elif a['type'] in self.doc.WAYPOINT_ACTIONS:
-            # ★★2026-11-05：41/48/55/95/109/112/125/128 —— 参数照常，另带路径点（+0x58）
-            self.var_acarg.set(self.doc._arg_text(action_ptype(a['type']), a['arg']))
-            self.var_wp.set(str(a.get('waypoint') or ''))
-        elif a['type'] == 106:
-            # ★2026-11-17：等级回填到「参数」，科技类型回填到「科技类型」框
-            self._show_tech(True)      # 先把候选填好，下面才能回填带中文名的那一项
-            self.var_acarg.set(str(a['arg']))
+        elif a['type'] in (106, 125):
+            # ★2026-11-17（106）/ 2026-12-31 补（125）：型号回填「科技类型 / 建筑型号」框。
+            #   必须在 WAYPOINT_ACTIONS 分支之前 —— 125 也在 WAYPOINT_ACTIONS 里，
+            #   以前被那个分支截走，结果参数框回填 arg=0、型号框没填。
+            self._show_tech(True, a['type'])   # 先把候选填好，下面才能回填带中文名的那一项
+            if a['type'] == 106:
+                self.var_acarg.set(str(a['arg']))
+            else:
+                self.var_acarg.set('')
             _tn = a.get('tech_name') or ''
             if _tn:
                 # 回填成下拉里那一项（带中文名），看着跟地编一致
@@ -2088,10 +2374,24 @@ class TriggerEditor(tk.Toplevel):
                     _hit = None
                 _tn = _hit or _tn
             self.var_ac_tech.set(_tn)
-            self.var_wp.set('')
+            if a['type'] == 125:
+                self.var_wp.set(str(a['waypoint']) if a.get('waypoint') is not None else '')
+            else:
+                self.var_wp.set('')
+        elif a['type'] in self.doc.WAYPOINT_ACTIONS:
+            # ★★2026-11-05：41/48/55/95/109/112/128 —— 参数照常，另带路径点（+0x58）
+            self.var_acarg.set(self.doc._arg_text(action_ptype(a['type']), a['arg']))
+            self.var_wp.set(str(a.get('waypoint') or ''))
         else:
             self.var_acarg.set(str(a['arg']))
             self.var_wp.set('')
+        # ★2026-12-30：附加数值框回填（104 帧数 / 105 气泡帧号 / 129·132 Value2）
+        if a['type'] in ACTION_VALUE2_TYPES:
+            self.var_ac_extra.set(str(a.get('value2') or 0))
+        elif a['type'] in ACTION_TEAM_VALUE_TYPES:
+            self.var_ac_extra.set(str(a.get('arg') or 0))
+        else:
+            self.var_ac_extra.set('')
         # ★填完再刷一次提示：所属方型会把 "8" 显示成 "8 古巴"，不然下拉看着像空的
         self._ac_hint()
 
@@ -2226,8 +2526,35 @@ class TriggerEditor(tk.Toplevel):
             messagebox.showinfo('提示', '先在列表里选一条行为', parent=self)
             return
         a = acts[int(sel) - 1]
+        # ★2026-12-30：复制行为要把**所有参数槽**一起抄（以前只传 type+arg ⇒
+        #   40 的矩形 / 11·103 的文本 / 小队 / 路径点 / 触发 / 标签 / 科技名 全丢）
+        _t = a['type']
+        _arg = a.get('arg') or 0
+        _kw = {}
         try:
-            self.doc.add_action(self._cur, a['type'], a['arg'])
+            if _t in ACTION_RECT_TYPES:
+                _kw['rect'] = a.get('rect')
+                _arg = 0
+            elif _t in ACTION_TEXT_TYPES:
+                _kw['text'] = a.get('text') or ''
+                _arg = 0
+            elif _t in ACTION_TRIG_TYPES:
+                _kw['trigger'] = a.get('trigger') or a.get('trigger_key') or 0
+            elif _t in ACTION_TAG_TYPES:
+                _kw['tag'] = a.get('tag') or a.get('tag_key') or 0
+            elif self.doc.is_team_action(_t):
+                _kw['team'] = a.get('team') or a.get('team_key') or 0
+                if _t in self.doc.SPAWN_ACTIONS:
+                    _kw['waypoint'] = a.get('waypoint') or 0
+            elif _t in self.doc.WAYPOINT_ACTIONS:
+                _kw['waypoint'] = a.get('waypoint') or 0
+            if _t in ACTION_TECH_NAME_TYPES and a.get('tech_name'):
+                _kw['tech_name'] = a['tech_name']
+                if _t == 125:
+                    _kw['waypoint'] = a.get('waypoint') or 0
+            if _t in ACTION_VALUE2_TYPES:
+                _kw['value2'] = a.get('value2') or 0
+            self.doc.add_action(self._cur, _t, _arg, **_kw)
         except Exception as e:
             messagebox.showerror('复制失败', str(e), parent=self)
             return
