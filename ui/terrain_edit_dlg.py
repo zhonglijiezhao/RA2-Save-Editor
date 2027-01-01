@@ -369,7 +369,7 @@ class TerrainOverlayPanel(ttk.Frame):
         ★2026-12-31 手持连刷：`arm_ovl_place`（点「放置」粘到鼠标）与 `do_add_ovl`
           （立即在选中格放一个）共用同一套解析，口径与 `SaveDoc.add_overlay` 写入完全一致：
           · 矿类 data = 密度 clamp 到 1..15；墙类 data 由连接掩码自动算（None）；
-          · 其余 data = 密度 clamp 到 0..255（没填 ⇒ 0）。
+          · 其余普通覆盖物 data = 0（不吃矿密度框默认的 1，避免石头取到影子帧）。
         """
         self.ensure_choices()
         doc = self._doc()
@@ -429,7 +429,9 @@ class TerrainOverlayPanel(ttk.Frame):
         elif info.get('tiberium'):
             data = 1 if density is None else max(1, min(15, int(density)))
         else:
-            data = 0 if density is None else max(0, min(255, int(density)))
+            # ★2027-01-01：「密度」框默认 '1' 是给矿用的；非矿覆盖物（石头 SROCK01/TROCK01、废墟等）
+            #   的 OverlayData 原版恒为 0，若跟着矿密度写成 1，石头会取到第 1 帧影子画成青色色块。
+            data = 0
         label = next((t for i, t in self._ovl_choices if i == idx), '') or ('#%d %s' % (idx, nm))
         return {'idx': idx, 'name': nm, 'label': label, 'data': data,
                 'density': density, 'overwrite': bool(self.var_ov_overwrite.get()),

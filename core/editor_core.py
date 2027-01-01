@@ -10146,6 +10146,10 @@ class SaveDoc(object):
         elif info.get('tiberium'):
             d = 1 if data is None else int(data)
             pl[co + self.CELL_OVERLAY_DATA_OFF] = max(1, min(15, d))
+        elif info.get('is_rock'):
+            # ★2027-01-01：IsARock 石头（SROCK01..05/TROCK01..05）原版 OverlayData 恒为 0；
+            #   写 1 会让只有「本体+影子」2 帧的石头贴图取到影子帧（游戏中也只显残影）。
+            pl[co + self.CELL_OVERLAY_DATA_OFF] = 0
         else:
             d = 0 if data is None else int(data)
             pl[co + self.CELL_OVERLAY_DATA_OFF] = max(0, min(255, d))

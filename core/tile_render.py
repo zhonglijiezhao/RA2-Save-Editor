@@ -1847,6 +1847,7 @@ def _build_ovl_items(vfs, tdef, overlays, lv_fn, pal, pal_unit, pal_tib, xy_keys
       `ovl_keys[i]` = 第 i 项对应的格子 `(rx, ry)`（平行列表，方便局部替换时按格剔除旧项）。
     """
     ovl_items, ovl_fallback, ovl_keys = [], [], []
+    bc_cache = {}       # SHP 缓存 id -> 本体帧数（后半影子帧不算可取本体）
     if overlays:
         reg = _overlay_registry(vfs)
         art = _vfs_ini(vfs, 'artmd.ini')
@@ -1872,6 +1873,25 @@ def _build_ovl_items(vfs, tdef, overlays, lv_fn, pal, pal_unit, pal_tib, xy_keys
                 img = 'BRIDGE'
             shp = _sprite_of(vfs, tdef, img, asec)
             fidx, ybias = _overlay_frame_and_bias(tid, nm, fl, data, rx, ry)
+            # ★2027-01-01（玩家「SROCK01/TROCK01 放下去是青色色块」定案）：
+            #   RA2 覆盖物 SHP 普遍是「前半本体 + 后半影子」，影子帧像素只含 0（透明）/1（阴影强度），
+            #   而 iso 盘索引 1 = (0,252,252) 亮青色。旧逻辑把 OverlayData 直接当全表帧号、且不画影子，
+            #   一旦 OverlayData=1 撞到 2 帧石头（帧0本体/帧1影子）就画出亮青色弯钩。
+            #   这里只把「落进后半影子区」的帧号映射回本体区（对正常 data 全落在本体区的墙/桥零改动）。
+            if shp and fidx >= 0:
+                sk = id(shp)
+                bc = bc_cache.get(sk)
+                if bc is None:
+                    frs = shp['frames']
+                    nfr = len(frs)
+                    bc = nfr
+                    if nfr >= 2 and nfr % 2 == 0:
+                        back = [f for f in frs[nfr // 2:] if f]
+                        if back and sum(1 for f in back if all(b in (0, 1) for b in f['pixels'])) >= 0.9 * len(back):
+                            bc = nfr // 2
+                    bc_cache[sk] = bc
+                if bc > 0 and fidx >= bc:
+                    fidx = fidx % bc
             if not shp or not (0 <= fidx < len(shp['frames'])):
                 ovl_fallback.append((rx, ry))
                 continue
