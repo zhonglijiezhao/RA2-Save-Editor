@@ -5059,7 +5059,9 @@ class SaveDoc(object):
                 kind = '触发'
             else:
                 continue
-            gen[off] = (m, kind, nm)
+            # ★2027-01-01 修复：这里循环变量是 off（整数偏移），不能存外层残留的 m（上一遍 IDRE 循环的
+            #   最后一个 match），否则每次 _scan_records 重扫都会把所有随机 ID 记录的 sid 错写成同一个 ID。
+            gen[off] = (pl[off:off + 8].decode('ascii', 'ignore'), kind, nm)
         # 成簇过滤：孤立的八位十六进制候选多半是巧合（真记录都是连续数组）
         goffs = sorted(gen)
         for i, off in enumerate(goffs):
@@ -5067,8 +5069,8 @@ class SaveDoc(object):
                    (i + 1 < len(goffs) and goffs[i + 1] - off <= 600)
             if not near:
                 continue
-            m, kind, nm = gen[off]
-            out[off] = Rec(m.group().decode(), nm, off, kind, None, False, '')
+            sid_txt, kind, nm = gen[off]
+            out[off] = Rec(sid_txt, nm, off, kind, None, False, '')
 
         records = sorted(out.values(), key=lambda r: r.off)
         # ---- 触发「运行时启用位」定位（跨图通用，2026-10-13 定案）----
@@ -22300,7 +22302,13 @@ class SaveDoc(object):
             return []
         pl = self.plain
         try:
-            tags = {int(t['key']): t for t in (self.tag_objects() or []) if t.get('key')}
+            # ★必须与 cell_markers() 同口径用 setdefault（保留首个有效标签对象）：
+            #   旧字典推导会让同 key 的后一条异常记录覆盖好记录 ⇒ tagid/trigger_name 变 None，
+            #   在「添加标记」与旧列表里表现为「标签 None / ?」（2027-01-02 跨档复测定案）。
+            tags = {}
+            for t in (self.tag_objects() or []):
+                if t.get('key'):
+                    tags.setdefault(int(t['key']), t)
         except Exception:
             tags = {}
         try:
