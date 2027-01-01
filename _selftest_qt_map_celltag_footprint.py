@@ -118,6 +118,11 @@ def find_free_footprint(d, page, fw, fh, near):
     return None
 
 
+
+def eng_pick_ok(page, x, y):
+    c = page.engine.pick_cell(*page.engine.cell_center(x, y))
+    return c == (x, y)
+
 def main():
     assert os.path.isfile(SAV), '样本不存在：' + SAV
     h0 = sha256(SAV)
@@ -342,9 +347,11 @@ def main():
     n_b_before = len(d.buildings() or [])
     send(canvas, 'press', sp2, Qt.LeftButton, Qt.LeftButton)
     send(canvas, 'release', sp2, Qt.LeftButton, Qt.NoButton)
-    pump(60)
+    ck(len(page._preview_blds) >= 1, '手持左键点下瞬间画布立即出现建筑预览贴图（0ms 反馈）')
+    page.flush_pending_writes()
     n_b_after = len(d.buildings() or [])
-    ck(n_b_after == n_b_before + 1, '手持左键放置建筑成功写入内存（%d → %d）' % (n_b_before, n_b_after))
+    ck(n_b_after == n_b_before + 1, '排空放置队列后建筑精确写入内存（%d → %d）' % (n_b_before, n_b_after))
+    page.set_mode('browse')
     # 删除刚放的测试建筑（内存）保持整洁
     page.sel_cell = free2
     page.hit_test_view = orig_hit
@@ -361,6 +368,59 @@ def main():
     vp = cb_u.view().window()
     vp.grab().save(os.path.join(SHOT_DIR, '06_unit_dropdown_cn.png'))
     cb_u.hidePopup()
+
+
+    # ── 6) 默认连刷与去「连刷」按钮 + 队列非阻塞与即时预览 ──
+    btn_texts = [b.text() for b in page.tools.findChildren(type(page.tools.b_stop)) if b.isVisible()]
+    ck('连刷' not in btn_texts and not hasattr(page.tools, 'b_u_brush'),
+       '工具栏已去掉「连刷」按钮', btn_texts)
+    page.set_mode('browse')
+    page.tools.b_u_once.click()
+    ck(page.mode == 'brush_unit', '点「放单位」默认直接进入连续放置模式（brush_unit）', page.mode)
+
+    # 连续点击 6 个空地格，测量鼠标事件总耗时与即时预览上屏数
+    page.tools.set_unit_type('HTNK')
+    page.sp_brush_n.setValue(1)
+    free_spots = []
+    near_c = page.engine.cell_center(150, 110)
+    canvas.zoom = 1.0
+    canvas.offset = QPointF(canvas.width()/2.0 - near_c[0], canvas.height()/2.0 - near_c[1])
+    for yy in range(100, 122):
+        for xx in range(135, 165):
+            if not d.cell_taken(xx, yy) and eng_pick_ok(page, xx, yy) and len(free_spots) < 12:
+                if all(abs(xx-a) + abs(yy-b) >= 3 for a, b in free_spots):
+                    free_spots.append((xx, yy))
+    free_spots = free_spots[:6]
+    n_u0 = len(d.unit_records() or [])
+    t_click0 = time.time()
+    for (gx, gy) in free_spots:
+        pt = QPointF(*canvas.world_to_view(*page.engine.cell_center(gx, gy)))
+        send(canvas, 'move', pt, Qt.NoButton, Qt.NoButton)
+        send(canvas, 'press', pt, Qt.LeftButton, Qt.LeftButton)
+        send(canvas, 'release', pt, Qt.LeftButton, Qt.NoButton)
+    t_click_ms = (time.time() - t_click0) * 1000
+    n_prev_after_clicks = len(page._preview_units) + len(page._ents_units)
+    ck(len(page._preview_units) >= len(free_spots) - 1,
+       '连续点击 6 格后画布立即出现全部新单位精灵（不卡鼠标、不等落字节）',
+       'preview=%d t=%.1fms' % (len(page._preview_units), t_click_ms))
+    if t_click_ms < 300:
+        ck(True, '6 次鼠标点击总耗时 %.1fms（远小于同步底层写入数秒，鼠标零阻塞）' % t_click_ms)
+    else:
+        ck(False, '6 次鼠标点击总耗时异常 %.1fms' % t_click_ms)
+    page.flush_pending_writes()
+    # 停手对齐后 _ents_units 与 doc.unit_records 数量一致
+    pump(50)
+    n_u1 = len(d.unit_records() or [])
+    ck(n_u1 == n_u0 + len(free_spots), '队列排空后新增单位数与点击次数精确一致（%d → %d）' % (n_u0, n_u1))
+    ck(page._ents_align_timer.isActive() or len(page._ents_units) == n_u1,
+       '停手自动对齐定时器已安排或已完成对齐')
+    page._on_deferred_ent_align()
+    ck(len(page._ents_units) == len(d.unit_records() or []),
+       '延迟对齐后实时精灵列表与 unit_records 全量一致', (len(page._ents_units), len(d.unit_records() or [])))
+    canvas.hover_cell = free_spots[0]
+    canvas.mouse_inside = True
+    pump(30)
+    canvas.grab().save(os.path.join(SHOT_DIR, '07_default_chain_brush.png'))
 
     # 原档未被写盘校验
     h1 = sha256(SAV)

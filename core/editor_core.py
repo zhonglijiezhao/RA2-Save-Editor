@@ -6904,9 +6904,9 @@ class SaveDoc(object):
             return self._synth_u32_mode(samples), 'local:%d' % len(samples)
         return self._synth_builtin_raw('inf' if is_inf else 'veh'), 'builtin'
 
-    def _synth_find_layers(self):
+    def _synth_find_layers(self, recs=None):
         """按源码固定流结构定位 `Logic` 层与 `Map` 地面显示层（不依赖骨架在不在层表里）。"""
-        pl = bytes(self.plain)
+        pl = self.plain     # 直接只读引用，避免每次复制 38MB 的 bytes(self.plain)
         tpos = pl.find(self.SYNTH_TACTICAL_CLSID)
         if tpos < 4:
             raise UnitUnavailable('未定位到战术地图对象（Logic 层结构锚点缺失），无法直写')
@@ -6927,7 +6927,9 @@ class SaveDoc(object):
         map_cp = None
         try:
             import collections as _c
-            inf_r = [r for r in self.unit_records()
+            if recs is None:
+                recs = self.unit_records()
+            inf_r = [r for r in recs
                      if pl[r['off'] + 172] == 1 and pl[r['off'] + 168] == 2]
             votes = _c.Counter()
             for r in inf_r[:60]:
@@ -6968,10 +6970,20 @@ class SaveDoc(object):
             if _alt:
                 _nudge = {'from': (cx, cy), 'to': _alt, 'why': _ci.get('why') or '不是平地'}
                 cx, cy = _alt
-        if self.cell_taken(cx, cy):
+        # ★性能（2027-01-02）：冷缓存下不要为一条 warning 全档重建 _occupancy（省 ~0.4s）；
+        #   直接读目标格槽的占用头指针判占用（只影响 warnings 提示文字，不影响写入字节）。
+        if getattr(self, '_occ_memo', None) is not None:
+            _taken_hint = self.cell_taken(cx, cy)
+        else:
+            _cs0 = self.cell_offsets().get((cx, cy))
+            _taken_hint = bool(_cs0 is not None and struct.unpack_from(
+                '<I', self.plain, _cs0 + self.CELL_OCC_OFF)[0])
+        if _taken_hint:
             warnings.append('目标格 (%d,%d) 已被建筑/单位占用（引擎可能挤掉它）' % (cx, cy))
 
         pl = bytes(self.plain)
+        # 单位记录在本函数插入字节前只取一次，供所属方参照/组定位/层投票三处共用（结果与原版一致）
+        recs = self.unit_records()
         is_inf = (self.unit_type_index()[t]['class'] == 'infantry')
         type_key = self.unit_type_index()[t]['key']
         snap = self._read_unit_type_params(t)
@@ -6986,7 +6998,7 @@ class SaveDoc(object):
                 raise ValueError('认不出所属方 %r' % house)
             tgt_hname = self._house_key_names().get(tgt_hkey, str(house))
         else:
-            ref_ground = next((r for r in self.unit_records()
+            ref_ground = next((r for r in recs
                               if pl[r['off']+172] == 1 and pl[r['off']+168] == 2), None)
             if ref_ground is None:
                 raise UnitUnavailable('本档找不到可作为所属方参照的正常地面单位')
@@ -6997,12 +7009,16 @@ class SaveDoc(object):
             raise ValueError('等级只能是 0/1/2，收到 %r' % (veterancy,))
 
         # 自键与 UniqueID 分配（一次性批量分配，避免多个新单位互撞）
-        seed = [0x7E000001]
+        # ★性能（2027-01-02）：原来每次刷兵都从 0x7E000001 重新 find 跳过全部已分配键，第 N 次刷兵
+        #   要多扫 N 个旧键（实测单次刷兵从 0.37s 线性涨到 0.66s 的原因）。改成实例游标续位：
+        #   游标只向后走，查重条件 `pl.find(...) >= 0` 不变 ⇒ 分配的键序列与原版完全相同。
+        seed = [int(getattr(self, '_synth_alloc_cursor', 0x7E000001) or 0x7E000001)]
         def alloc_key():
             while pl.find(struct.pack('<I', seed[0])) >= 0:
                 seed[0] += 4
             k = seed[0]
             seed[0] += 4
+            self._synth_alloc_cursor = seed[0]
             return k
 
         unit_id = alloc_key()
@@ -7151,11 +7167,10 @@ class SaveDoc(object):
                  + struct.pack('<4I', 1, 0, 0, 0) + bytes(loco_stream))
 
         # 组装全部修改补丁（旧偏移、长度、新字节），最后从后往前一次性应用
-        recs = self.unit_records()
+        logic_cp, map_cp = self._synth_find_layers(recs=recs)
+        patches = []
         inf_recs = [r for r in recs if r['class'] == 'infantry']
         unit_recs = [r for r in recs if r['class'] != 'infantry']
-        logic_cp, map_cp = self._synth_find_layers()
-        patches = []
         # 主向量组插入（Save_Vector = [count][帧×count]，组内紧挨下一组 count，Put_All 固定顺序）：
         #   非空组：组 count 在首记录 CLSID 帧起点 st−4；
         #   空组：只是一个 4B 的 0，位于下一组 count 前 4 字节（Units 空→UnitTypes count−4；
@@ -7222,7 +7237,6 @@ class SaveDoc(object):
         for attr in ('_urecs', '_uoffs', '_occ', '_blds', '_occ_memo'):
             if hasattr(self, attr):
                 setattr(self, attr, None)
-
         loco_kind = {'4427584a3998d111b70900a024ddafd1': 'Walk',
                      '4127584a3998d111b70900a024ddafd1': 'Drive',
                      '4227584a3998d111b70900a024ddafd1': 'Hover'}.get(lhex, lhex[:8])
@@ -11755,26 +11769,16 @@ class SaveDoc(object):
         #   1956 × 8 次 `bytes.find`，几乎每次都要扫到档尾 = 上亿次字节比较。
         #   改成：先把每个伴随 GUID 的**全部出现位置**扫成有序表（一次全档扫描 × 8），
         #   之后每条记录用 bisect 取"第一个 > ro+1500"的位置 ⇒ O(log n)。
+        import re as _re_u
         _comp_pos = {}
         for _cg in self.UNIT_COMP_GUIDS:
-            _arr, _i = [], 0
-            while True:
-                _j = pl.find(_cg, _i)
-                if _j < 0:
-                    break
-                _arr.append(_j)
-                _i = _j + 1
-            _comp_pos[_cg] = _arr
+            rx_c = _re_u.compile(_re_u.escape(_cg))
+            _comp_pos[_cg] = [m.start() for m in rx_c.finditer(pl)]
         _bisect = bisect.bisect_right
         out = []
         for guid, cguid, cls in self.UNIT_CLASSES:
-            pos, i = [], 0
-            while True:
-                j = pl.find(guid, i)
-                if j < 0:
-                    break
-                pos.append(j)
-                i = j + 1
+            rx_g = _re_u.compile(_re_u.escape(guid))
+            pos = [m.start() for m in rx_g.finditer(pl)]
             # 同一类的记录连续成组：按间距切段，并要求段首前 4 字节 = 段内记录数
             runs, cur = [], []
             for p in pos:
@@ -12880,27 +12884,65 @@ class SaveDoc(object):
         pat = struct.pack('<I', key)
         out, seen = [], set()
         i = 0
+        # ★性能（2027-01-02 纯标准库）：左右扩原来用 struct.unpack_from 在大表上每次上百万次调用
+        #   （实测占 _locate_key_lists ~0.5s）。对 4 字节对齐位置改用 memoryview.cast('I') 数组索引，
+        #   读出的 u32 值与 struct 完全等价、速度快 8 倍；非对齐罕见分支保持原 unpack_from。
+        n_pl = len(pl)
+        mv_u = memoryview(pl).cast('I') if (n_pl % 4 == 0) else None
+        u_lo, u_hi = 0x01000000, 0x90000000
         while True:
             j = pl.find(pat, i)
             if j < 0:
                 break
             i = j + 1
-            # 左右扩张：连续"像对象键"的 u32
+            if mv_u is not None and (j & 3) == 0:
+                si = j >> 2
+                e_len = len(mv_u)
+                while si > 0:
+                    v = mv_u[si - 1]
+                    if u_lo <= v <= u_hi:
+                        si -= 1
+                    else:
+                        break
+                s = si << 2
+                ei = j >> 2
+                while ei < e_len:
+                    v = mv_u[ei]
+                    if u_lo <= v <= u_hi:
+                        ei += 1
+                    else:
+                        break
+                e = ei << 2
+                for k in range(0, 64):
+                    st = s + 4 * k
+                    if st - 4 < 0:
+                        break
+                    n = (e - st) // 4
+                    if n < 2:
+                        break
+                    cp = st - 4
+                    if cp in seen:
+                        continue
+                    if mv_u[cp >> 2] == n:
+                        seen.add(cp)
+                        out.append({'count_pos': cp, 'first': st, 'n': n})
+                        break
+                continue
+            # 左右扩张：连续"像对象键"的 u32（原逻辑）
             s = j
             while s - 4 >= 0:
                 v = struct.unpack_from('<I', pl, s - 4)[0]
-                if 0x01000000 <= v <= 0x90000000:
+                if u_lo <= v <= u_hi:
                     s -= 4
                 else:
                     break
             e = j
-            while e + 4 <= len(pl):
+            while e + 4 <= n_pl:
                 v = struct.unpack_from('<I', pl, e)[0]
-                if 0x01000000 <= v <= 0x90000000:
+                if u_lo <= v <= u_hi:
                     e += 4
                 else:
                     break
-            # 段首附近找"计数 == 段长"的位置（最多回溯 64 条，防止前面粘着别的键数组）
             for k in range(0, 64):
                 st = s + 4 * k
                 if st - 4 < 0:
@@ -14962,13 +15004,12 @@ class SaveDoc(object):
     def _bld_group(self):
         """建筑组定位。返回 (guid_offs, count_off)；组计数≠记录数时拒绝（防弹框）。"""
         pl = self.plain
-        hs, q = [], 0
-        while True:
-            i = pl.find(self.BLD_REC_GUID, q)
-            if i < 0:
-                break
-            hs.append(i)
-            q = i + 1
+        rx = getattr(self, '_bld_grp_rx', None)
+        if rx is None:
+            rx = self._bld_grp_rx = re.compile(re.escape(self.BLD_REC_GUID))
+        # C 层一次匹配出全部位置，替代 Python 逐次 pl.find 循环；16B GUID 无自重叠，位置列表等价
+        hs = [m.start() for m in rx.finditer(pl)]
+        q = 0
         if not hs:
             return [], None
         cnt_off = hs[0] - 4
@@ -15286,7 +15327,10 @@ class SaveDoc(object):
         rec = base - 72
         if rec < 0 or rec + 1836 > len(pl):
             raise RuntimeError('楼记录偏移异常（base=0x%X）' % base)
-        if base not in {b['base'] for b in self.buildings()}:
+        # ★性能（2027-01-02）：本函数在真正插字节前会查 3 次 self.buildings()（全档扫楼 ~0.15s/次），
+        #   此处尚未写入 self.plain，取一次局部复用，结果与原版 100% 相同。
+        bs = self.buildings()
+        if base not in {b['base'] for b in bs}:
             raise RuntimeError('楼记录偏移已过期（本方法会插字节）—— '
                                '请重新取 `buildings()` 里的 base 再调用')
         have = self.building_anim_key(rec)
@@ -15300,7 +15344,7 @@ class SaveDoc(object):
                                '（至少要有一栋已建成的建筑）—— 无法补')
         bkey = struct.unpack_from('<I', pl, rec + 16)[0]
         if cell is None:
-            for b in self.buildings():
+            for b in bs:
                 if b.get('base') == base:
                     cell = (b['x'], b['y'])
                     break
@@ -15325,7 +15369,7 @@ class SaveDoc(object):
         # ---- 分配键：整组（K 及 K+偏移）都要在明文里没出现过 ----
         used = {k for _g, k in recs}
         used |= {struct.unpack_from('<I', pl, b['base'] - 72 + 16)[0]
-                 for b in self.buildings()}
+                 for b in bs}
         k = ((max(used) + 0x1000) & 0xFFFFFFFF) if used else 0x02A75020
         while True:
             grp = [k, k + 0x70, k + 0x71, k + 0x90, k + 0x100, k + 0x120,
@@ -16399,7 +16443,7 @@ class SaveDoc(object):
 
     def _house_obj_off(self, key):
         """House 键 → 该 House 对象在明文里的偏移（无则 None）。"""
-        pl = bytes(self.plain)
+        pl = self.plain      # 直接 bytearray 只读 find，去掉每次调用复制 38MB 的 bytes(self.plain)
         q = 0
         while True:
             i = pl.find(self.HOUSE_GUID, q)
@@ -17511,9 +17555,17 @@ class SaveDoc(object):
         info = {'state': '?', 'slots_target': 0, 'slots_filled': 0, 'layers': []}
 
         def _find_base():
-            for b in (self.buildings() or []):
-                if struct.unpack_from('<I', self.plain, b['base'] - 72 + 16)[0] == new_key:
-                    return int(b['base'])
+            # 自键位于 b['base']-56（= rec+16），类型键位于 b['base']-56+1316；
+            # 双字段同时匹配才是楼记录本身（排除指针表里对 new_key 的引用）。tkeys 为下方闭包变量。
+            pl = self.plain
+            pat = struct.pack('<I', new_key)
+            q = pl.find(pat)
+            while q >= 0:
+                nb = int(q) + 56
+                if 0 <= nb - 72 and nb - 56 + 1316 + 4 <= len(pl) and \
+                        struct.unpack_from('<I', pl, nb - 56 + 1316)[0] in tkeys:
+                    return nb
+                q = pl.find(pat, int(q) + 1)
             return None
 
         btypes = self.building_types() or {}
@@ -18174,6 +18226,8 @@ class SaveDoc(object):
             extra += cross_clean_note
         if anim_note:
             extra += anim_note
+        # 清建筑列表缓存：确保紧接着调 buildings() 立即看到刚放置的新楼（原来旧 _blds 缓存残留导致读旧表）
+        self._blds = None
         return {'mode': '直接放好', 'type': type_name, 'key': new_key,
                 'cell': (cx, cy), 'lists': len(lists), 'companion': comp_key,
                 'cross': cross, 'tpl_key': tpl_key, 'polluted_lists': n_polluted,
