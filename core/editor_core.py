@@ -2328,6 +2328,7 @@ class SaveDoc(object):
         # ★§256：挂接总览 / House 块也按偏移缓存，插入后必须作废
         self._attov = None
         self._hblocks = None
+        self._unit_key_set_memo = None   # 单位自键集合缓存（判断 +304 Transporter 是否为车内乘客）
 
     def _objects(self):
         self._invalidate_if_shifted()
@@ -11110,6 +11111,22 @@ class SaveDoc(object):
         if rec.get('size') and not (1000 <= rec['size'] <= 5000):
             raise RuntimeError('记录长度 %r 不像单位主体（步兵 1893 / 载具 2316），拒绝写入'
                                % (rec.get('size'),))
+        # ★★2027-01-03 铁律硬保护（写任何字节前拦截）：载具/要塞内部的乘客绝不能单独挪格！
+        #   乘客挂在宿主 `+300` 起的乘客链（节点 Next 在 `+68`）且 `+304` 指向宿主；
+        #   单独 set_unit_cell 会把乘客 `+68` 改成新格链头而剪断宿主乘客链，又把它挂进新格占用链，
+        #   读档时乘客列表与格占用状态撕裂直接 Internal Error。
+        if o + 308 <= len(pl):
+            _trk = struct.unpack_from('<I', pl, o + 304)[0]
+            _self_k = struct.unpack_from('<I', pl, o + 16)[0]
+            if _trk and _trk != _self_k:
+                _kset = getattr(self, '_unit_key_set_memo', None)
+                if _kset is None:
+                    _kset = {r['key'] for r in self.unit_records()}
+                    self._unit_key_set_memo = _kset
+                if _trk in _kset:
+                    raise RuntimeError(
+                        '这个单位是要塞/载具肚子里的乘客（不是独立站在地图上的兵），'
+                        '不能单独移动它；请直接移动装它的那台宿主载具/要塞')
         old = (rec.get('x'), rec.get('y'))
         fx = pl[o + self.UNIT_LEPTON_X[0]] & 0xFF      # 子格偏移保留
         fy = pl[o + self.UNIT_LEPTON_X[0] + 4] & 0xFF
@@ -11173,9 +11190,10 @@ class SaveDoc(object):
         if src == dst:
             raise RuntimeError('源格和目标格是同一格 (%d,%d)' % src)
         recs = [r for r in self.unit_records()
-                if isinstance(r.get('x'), int) and (r['x'], r['y']) == src]
+                if isinstance(r.get('x'), int) and (r['x'], r['y']) == src
+                and not r.get('in_transport')]
         if not recs:
-            raise RuntimeError('格 (%d,%d) 上没有单位' % src)
+            raise RuntimeError('格 (%d,%d) 上没有可独立移动的地面单位（载具内乘客请移动宿主载具）' % src)
         done = [self.set_unit_cell(r, dst[0], dst[1], fix_pos_slots=fix_pos_slots)
                 for r in recs]
         return {'from': src, 'to': dst, 'count': len(done), 'items': done}
@@ -11890,6 +11908,20 @@ class SaveDoc(object):
                                     if size > self.UNIT_HOUSE_OFF[1] + 4 else 0),
                                 'initial_owner': struct.unpack_from('<I', pl, ro + self.UNIT_HOUSE_OFF[0])[0]
                                 if size > self.UNIT_HOUSE_OFF[0] + 4 else 0})
+        # ★★2027-01-03（玩家报「要塞肚子里的兵被当成地面兵拖走、读档弹框」定案）：
+        #   `+304` = TechnoClass::Transporter（宿主 FootClass 自键；类偏移 284 + 存档头 20）。
+        #   被装载进载具/要塞肚子里的乘客：+304 指向宿主单位 key；不在车里的普通单位 +304 为 0
+        #   或不指向任何存活单位 key（SAVE041E 实测 26/741 精确命中：4 台 BFRT 内 24 个兵 + FV 内 2 个 SNIPE）。
+        #   乘客链结构：宿主 `+300` = 首乘客 key，乘客 `+68` = 下一乘客 key（链尾 0）。
+        #   地图上不画乘客、不可单独拖乘客；移动宿主时保持乘客链原封不动，由引擎读档按宿主恢复。
+        _ukeys = {r['key'] for r in out}
+        for r in out:
+            _o = r['off']
+            _trk = (struct.unpack_from('<I', pl, _o + 304)[0]
+                    if 0 <= _o and _o + 308 <= len(pl) and r.get('size', 0) >= 308 else 0)
+            _in_t = bool(_trk and _trk in _ukeys and _trk != r['key'])
+            r['in_transport'] = _in_t
+            r['transport_key'] = _trk if _in_t else 0
         return out
 
     # ★★★ 2026-10-17 定案：单位实例的**所属方** = 记录 `+352` / `+560` 两份 House 对象键。

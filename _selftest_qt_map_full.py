@@ -80,7 +80,8 @@ print('[1b] 路径点蓝牌数据加载 {} 个 OK'.format(len(page.wp_points)))
 d = win.session.doc
 
 # ---------- 2) 左键单击拿起单位 → 点目标放下 ----------
-u = next(r for r in d.unit_records() if r.get('x') is not None and r.get('type') in ('GGI', 'E1'))
+u = next(r for r in d.unit_records() if r.get('x') is not None
+         and r.get('type') in ('GGI', 'E1') and not r.get('in_transport'))
 ux0, uy0 = int(u['x']), int(u['y'])
 wcx, wcy = eng.cell_center(ux0, uy0)
 # 把该单位所在位置居中显示并 1x 缩放

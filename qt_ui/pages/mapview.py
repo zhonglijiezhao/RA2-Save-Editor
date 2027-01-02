@@ -921,6 +921,8 @@ class MapViewPage(QWidget):
         best_d = 16.0   # 屏幕像素容差 16px
         try:
             for u in (self._ents_units or d.unit_records() or []):
+                if u.get('in_transport'):
+                    continue  # 要塞/载具肚子里的乘客不独立参与点选，点到要塞应选中要塞本体
                 ux, uy = u.get('x'), u.get('y')
                 if ux is None or uy is None:
                     continue
@@ -1073,6 +1075,8 @@ class MapViewPage(QWidget):
             row = dict(b, x=pv[0], y=pv[1]) if (is_moving and pv is not None) else b
             _draw('building', row, self._bld_house_short(b), b.get('type'))
         for u in self._ents_units:
+            if u.get('in_transport'):
+                continue  # 车内乘客不画在地图表面（只显示宿主载具/要塞）
             is_moving = (mt is not None and mt[0] == 'unit' and (
                 (mt[1].get('off') is not None and mt[1].get('off') == u.get('off'))
                 or mt[1] is u))
@@ -1094,6 +1098,13 @@ class MapViewPage(QWidget):
         return self.type_label_cn(obj.get('type'))
 
     def begin_move_object(self, kind, obj, canvas=None):
+        if kind == 'unit' and obj.get('in_transport'):
+            self.host.set_status('这是要塞/载具肚子里的乘客，请直接移动装它的那台要塞/载具')
+            QMessageBox.information(self, '车内乘客不可单独移动',
+                                    '这个单位（%s）装在一台要塞/载具里面。\n\n'
+                                    '请在地图上点击那台要塞/载具本体来移动它，车里的兵会随车一起移动。\n'
+                                    '（不允许单独拖动乘客，否则会导致存档读档崩溃）' % (obj.get('type'),))
+            return False
         self._move_target = (kind, obj)
         self.mode = 'move_obj'
         self.selected_unit = obj if kind == 'unit' else None
@@ -1436,7 +1447,9 @@ class MapViewPage(QWidget):
             self.host.set_status('请先点选一个格子')
             return
         gx, gy = cell
-        us = [u for u in (self._ents_units or d.unit_records() or []) if u.get('x') == gx and u.get('y') == gy]
+        # 只删地图上可见的地面单位，不把要塞肚子里的乘客一起误删
+        us = [u for u in (self._ents_units or d.unit_records() or [])
+              if u.get('x') == gx and u.get('y') == gy and not u.get('in_transport')]
         if not us:
             self.host.set_status('格子 ({}, {}) 上没有可删除的单位'.format(gx, gy))
             return
