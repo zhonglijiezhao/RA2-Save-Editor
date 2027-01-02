@@ -305,6 +305,7 @@ def main():
     bp = QPointF(*canvas.world_to_view(*b_center))
     send(canvas, 'move', bp, Qt.NoButton, Qt.NoButton)
     send(canvas, 'press', bp, Qt.LeftButton, Qt.LeftButton)
+    pump(300)  # 长按 0.25s 激活拖动后再移动
     dst_center = page.engine.cell_center(free_xy[0], free_xy[1])
     dp = QPointF(*canvas.world_to_view(*dst_center))
     for k in range(1, 6):

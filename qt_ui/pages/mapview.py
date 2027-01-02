@@ -54,6 +54,36 @@ class MapCanvas(QWidget):
         self._move_started_on_press = False
         self._last_paint_t = 0.0
         self._last_paint_cell = None
+        # ★长按拖动（2027-01-03 玩家要求：单击太容易误操作，改成左键按住一定时间才能拖动）：
+        #   普通单击只选中不粘鼠标；按住左键 ≥250ms 不松手才拿起，拖动跟随，松开直接放下。
+        self._lp_timer = QTimer(self)
+        self._lp_timer.setSingleShot(True)
+        self._lp_timer.timeout.connect(self._on_lp_timeout)
+        self._lp_pending = None      # (kind, obj) 按住待激活对象
+        self._lp_active = False      # 长按已激活拖动中
+        self.LP_HOLD_MS = 250
+
+    def cancel_long_press(self):
+        self._lp_timer.stop()
+        self._lp_pending = None
+        self._lp_active = False
+
+    def _on_lp_timeout(self):
+        if self._lp_pending is None:
+            return
+        kind, obj = self._lp_pending
+        self._lp_pending = None
+        # _lp_pending 非空即说明松开事件尚未到达（松开时会调 cancel_long_press 清空 pending）
+        p = self.page
+        if p.mode != 'browse':
+            return
+        p.begin_move_object(kind, obj, self)
+        if p.mode == 'move_obj':
+            self._lp_active = True
+            self._move_started_on_press = True
+            self._pan_moved = False
+            p.host.set_status('已拿起 {}：拖到目标格松开左键即放下（原地松手不移动；右键取消）'.format(obj.get('type')))
+            self.update()
 
     # ---------- 坐标换算 ----------
     def view_to_world(self, vx, vy):
@@ -149,21 +179,26 @@ class MapCanvas(QWidget):
 
         m = p.mode
         if m == 'browse':
-            # 若已经有「单击拿起」的对象在跟随鼠标，左键点任何地方 = 放下
-            if p._move_target is not None:
+            # 兼容外部代码直接调 begin_move_object 后进入的手持态：点一下放下
+            if p._move_target is not None and not self._lp_active:
                 self._move_started_on_press = False
                 p.drop_move_at_view(pos)
                 return
             hit = p.hit_test_view(pos)
             if hit is not None:
                 kind, obj = hit
-                p.begin_move_object(kind, obj, self)
-                self._move_started_on_press = True
+                # 单击只选中不粘鼠标；启动长按计时，≥250ms 仍按住才进入拖动
+                p.select_object(kind, obj)
+                self.cancel_long_press()
+                self._lp_pending = (kind, obj)
+                self._pan_btn = None
                 self._pan_start = pos
+                self._pan_off0 = QPointF(self.offset)
                 self._pan_moved = False
+                self._lp_timer.start(self.LP_HOLD_MS)
             else:
-                # 玩家 2027-01-02：左键不再拖动地图（容易和选中/拿起单位打架）。
-                # 只记录按下点用于单击选中判定，平移仅由右键/中键拖动承担。
+                self.cancel_long_press()
+                # 左键不拖图，只记录按下点用于空白处选中格；平移仅右键/中键
                 self._pan_btn = None
                 self._pan_start = pos
                 self._pan_off0 = QPointF(self.offset)
@@ -252,19 +287,31 @@ class MapCanvas(QWidget):
             return
 
         if btn == Qt.LeftButton:
+            if self._lp_active:
+                # 长按拖动结束：松手直接放下（原地没挪动则取消不移动，避免无意义写入）
+                self._lp_active = False
+                self._move_started_on_press = False
+                d_lp = (ev.position() - self._pan_start) if self._pan_start is not None else QPointF(0, 0)
+                if abs(d_lp.x()) + abs(d_lp.y()) < 5:
+                    p.cancel_move(silent=True)
+                    p.host.set_status('已取消移动（原地松手，位置未变）')
+                else:
+                    p.drop_move_at_view(ev.position())
+                self.update()
+                return
+            had_pending = self._lp_pending is not None
+            self.cancel_long_press()
             if p.mode == 'move_obj' and self._move_started_on_press:
                 was_moved = self._pan_moved
                 self._move_started_on_press = False
                 if was_moved:
-                    # 按住拖动过来松开 ⇒ 直接放下
                     p.drop_move_at_view(ev.position())
                 else:
-                    # 纯单击拿起 ⇒ 保持粘鼠标跟随，等下一次左键点放下
                     p.host.set_status('已拿起 %s：移动到目标格再点一下左键放下（右键/Esc 取消）' % p.move_target_name())
                 self.update()
             else:
-                # 空白处普通左键单击：记录选中格
-                if p.mode == 'browse' and not self._pan_moved and self.hover_cell is not None:
+                # 空白处普通左键单击：记录选中格（点在对象上的短按已在 press 时选中对象，不重复改格）
+                if not had_pending and p.mode == 'browse' and not self._pan_moved and self.hover_cell is not None:
                     p.on_cell_selected(self.hover_cell[0], self.hover_cell[1])
             return
 
@@ -751,8 +798,13 @@ class MapViewPage(QWidget):
         brush_on = (m in ('brush_unit', 'arm_unit_once', 'arm_bld', 'arm_ovl', 'arm_tree', 'move_obj'))
         self.canvas.setCursor(Qt.CrossCursor if m != 'browse' and m != 'move_obj' else (Qt.SizeAllCursor if m == 'move_obj' else Qt.ArrowCursor))
 
+        if m != 'browse':
+            try:
+                self.canvas.cancel_long_press()
+            except Exception as e:
+                err = str(e)
         chips = {
-            'browse': ('浏览模式 · 单击移动/双击属性', False),
+            'browse': ('浏览模式 · 单击选中 / 长按拖动', False),
             'brush_unit': ('连续放置单位中 · 已放 {} 个'.format(self.brush_session_count), True),
             'arm_unit_once': ('手持放单位：左键放一次收回', True),
             'arm_bld': ('手持放建筑：左键连续放', True),
@@ -763,14 +815,47 @@ class MapViewPage(QWidget):
         txt, act = chips.get(m, ('浏览模式', False))
         self.tools.set_status_chip(txt, act)
         if m == 'browse':
-            self.sub.setText('浏览模式：左键点选/拿起单位建筑移动，双击改属性；右键或中键拖动平移地图，滚轮缩放')
+            self.sub.setText('浏览模式：左键单击只选中（不粘鼠标），左键按住约 0.25 秒后拖动、松手放下；双击改属性；右键/中键平移，滚轮缩放')
         elif m == 'brush_unit':
             self.sub.setText('连续放置单位：左键点哪放哪、按住拖动换格连刷；右键单击或 Esc 收回')
         else:
             self.sub.setText('手持放置模式：在地图上左键点放，右键或 Esc 收回（仅写内存）')
         self.canvas.update()
 
+    def select_object(self, kind, obj):
+        """左键单击：只选中对象并显示右侧详情卡，绝不进入移动/粘鼠标状态。"""
+        self.mode = 'browse'
+        self._move_target = None
+        if kind in ('bld', 'building'):
+            self.selected_bld = obj
+            self.selected_unit = None
+        else:
+            self.selected_unit = obj
+            self.selected_bld = None
+        try:
+            if obj.get('x') is not None and obj.get('y') is not None:
+                self.sel_cell = (int(obj['x']), int(obj['y']))
+                self.tools.ed_x.setText(str(int(obj['x'])))
+                self.tools.ed_y.setText(str(int(obj['y'])))
+        except Exception as e:
+            err = str(e)
+        if kind in ('bld', 'building'):
+            self.show_bld_quick_inspector(obj)
+            name_s = self.type_label_cn(obj.get('type'))
+        else:
+            house_cn = self.host.session._house_cn(obj.get('house'))
+            self.show_unit_inspector(obj, house_cn)
+            name_s = self.type_label_cn(obj.get('type'))
+        self.tools.set_status_chip('浏览模式 · 单击选中 / 长按拖动', False)
+        self.host.set_status('已选中 {}（位置 {}，{}）：按住左键约 0.25 秒后拖动松手可移动，双击改属性，点工具栏删除可删此对象'.format(
+            name_s, obj.get('x'), obj.get('y')))
+        self.canvas.update()
+
     def handle_escape(self):
+        try:
+            self.canvas.cancel_long_press()
+        except Exception as e:
+            err = str(e)
         if self._move_target is not None:
             self.cancel_move()
         elif self.mode != 'browse':
@@ -835,7 +920,7 @@ class MapViewPage(QWidget):
         else:
             self.canvas.update()
             if self.mode == 'browse':
-                self.sub.setText('真地图就绪（1x 原清晰度）· 左键点选/拿起移动 · 右键或中键拖动平移')
+                self.sub.setText('真地图就绪（1x 原清晰度）· 左键单击选中 / 长按约0.25s拖动 · 右键或中键拖动平移')
 
     def render_base(self, force=False):
         d = self.host.session.doc
@@ -1109,6 +1194,14 @@ class MapViewPage(QWidget):
         self.mode = 'move_obj'
         self.selected_unit = obj if kind == 'unit' else None
         self.selected_bld = obj if kind == 'bld' else None
+        # ★同步选中格：左键点对象直接进拿起模式，若不写 sel_cell 则「删除」等按格工具找不到刚点的对象
+        try:
+            if obj.get('x') is not None and obj.get('y') is not None:
+                self.sel_cell = (int(obj['x']), int(obj['y']))
+                self.tools.ed_x.setText(str(int(obj['x'])))
+                self.tools.ed_y.setText(str(int(obj['y'])))
+        except Exception:
+            pass
         self.tools.set_status_chip('移动对象中：点目标格放下', True)
         if kind == 'unit':
             house_cn = self.host.session._house_cn(obj.get('house'))
@@ -1441,18 +1534,42 @@ class MapViewPage(QWidget):
         self._place_unit_core(tname, house, vet, cell[0], cell[1], n=int(self.tools.sp_n.value()), auto_nudge=False)
 
     def delete_units_at_sel(self):
-        cell = self._sel_or_mouse_cell()
+        """删除单位：优先删「手里正拿着的 / 当前选中的」那一台；无选中时按鼠标悬停格或选中格删地面单位。"""
         d = self.host.session.doc
-        if cell is None or d is None:
-            self.host.set_status('请先点选一个格子')
-            return
-        gx, gy = cell
-        # 只删地图上可见的地面单位，不把要塞肚子里的乘客一起误删
-        us = [u for u in (self._ents_units or d.unit_records() or [])
-              if u.get('x') == gx and u.get('y') == gy and not u.get('in_transport')]
+        if d is None:
+            self.host.set_status('请先打开一个存档')
+            return False
+        fresh_units = list(d.unit_records() or [])
+        by_key = {u['key']: u for u in fresh_units}
+        us = []
+        single_picked = False
+        # ① 当前手里拿着的对象（左键刚点过要塞/单位时处于此态）
+        if self._move_target is not None and self._move_target[0] == 'unit':
+            cand = self._move_target[1]
+            cur = by_key.get(cand.get('key'))
+            if cur is not None and not cur.get('in_transport'):
+                us = [cur]
+        # ② 当前选中的单位（Inspector 正在显示的那台）
+        if not us and self.selected_unit is not None:
+            cand = self.selected_unit
+            cur = by_key.get(cand.get('key'))
+            if cur is not None and not cur.get('in_transport'):
+                us = [cur]
+        single_picked = bool(us)
+        # ③ 鼠标悬停格上的地面单位
+        if not us and self.canvas.hover_cell is not None:
+            hx, hy = self.canvas.hover_cell
+            us = [u for u in fresh_units
+                  if u.get('x') == hx and u.get('y') == hy and not u.get('in_transport')]
+        # ④ 选中格上的地面单位
+        if not us and self.sel_cell is not None:
+            gx, gy = self.sel_cell
+            us = [u for u in fresh_units
+                  if u.get('x') == gx and u.get('y') == gy and not u.get('in_transport')]
         if not us:
-            self.host.set_status('格子 ({}, {}) 上没有可删除的单位'.format(gx, gy))
-            return
+            self.host.set_status('没有可删除的选中单位，请先左键点选一台地面单位/载具（或选中它所在的格子）')
+            return False
+        gx, gy = int(us[0].get('x') or 0), int(us[0].get('y') or 0)
         names = '、'.join(sorted({str(u.get('type')) for u in us})[:6])
         # 统计目标载具肚子里的乘客，提示将连带删除（底层 remove_unit 已自动连带安全删除）
         pass_types = []
@@ -1460,34 +1577,51 @@ class MapViewPage(QWidget):
             try:
                 pass_types.extend(p.get('type') for p in d.transport_passengers(u))
             except Exception:
-                pass
+                pass_types = list(pass_types)  # 统计失败时沿用已收集结果，不影响删除确认
         extra_note = ''
         if pass_types:
             from collections import Counter
             pc_txt = '、'.join('%s×%d' % (t, n) for t, n in Counter(pass_types).most_common(6))
             extra_note = ('\n\n⚠ 所选载具内还装着 %d 个乘客（%s），将连同载具一起删除，'
                           '不会把乘客留在原地。' % (len(pass_types), pc_txt))
-        if QMessageBox.question(self, '删除该格单位', '确定删除 ({}, {}) 上的 {} 个地面单位（{}）吗？{}{}\n仅改内存，另存副本后生效。'.format(gx, gy, len(us), names, extra_note)) != QMessageBox.Yes:
-            return
-        # 先画面消失（0ms 反馈），再执行底层删除与引用清理，完成后按真实 doc 对齐偏移
-        drop_ids = {id(u) for u in us}
-        self._ents_units = [u for u in self._ents_units if id(u) not in drop_ids]
-        self.placed_sprites = [p for p in self.placed_sprites if not (p[0] == gx and p[1] == gy)]
+        if single_picked:
+            msg = '确定删除选中的单位 {} @({}, {}) 吗？{}\n仅改内存，另存副本后生效。'.format(names, gx, gy, extra_note)
+        else:
+            msg = '确定删除 ({}, {}) 上的 {} 个地面单位（{}）吗？{}{}\n仅改内存，另存副本后生效。'.format(gx, gy, len(us), names, extra_note)
+        if QMessageBox.question(self, '删除单位', msg) != QMessageBox.Yes:
+            return False
+
+        # 乐观从画面移除，再按 key 从最新记录逐个删除（每次删后字节偏移会漂，按 key 重定位最稳）
+        drop_keys = {u['key'] for u in us}
+        self._ents_units = [u for u in self._ents_units if u.get('key') not in drop_keys]
+        if single_picked:
+            self.placed_sprites = [p for p in self.placed_sprites if not (p[0] == gx and p[1] == gy)]
         self.canvas.repaint()
         ok = 0
         err = ''
         for u in us:
             try:
-                d.remove_unit(u)
+                cur = next((x for x in d.unit_records() if x['key'] == u['key']), None)
+                if cur is None:
+                    ok += 1  # 已随载具连带删除
+                    continue
+                d.remove_unit(cur)
                 ok += 1
             except Exception as e:
                 err = str(e)
+        # 若正在手持被删对象，退出粘鼠标状态避免留下幽灵手持
+        if self.mode == 'move_obj':
+            self.cancel_move(silent=True)
+        if self.selected_unit is not None and self.selected_unit.get('key') in drop_keys:
+            self.selected_unit = None
+        self._ents_blds = list(d.buildings() or self._ents_blds)
         self.mark_dirty_safe()
-        self.host.set_status('已删除 ({}, {}) 的 {} 个单位（仅内存）'.format(gx, gy, ok))
-        self.feedback_marks.append((gx, gy, '✓ 已删 {} 个'.format(ok), time.time()))
+        self.host.set_status('已删除 %d 个单位（仅内存，另存副本后生效）%s' % (ok, ('：' + err) if err else ''))
+        self.feedback_marks.append((gx, gy, '✓ 已删 %d 个' % ok, time.time()))
         self._anim_timer.start()
         self._reload_entities()
         self.canvas.update()
+        return ok > 0
 
     # ---------- 建筑行 ----------
     def _do_place_building(self, gx, gy, quiet=True):
@@ -1520,44 +1654,60 @@ class MapViewPage(QWidget):
         self._do_place_building(cell[0], cell[1], quiet=False)
 
     def delete_bld_at_sel(self):
-        cell = self._sel_or_mouse_cell()
+        """删除建筑：优先删手里/当前选中的建筑，其次鼠标悬停格或选中格上的建筑。"""
         d = self.host.session.doc
-        if cell is None or d is None:
-            self.host.set_status('请先点选建筑所在格')
-            return
-        gx, gy = cell
+        if d is None:
+            return False
+        fresh_blds = list(d.buildings() or [])
         hit = None
-        for b in (self._ents_blds or d.buildings() or []):
-            fw, fh = self.foundation(b.get('type'))
-            if b.get('x') <= gx < b.get('x') + fw and b.get('y') <= gy < b.get('y') + fh:
-                hit = b
-                break
+        if self._move_target is not None and self._move_target[0] in ('bld', 'building'):
+            cand = self._move_target[1]
+            hit = next((b for b in fresh_blds if b.get('base') == cand.get('base')), None)
+        if hit is None and self.selected_bld is not None:
+            cand = self.selected_bld
+            hit = next((b for b in fresh_blds if b.get('base') == cand.get('base')), None)
+        cell = self.canvas.hover_cell or self.sel_cell
+        if hit is None and cell is not None:
+            gx, gy = cell
+            for b in fresh_blds:
+                fw, fh = self.foundation(b.get('type'))
+                if b.get('x') <= gx < b.get('x') + fw and b.get('y') <= gy < b.get('y') + fh:
+                    hit = b
+                    break
         if hit is None:
-            self.host.set_status('({},{}) 上没有建筑'.format(gx, gy))
-            return
+            self.host.set_status('没有可删除的选中建筑，请先左键点选一栋建筑（或选中它所在的格子）')
+            return False
+        gx, gy = int(hit['x']), int(hit['y'])
+        # ★在删除前定位建筑组序号（bld_group_index 按 base 匹配内存建筑列表，需与 d.buildings() 缓存同步）
+        d._blds = None
         idx = self.host.session.bld_group_index(hit)
         if idx is None:
             QMessageBox.critical(self, '定位失败', '找不到该建筑在建筑组里的序号，已中止。')
-            return
+            return False
         if QMessageBox.question(self, '删除建筑', '彻底删除 {} @({}, {})？（含伴随动画与格占用清理，仅内存）'.format(
-                hit['type'], hit['x'], hit['y'])) != QMessageBox.Yes:
-            return
-        # 先让建筑从画布立即消失，再执行底层删除清理
+                hit['type'], gx, gy)) != QMessageBox.Yes:
+            return False
         hb = hit.get('base')
         self._ents_blds = [b for b in self._ents_blds if b.get('base') != hb]
         self.canvas.repaint()
         try:
             d.remove_building(idx)
+            if self.mode == 'move_obj':
+                self.cancel_move(silent=True)
+            if self.selected_bld is not None and self.selected_bld.get('base') == hb:
+                self.selected_bld = None
             self.mark_dirty_safe()
             self.host.set_status('已删除建筑 {}（仅内存）'.format(hit['type']))
             self.feedback_marks.append((gx, gy, '✓ 已拆建筑', time.time()))
             self._anim_timer.start()
             self._reload_blds_only()
             self.canvas.update()
+            return True
         except Exception as e:
             self._reload_blds_only()
             self.canvas.update()
             QMessageBox.critical(self, '删除建筑失败', str(e))
+            return False
 
     def set_bld_owner_at_sel(self):
         cell = self._sel_or_mouse_cell()

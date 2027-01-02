@@ -92,24 +92,27 @@ pump(50)
 pos_u = QPointF(canvas.width() / 2, canvas.height() / 2)
 canvas.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pos_u, QPointF(0, 0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
 canvas.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pos_u, QPointF(0, 0), Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
-assert page.mode == 'move_obj' and page._move_target is not None, '单击单位未进入拿起移动状态'
-print('[2] 左键单击单位进入拿起移动模式 OK')
+pump(60)
+assert page.mode == 'browse' and page._move_target is None and page.selected_unit is not None, '单击单位应只选中不粘鼠标'
+print('[2] 左键单击单位只选中不粘鼠标 OK')
 
-# 找一个能放下该单位的目标格（在 free_cell_near 中挑，再反推屏幕坐标点击放下）
+# 长按 ≥0.25s 后拖动到新格松手放下
 target_spot = d.free_cell_near(ux0 + 6, uy0 + 4, radius=12, clearance=1, terrain=False)
 assert target_spot is not None
 tx, ty = int(target_spot[0]), int(target_spot[1])
 tc_wx, tc_wy = eng.cell_center(tx, ty)
 pos_t = QPointF(*canvas.world_to_view(tc_wx, tc_wy))
-canvas.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, pos_t, QPointF(0, 0), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
-canvas.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pos_t, QPointF(0, 0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+canvas.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pos_u, QPointF(0, 0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+pump(300)  # 等长按计时器激活拿起
+assert page.mode == 'move_obj' and page._move_target is not None, '长按 300ms 后未进入拖动状态'
+canvas.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, pos_t, QPointF(0, 0), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
 canvas.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pos_t, QPointF(0, 0), Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
 moved_u = page.selected_unit
 assert moved_u is not None and int(moved_u['x']) == tx and int(moved_u['y']) == ty, (
-    '放下后选中对象坐标未更新', (moved_u or {}).get('x'), (moved_u or {}).get('y'), tx, ty)
+    '松手放下后选中对象坐标未更新', (moved_u or {}).get('x'), (moved_u or {}).get('y'), tx, ty)
 u = moved_u   # 后续双击单位选项测试就用刚移动的这个对象
 assert page.mode == 'browse'
-print('[2b] 再点左键放下到 ({}, {}) 成功（不挪平地精确落点） OK'.format(tx, ty))
+print('[2b] 长按拖动后松手放下到 ({}, {}) 成功（不挪平地精确落点） OK'.format(tx, ty))
 
 # ---------- 3) 按住拖动移动建筑 ----------
 b = next(bb for bb in d.buildings() if bb.get('type') == 'GAPOWR')
@@ -139,6 +142,7 @@ p_start_hit = page.hit_test_view(p0)
 assert p_start_hit is not None and p_start_hit[0] == 'bld', ('点在建筑上应命中建筑', p_start_hit)
 p_end = QPointF(*canvas.world_to_view(*eng.cell_center(b_spot[0] + 1, b_spot[1] + 1)))
 canvas.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, p0, QPointF(0, 0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+pump(300)  # 长按达到阈值后再开始拖动
 # 分两段 move 模拟拖动
 pmid = QPointF((p0.x() + p_end.x()) / 2, (p0.y() + p_end.y()) / 2)
 canvas.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, pmid, QPointF(0, 0), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
