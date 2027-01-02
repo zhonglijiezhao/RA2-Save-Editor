@@ -40,6 +40,7 @@ _hidden = list(collect_submodules('qt_ui')) + [
     'game_ini', 'unit_comp_lib', 'mix', 'lzo_fast', 'ai_objects', 'mix_vfs',
     'blowfish_tables', 'game_tables', 'csf', 'fa2_tables', 'script_actions',
     'tile_render', 'vxl_render', 'obj_options', 'errormsg',
+    'undo', 'limbo_clean',
 ]
 
 a = Analysis(

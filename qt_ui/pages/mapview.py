@@ -1901,6 +1901,34 @@ class MapViewPage(QWidget):
         self._reload_entities()
         self.canvas.update()
 
+    def on_undo_restored(self):
+        """撤回/重做恢复存档明文后：清临时预览与手持移动、重拉实体/标记/路径点并后台重烘底图。"""
+        self._op_timer.stop()
+        self._op_queue.clear()
+        self._preview_units.clear()
+        self._preview_blds.clear()
+        self.placed_sprites.clear()
+        self._move_target = None
+        self._move_preview_pos = None
+        self.canvas._move_started_on_press = False
+        if self.mode == 'move_obj':
+            self.set_mode('browse')
+        self._reload_entities()
+        self._reload_marks()
+        d = self.host.session.doc
+        try:
+            wps = d.waypoints_save() or {} if d is not None else {}
+            self.wp_points = {int(n): (int(xy[0]), int(xy[1])) for n, xy in wps.items()
+                              if isinstance(xy, (list, tuple)) and len(xy) >= 2}
+        except Exception:
+            pass
+        self.canvas.update()
+        # 覆盖物/矿/树等已烘进底图的图层在后台重烘一次（单位/建筑走实时层已立即刷新）
+        try:
+            self.schedule_rebake(150)
+        except Exception:
+            pass
+
     def invalidate_entities(self):
         pass
 

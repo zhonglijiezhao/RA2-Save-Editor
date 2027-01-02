@@ -3,7 +3,7 @@
 import glob
 import os
 
-from PySide6.QtCore import Qt, Signal, QUrl
+from PySide6.QtCore import Qt, Signal, QUrl, QTimer, QEvent
 from PySide6.QtGui import QIcon, QPixmap, QDesktopServices
 
 try:
@@ -15,7 +15,9 @@ except Exception:
         return 'v2.0.4'
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QPushButton, QStackedWidget, QFrame,
-                               QFileDialog, QMessageBox, QButtonGroup, QApplication)
+                               QFileDialog, QMessageBox, QButtonGroup, QApplication,
+                               QAbstractButton, QLineEdit, QTextEdit, QPlainTextEdit,
+                               QAbstractSpinBox)
 
 from . import theme as T
 from .icons import icon as make_icon
@@ -81,6 +83,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.session = SaveSession()
         self._worker = None
+        # 撤销/重做状态
+        self._undo_hooked_doc = None
+        self._btn_grp_pending = 0
+        self._in_undo_redo = False
         self._nav_buttons = {}
         self._pages = {}
         self._nav_group = QButtonGroup(self)
@@ -262,6 +268,19 @@ class MainWindow(QMainWindow):
         tbl.addWidget(self.tb_path_lbl)
         tbl.addStretch(1)
 
+        self.b_undo = QPushButton('↶ 撤回')
+        self.b_redo = QPushButton('↷ 重做')
+        for b in (self.b_undo, self.b_redo):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(32)
+            b.setEnabled(False)
+        self.b_undo.setToolTip('撤回上一次修改（快捷键 Ctrl+Z；文本框内打字时优先撤回文字）')
+        self.b_redo.setToolTip('重做被撤回的操作（快捷键 Ctrl+Y 或 Ctrl+Shift+Z）')
+        self.b_undo.clicked.connect(lambda _=False: self.undo_last())
+        self.b_redo.clicked.connect(lambda _=False: self.redo_last())
+        tbl.addWidget(self.b_undo)
+        tbl.addWidget(self.b_redo)
+
         b_github = QPushButton('GitHub ↗')
         b_github.setCursor(Qt.PointingHandCursor)
         b_github.setFixedHeight(32)
@@ -342,6 +361,219 @@ class MainWindow(QMainWindow):
         root.addWidget(right, 1)
 
         self.switch_page('overview')
+        try:
+            QApplication.instance().installEventFilter(self)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # 撤回 / 重做（Ctrl+Z / Ctrl+Y）
+    # ------------------------------------------------------------------
+    def _ensure_undo(self):
+        """取当前 doc 的 UndoManager，挂好 dirty 回调与历史变化通知。"""
+        doc = self.session.doc
+        if doc is None:
+            return None
+        try:
+            import undo
+        except Exception:
+            try:
+                from core import undo
+            except Exception:
+                return None
+        mgr = undo.get_undo(doc)
+        if self._undo_hooked_doc is not doc:
+            self._undo_hooked_doc = doc
+            try:
+                mgr.set_dirty_hooks(lambda: bool(self.session.dirty), self._set_undo_dirty)
+            except Exception:
+                pass
+            mgr.on_change = self._refresh_undo_buttons
+        self._refresh_undo_buttons()
+        return mgr
+
+    def _set_undo_dirty(self, val):
+        self.session.dirty = bool(val)
+
+    def _refresh_undo_buttons(self):
+        b_u, b_r = getattr(self, 'b_undo', None), getattr(self, 'b_redo', None)
+        if b_u is None or b_r is None:
+            return
+        doc = self.session.doc
+        mgr = getattr(doc, 'undo_mgr', None) if doc is not None else None
+        can_u = bool(mgr is not None and mgr.can_undo())
+        can_r = bool(mgr is not None and mgr.can_redo())
+        b_u.setEnabled(can_u)
+        b_r.setEnabled(can_r)
+        if can_u:
+            b_u.setToolTip('撤回：%s（Ctrl+Z）' % mgr.undo_label())
+            b_u.setText('↶ 撤回')
+        else:
+            b_u.setToolTip('暂无可撤回的操作（Ctrl+Z）')
+            b_u.setText('↶ 撤回')
+        if can_r:
+            b_r.setToolTip('重做：%s（Ctrl+Y）' % mgr.redo_label())
+        else:
+            b_r.setToolTip('暂无可重做的操作（Ctrl+Y）')
+
+    @staticmethod
+    def _is_text_input(fw):
+        if fw is None:
+            return False
+        if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            return True
+        # SpinBox / 可编辑下拉框内部的输入框交给控件自己撤销
+        pw = fw.parentWidget()
+        if pw is not None and isinstance(pw, (QAbstractSpinBox,)) and isinstance(fw, QLineEdit):
+            return True
+        return False
+
+    def eventFilter(self, obj, ev):
+        try:
+            et = ev.type()
+            # 1) Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z 键盘快捷键
+            if et == QEvent.KeyPress:
+                key = ev.key()
+                mods = ev.modifiers()
+                if (mods & Qt.ControlModifier) and key in (Qt.Key_Z, Qt.Key_Y):
+                    is_undo = (key == Qt.Key_Z and not (mods & Qt.ShiftModifier))
+                    is_redo = (key == Qt.Key_Y) or (key == Qt.Key_Z and (mods & Qt.ShiftModifier))
+                    # 焦点在文本输入框：Ctrl+Z/Ctrl+Y 优先留给输入框撤回文字，绝不误撤存档
+                    if self._is_text_input(QApplication.focusWidget()):
+                        return False
+                    # 有模态对话框打开时：不撤背后主窗口的存档，提示先关弹窗
+                    modal = QApplication.activeModalWidget()
+                    if modal is not None and modal is not self:
+                        if is_undo or is_redo:
+                            self.set_status('请先关闭当前对话框，再使用 Ctrl+Z 撤回存档修改')
+                            return True
+                    if is_undo:
+                        self.undo_last()
+                        return True
+                    if is_redo:
+                        self.redo_last()
+                        return True
+            # 2) 按钮左键点击自动成组：一次点击里的多步 doc 写入合并为一条历史
+            elif (et == QEvent.MouseButtonRelease and isinstance(obj, QAbstractButton)
+                  and ev.button() == Qt.LeftButton):
+                # 跳过纯导航、打开文件、撤回/重做按钮本身（否则按「撤回」按钮会被记进新组）
+                skip = (obj is self.b_undo or obj is self.b_redo
+                        or isinstance(obj, SidebarButton))
+                doc = self.session.doc
+                if doc is not None and not skip and not self._in_undo_redo:
+                    mgr = self._ensure_undo()
+                    if mgr is not None and not mgr._restoring:
+                        lbl = obj.text().strip() or None
+                        try:
+                            mgr.begin_group(lbl)
+                            self._btn_grp_pending += 1
+                            QTimer.singleShot(0, self._end_btn_group_once)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        return False
+
+    def _end_btn_group_once(self):
+        if self._btn_grp_pending <= 0:
+            return
+        self._btn_grp_pending -= 1
+        doc = self.session.doc
+        mgr = getattr(doc, 'undo_mgr', None) if doc is not None else None
+        if mgr is not None:
+            try:
+                mgr.end_group()
+            except Exception:
+                pass
+
+    def undo_last(self):
+        return self._do_undo_redo(False)
+
+    def redo_last(self):
+        return self._do_undo_redo(True)
+
+    def _sync_dirty_pill(self):
+        if self.session.dirty:
+            self.mark_dirty()
+        else:
+            self.pill_lbl.setText('● 已加载')
+            self.pill_lbl.setStyleSheet(
+                f'color: {T.GREEN_TEXT}; font-size: 12px; font-weight: 600;'
+                ' padding: 4px 10px; background: #E4F7E9; border-radius: 10px;')
+
+    def _do_undo_redo(self, is_redo=False):
+        if self._in_undo_redo:
+            return False
+        doc = self.session.doc
+        if doc is None:
+            self.set_status('请先打开一个存档，再使用撤回功能')
+            return False
+        mgr = self._ensure_undo()
+        if mgr is None:
+            return False
+
+        pg = self.page_map if hasattr(self, 'page_map') else None
+        # 地图上有未落盘的排队放置：先成组落盘，再一并撤回（玩家按 Ctrl+Z 即撤回刚点的这批）
+        if not is_redo and pg is not None and getattr(pg, '_op_queue', None):
+            try:
+                import undo as _u
+            except Exception:
+                from core import undo as _u
+            with _u.undo_group(doc, '地图批量放置'):
+                pg.flush_pending_writes()
+
+        if is_redo and not mgr.can_redo():
+            self.set_status('没有可重做的操作（只有先撤回过，才能重做）')
+            return False
+        if (not is_redo) and not mgr.can_undo():
+            self.set_status('没有可撤回的操作（打开存档后的修改才会记入历史）')
+            return False
+
+        # 收尾：取消手持移动、隐藏非模态对象选项窗口（防旧偏移引用误写）
+        if pg is not None and getattr(pg, '_move_target', None) is not None:
+            try:
+                pg.cancel_move(silent=True)
+            except Exception:
+                pass
+        dlg = getattr(self, '_obj_opt_dlg', None)
+        if dlg is not None:
+            try:
+                dlg.hide()
+            except Exception:
+                pass
+
+        self._in_undo_redo = True
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            label = mgr.redo() if is_redo else mgr.undo()
+            if label is None:
+                return False
+            # 重建 session 缓存（触发列表、对象列表、阵营表），保证各页签读到的都是最新数据
+            self.session._obj_cache_stale = False
+            self.session._build_caches()
+            if pg is not None and hasattr(pg, 'on_undo_restored'):
+                try:
+                    pg.on_undo_restored()
+                except Exception:
+                    pass
+            self.refresh_pages_quiet()
+            self._sync_dirty_pill()
+            self.b_save_tb.setEnabled(True)
+            self._refresh_undo_buttons()
+            if is_redo:
+                self.set_status('已重做：%s（可继续 Ctrl+Z 撤回）' % label)
+            else:
+                self.set_status('已撤回：%s（还可 Ctrl+Z 撤回 %d 步）' % (label, mgr.undo_count()))
+            return True
+        except Exception as e:
+            self.set_status('撤回/重做失败：%s' % e)
+            QMessageBox.critical(self, '撤回失败', '执行撤回/重做时出错：\n%s\n\n当前内存数据可能处于中间状态，'
+                                                   '建议先「另存副本」或重新打开原档。' % e)
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._in_undo_redo = False
 
     def _add_page(self, key, w):
         self._pages[key] = w
@@ -575,6 +807,11 @@ class MainWindow(QMainWindow):
         w.start()
 
     def _on_load_ok(self, session):
+        self._undo_hooked_doc = None
+        mgr = self._ensure_undo()
+        if mgr is not None:
+            mgr.clear()
+        self._refresh_undo_buttons()
         self.refresh_all()
 
     def _on_load_fail(self, msg):

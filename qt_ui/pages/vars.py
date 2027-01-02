@@ -121,9 +121,12 @@ class VarsPage(SplitPage):
         try:
             tbl = d.local_var_table() or []
             used = {v['index'] for v in tbl if v.get('name') or v.get('value')}
-            free_idx = next((i for i in range(100) if i not in used), len(tbl))
+            free_idx = next((i for i in range(100) if i not in used), None)
+            if free_idx is None:
+                QMessageBox.information(self, '变量已满', '0~99 号局部变量都已有名称或初值，请先选一个现有变量修改。')
+                return
             name = 'var_{}'.format(free_idx + 1)
-            d.define_local_var(free_idx, name=name, value=0)
+            d.define_local_var(free_idx, name=name, default=0)
         except Exception as e:
             QMessageBox.critical(self, '新建变量失败', str(e))
             return

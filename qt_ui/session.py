@@ -19,6 +19,10 @@ if _HERE not in sys.path:
 
 from editor_core import SaveDoc  # noqa: E402
 import game_ini  # noqa: E402
+try:
+    import undo as _undo_mod  # noqa: E402
+except Exception:
+    from core import undo as _undo_mod  # noqa: E402
 
 HOUSE_DOT = {
     'Americans': '#3B82F6', 'Alliance': '#60A5FA', 'French': '#3B82F6',
@@ -65,6 +69,10 @@ class SaveSession:
             except Exception:
                 pass
         self.doc = SaveDoc(self.path)
+        try:
+            _undo_mod.install_doc_undo(self.doc)
+        except Exception:
+            pass
         if getattr(self.doc, 'error', None):
             raise RuntimeError(str(self.doc.error))
         self._build_caches()
@@ -362,16 +370,17 @@ class SaveSession:
     def set_house_money(self, short, value):
         d = self.doc
         v = int(value)
-        d.set_house_money(short, v)
-        for h in self._houses:
-            if h['short'] == short:
-                h['money'] = v
-                # 若是玩家方，同步主资金字段
-                if h.get('is_player'):
-                    try:
-                        d.set_money(v)
-                    except Exception:
-                        pass
+        with _undo_mod.undo_group(d, '修改金钱'):
+            d.set_house_money(short, v)
+            for h in self._houses:
+                if h['short'] == short:
+                    h['money'] = v
+                    # 若是玩家方，同步主资金字段
+                    if h.get('is_player'):
+                        try:
+                            d.set_money(v)
+                        except Exception:
+                            pass
         self.dirty = True
 
     def spawn_units(self, tname, house, vet, x0, y0, n=1, auto_nudge=True):
@@ -415,35 +424,37 @@ class SaveSession:
                 if spot:
                     bx, by = int(spot[0]), int(spot[1])
                     break
-        for _ in range(int(n)):
-            try:
-                info = None
-                if _can_synth:
-                    try:
-                        info = d.add_unit_by_synth(tname, bx, by, house=house, veterancy=vet, auto_nudge=auto_nudge)
-                    except Exception:
-                        info = None
-                if info is None and not _can_synth and not _has_model():
-                    info = d.add_unit_by_rules(tname, bx, by, house=house, veterancy=vet, auto_nudge=auto_nudge)
-                elif info is None and _can_synth and not _has_model():
-                    info = d.add_unit_by_rules(tname, bx, by, house=house, veterancy=vet, auto_nudge=auto_nudge)
-                if info is None:
-                    info = d.add_unit_by_clone(tname, bx, by, house=house, veterancy=vet, auto_nudge=auto_nudge)
-                ok_cnt += 1
-                # 直接取真实落点（synth 返回 'cell' 或 'cell_nudge'，clone/rules 取 cell/x,y 兜底）
-                px, py = bx, by
-                if isinstance(info, dict):
-                    cell_xy = info.get('cell')
-                    if isinstance(cell_xy, (list, tuple)) and len(cell_xy) >= 2:
-                        px, py = int(cell_xy[0]), int(cell_xy[1])
-                    elif info.get('x') is not None and info.get('y') is not None:
-                        px, py = int(info['x']), int(info['y'])
-                placed_list.append({'x': px, 'y': py, 'type': tname,
-                                    'house': (info.get('house') if isinstance(info, dict) else None) or house,
-                                    'class': _ucls, 'key': (info.get('key') if isinstance(info, dict) else None)})
-            except Exception as e:
-                last_err = str(e)
-                break
+        _grp_lbl = '刷兵 ' + str(tname) + ((' ×%d' % int(n)) if int(n) > 1 else '')
+        with _undo_mod.undo_group(d, _grp_lbl):
+            for _ in range(int(n)):
+                try:
+                    info = None
+                    if _can_synth:
+                        try:
+                            info = d.add_unit_by_synth(tname, bx, by, house=house, veterancy=vet, auto_nudge=auto_nudge)
+                        except Exception:
+                            info = None
+                    if info is None and not _can_synth and not _has_model():
+                        info = d.add_unit_by_rules(tname, bx, by, house=house, veterancy=vet, auto_nudge=auto_nudge)
+                    elif info is None and _can_synth and not _has_model():
+                        info = d.add_unit_by_rules(tname, bx, by, house=house, veterancy=vet, auto_nudge=auto_nudge)
+                    if info is None:
+                        info = d.add_unit_by_clone(tname, bx, by, house=house, veterancy=vet, auto_nudge=auto_nudge)
+                    ok_cnt += 1
+                    # 直接取真实落点（synth 返回 'cell' 或 'cell_nudge'，clone/rules 取 cell/x,y 兜底）
+                    px, py = bx, by
+                    if isinstance(info, dict):
+                        cell_xy = info.get('cell')
+                        if isinstance(cell_xy, (list, tuple)) and len(cell_xy) >= 2:
+                            px, py = int(cell_xy[0]), int(cell_xy[1])
+                        elif info.get('x') is not None and info.get('y') is not None:
+                            px, py = int(info['x']), int(info['y'])
+                    placed_list.append({'x': px, 'y': py, 'type': tname,
+                                        'house': (info.get('house') if isinstance(info, dict) else None) or house,
+                                        'class': _ucls, 'key': (info.get('key') if isinstance(info, dict) else None)})
+                except Exception as e:
+                    last_err = str(e)
+                    break
         if ok_cnt:
             self.dirty = True
             self._obj_cache_stale = True
