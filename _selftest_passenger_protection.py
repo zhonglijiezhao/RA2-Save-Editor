@@ -10,6 +10,7 @@
   6. 原档 SHA256 首尾不变。
 """
 import hashlib
+import struct
 import os
 import sys
 import tempfile
@@ -242,6 +243,64 @@ win.undo_last()
 p_after_undo = bytes(d_qt.plain)
 check(p_after_undo == p_before_move, '移动要塞后按 Ctrl+Z 一次撤回，明文逐字节回到移动前')
 check(sha256(src) == sha0, '原档 SHA256 首尾完全一致')
+
+# 6. 删除要塞连带删除乘客测试（样本 SAVE07CF，玩家刚测试删除要塞崩溃的原档）
+src_del = r'E:\YURI\SAVE07CF.SAV'
+if os.path.isfile(src_del):
+    sha_d0 = sha256(src_del)
+    dd = SaveDoc(src_del, write_cache=False)
+    ddm = undo.get_undo(dd)
+    pd0 = bytes(dd.plain)
+    u_before = dd.unit_records()
+    # 玩家删的那台 (272,125) 的 BFRT
+    bdel = next((u for u in u_before if u['type'] == 'BFRT' and u['x'] == 272 and u['y'] == 125), None)
+    if bdel is None:
+        bdel = next(u for u in u_before if u['type'] == 'BFRT' and u.get('in_transport') is False
+                    and len(dd.transport_passengers(u)) > 0)
+    ps = dd.transport_passengers(bdel)
+    check(len(ps) == 5, '删除前要塞内识别到 5 个乘客（实际 %d）' % len(ps))
+    p1 = ps[0]
+    # 单独删乘客应被拒且零写入
+    try:
+        dd.remove_unit(p1)
+        check(False, '单独删乘客应抛 RuntimeError')
+    except RuntimeError as e:
+        check('乘客' in str(e) and bytes(dd.plain) == pd0, '单独删乘客被拒绝且 plain 一字节未改')
+    # 删除要塞本体：自动连带删 5 个乘客
+    ddel_res = dd.remove_unit(dict(bdel))
+    check(ddel_res.get('removed_passengers') == 5 and ddel_res.get('total_removed') == 6,
+          '删除要塞自动连带删除 5 个乘客（removed_passengers=%s）' % ddel_res.get('removed_passengers'))
+    # 被删的 6 个 key 在整份明文里应 0 出现（无指针表/链/引用残留）
+    del_keys = [bdel['key']] + [p['key'] for p in ps]
+    pl_now = bytes(dd.plain)
+    leftover = sum(pl_now.count(struct.pack('<I', k)) for k in del_keys)
+    check(leftover == 0, '被删要塞+5乘客的全部 6 个 key 在整份存档明文中 0 次出现（残留=%d）' % leftover)
+    u_after_del = dd.unit_records()
+    k_after = {u['key'] for u in u_after_del}
+    dangle_after = sum(1 for u in u_after_del
+                       if struct.unpack_from('<I', pl_now, u['off'] + 304)[0] not in (0, )
+                       and struct.unpack_from('<I', pl_now, u['off'] + 304)[0] not in k_after)
+    check(len(u_after_del) == len(u_before) - 6 and dangle_after == 0,
+          '删除后单位数精确减少 6，且没有任何悬空 Transporter 引用')
+    # Ctrl+Z 一次撤回整个连带删除
+    ddm.undo()
+    check(bytes(dd.plain) == pd0 and len(dd.unit_records()) == len(u_before),
+          '按一次 Ctrl+Z 撤回删除要塞：宿主+5乘客与全部字节一次性完整还原')
+    # 再次删除并另存副本重读
+    dd.remove_unit(dict(bdel))
+    tmp_del = os.path.join(tempfile.gettempdir(), 'ra2_del_host_verify_%d.SAV' % os.getpid())
+    try:
+        dd.save(tmp_del, backup=False)
+        d_re2 = SaveDoc(tmp_del, write_cache=False)
+        u_re2 = d_re2.unit_records()
+        pl_re2 = bytes(d_re2.plain)
+        left_re2 = sum(pl_re2.count(struct.pack('<I', k)) for k in del_keys)
+        check(len(u_re2) == len(u_before) - 6 and left_re2 == 0,
+              '删除要塞连带乘客后另存副本：重开正常，6 个 key 依然 0 残留')
+    finally:
+        if os.path.exists(tmp_del):
+            os.remove(tmp_del)
+    check(sha256(src_del) == sha_d0, 'SAVE07CF 原档 SHA256 未变')
 
 print('\n==== 乘客保护自检结果：PASS %d / FAIL %d ====' % (PASS, FAIL))
 app.exit(0)

@@ -11540,8 +11540,9 @@ class SaveDoc(object):
             out.append(d2)
         return out
 
-    def remove_unit(self, rec, clear_cell=True, clear_foreign=True,
-                    keep_companion=False, clear_comp_refs=True):
+    def _remove_unit_one(self, rec, clear_cell=True, clear_foreign=True,
+                         keep_companion=False, clear_comp_refs=True,
+                         allow_missing_ptr_tab=False):
         """从存档里**删掉一条单位记录（主体 + 伴随）** —— 与 `add_unit_by_clone` 严格对称。
 
         四步（★全部按"从大偏移到小"排序后执行：删字节会让后面的偏移前移）：
@@ -11632,7 +11633,7 @@ class SaveDoc(object):
                     ops.append((cpos_tb, 'dec', None, '指针表计数'))
                     hit_tabs += 1
                     break
-        if not hit_tabs:
+        if not hit_tabs and not allow_missing_ptr_tab:
             raise RuntimeError('指针表里找不到该单位的键 %#010x ⇒ 拒绝删除' % key)
 
         # ---- ② 阵营对象表（有就删，没有不强求） ----
@@ -11757,6 +11758,108 @@ class SaveDoc(object):
                 'comp_zeroed': comp_zeroed,
                 'cleared_refs': cleared_refs, 'refs': refs,
                 'team_detach': team_detach}
+
+    def transport_passengers(self, rec):
+        """返回装载在指定载具/要塞肚子里的全部乘客 unit_records 记录（按 key 去重）。"""
+        hkey = rec.get('key')
+        if not hkey:
+            return []
+        units = self.unit_records()
+        by_k = {u['key']: u for u in units}
+        found = {u['key']: u for u in units
+                 if u['key'] != hkey and u.get('transport_key') == hkey}
+        # 兜底再沿宿主 +300（首乘客 key）与乘客 +68（Next key）链走一遍，防漏
+        try:
+            pl = bytes(self.plain)
+            ho = rec.get('off')
+            if isinstance(ho, int) and 0 <= ho and ho + 304 <= len(pl) \
+                    and struct.unpack_from('<I', pl, ho + 16)[0] == hkey:
+                cur = struct.unpack_from('<I', pl, ho + 300)[0]
+                seen = set()
+                for _ in range(200):
+                    if not cur or cur in seen or cur == hkey or cur not in by_k:
+                        break
+                    seen.add(cur)
+                    found[cur] = by_k[cur]
+                    po = by_k[cur]['off']
+                    cur = struct.unpack_from('<I', pl, po + 68)[0] if po + 72 <= len(pl) else 0
+        except Exception:
+            found = dict(found)  # 链遍历兜底异常时保留按 transport_key 找到的乘客结果
+        return sorted(found.values(), key=lambda r: r['off'], reverse=True)
+
+    def remove_unit(self, rec, clear_cell=True, clear_foreign=True,
+                    keep_companion=False, clear_comp_refs=True, include_passengers=True):
+        """删除单位（2027-01-03 起默认带乘客保护）：
+
+        · 若目标是载具/要塞肚子里的**乘客**：拒绝单独删除 —— 单独删会把前驱乘客（或宿主 +300）
+          的链指针写成 0，把排在后面的乘客从乘客链上剪断，读档弹 Internal Error。
+        · 若目标装着乘客（如战斗要塞）：**默认连同车内全部乘客一起干净删除**（include_passengers=True），
+          绝不留下 `+304` 虽被清 0、但仍带 Limbo/运输布尔位与 `+68` 链指针的「半乘客」步兵。
+          删除过程从记录偏移大到小逐个走完整 `_remove_unit_one`（指针表、小队、外部引用、格占用、
+          组计数全清理），中途任一失败则原子回滚到本次删除前的明文字节。
+        """
+        # 1) 判目标自身是否乘客（直接按当前明文字节 +304 判定，不依赖调用方传 in_transport）
+        off0 = rec.get('off')
+        if isinstance(off0, int) and 0 <= off0 and off0 + 308 <= len(self.plain):
+            _trk = struct.unpack_from('<I', self.plain, off0 + 304)[0]
+            _selfk = struct.unpack_from('<I', self.plain, off0 + 16)[0]
+            if _trk and _trk != _selfk:
+                _others = {u['key'] for u in self.unit_records() if u['key'] != _selfk}
+                if _trk in _others:
+                    raise RuntimeError(
+                        '这个单位是载具/要塞肚子里的乘客，不能单独删除（会剪断乘客链导致读档崩溃）。\n'
+                        '请直接删除它所在的那台宿主载具/要塞——删除载具会自动把车内乘客一起清理干净。')
+
+        passengers = (self.transport_passengers(rec)
+                      if (include_passengers and not keep_companion) else [])
+        if not passengers:
+            return self._remove_unit_one(rec, clear_cell=clear_cell,
+                                         clear_foreign=clear_foreign,
+                                         keep_companion=keep_companion,
+                                         clear_comp_refs=clear_comp_refs)
+
+        # 2) 连带删除：从偏移大到小依次删除（先删后面的大偏移记录不影响前面小偏移记录的 off）
+        _uniq = {r['key']: dict(r) for r in (list(passengers) + [dict(rec)])}
+        targets = sorted(_uniq.values(), key=lambda r: r['off'], reverse=True)
+        saved_plain = bytes(self.plain)
+        saved_pe = dict(self.pending_events)
+        saved_pa = dict(self.pending_actions)
+        n_ok = 0
+        host_result = None
+        try:
+            for t in targets:
+                # 每次执行前校验 off 处自键仍匹配，漂移则按 key 重定位最新记录
+                ro = t['off']
+                if not (0 <= ro and ro + 20 <= len(self.plain)) or \
+                        struct.unpack_from('<I', self.plain, ro + 16)[0] != t['key']:
+                    fresh = next((u for u in self.unit_records() if u['key'] == t['key']), None)
+                    if fresh is None:
+                        continue
+                    t = fresh
+                # 车内乘客有些（如任务塞进 FV 的兵）本就不在地图全局指针表里 ⇒ 乘客允许缺指针表条目；
+                # 宿主本身作为地面载具仍严格要求在指针表中。
+                _is_pass = t['key'] != rec['key']
+                host_result = self._remove_unit_one(
+                    t, clear_cell=clear_cell, clear_foreign=clear_foreign,
+                    keep_companion=False, clear_comp_refs=clear_comp_refs,
+                    allow_missing_ptr_tab=_is_pass)
+                n_ok += 1
+        except Exception:
+            # 原子回滚：把字节流与延迟账本恢复，彻底清缓存并重扫记录表
+            self.plain = bytearray(saved_plain)
+            self.pending_events.clear()
+            self.pending_events.update(saved_pe)
+            self.pending_actions.clear()
+            self.pending_actions.update(saved_pa)
+            self._reset_caches()
+            self._cache_len = len(self.plain)
+            self._unit_key_set_memo = None
+            self.records = self._scan_records()
+            raise
+        out = dict(host_result or {})
+        out['removed_passengers'] = max(0, n_ok - 1)
+        out['total_removed'] = n_ok
+        return out
 
     def soft_remove_unit(self, rec, clear_cell=True, clear_foreign=True,
                          clear_comp_refs=True):

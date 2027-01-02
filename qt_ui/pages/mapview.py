@@ -1454,7 +1454,20 @@ class MapViewPage(QWidget):
             self.host.set_status('格子 ({}, {}) 上没有可删除的单位'.format(gx, gy))
             return
         names = '、'.join(sorted({str(u.get('type')) for u in us})[:6])
-        if QMessageBox.question(self, '删除该格单位', '确定删除 ({}, {}) 上的 {} 个单位（{}）吗？\n仅改内存，另存副本后生效。'.format(gx, gy, len(us), names)) != QMessageBox.Yes:
+        # 统计目标载具肚子里的乘客，提示将连带删除（底层 remove_unit 已自动连带安全删除）
+        pass_types = []
+        for u in us:
+            try:
+                pass_types.extend(p.get('type') for p in d.transport_passengers(u))
+            except Exception:
+                pass
+        extra_note = ''
+        if pass_types:
+            from collections import Counter
+            pc_txt = '、'.join('%s×%d' % (t, n) for t, n in Counter(pass_types).most_common(6))
+            extra_note = ('\n\n⚠ 所选载具内还装着 %d 个乘客（%s），将连同载具一起删除，'
+                          '不会把乘客留在原地。' % (len(pass_types), pc_txt))
+        if QMessageBox.question(self, '删除该格单位', '确定删除 ({}, {}) 上的 {} 个地面单位（{}）吗？{}{}\n仅改内存，另存副本后生效。'.format(gx, gy, len(us), names, extra_note)) != QMessageBox.Yes:
             return
         # 先画面消失（0ms 反馈），再执行底层删除与引用清理，完成后按真实 doc 对齐偏移
         drop_ids = {id(u) for u in us}
