@@ -7833,6 +7833,9 @@ class SaveDoc(object):
             raise RuntimeError('%s：偏移还没定案（缺对照档），不敢写' % field)
         else:
             raise KeyError('未知小队字段 %r' % (field,))
+        # ★2027-01-02：team_types() 按「明文总长度」缓存 _teamtypes；set_team_field 是定长写入，
+        #   长度不变会命中旧缓存（连 team_detail 里的 name/priority 都返回改前旧值）。写入后必须清。
+        self._teamtypes = None
         self._invalidate_if_shifted()
         return self.team_detail(key)
 
@@ -19897,6 +19900,55 @@ class SaveDoc(object):
         self._wpnwh_memo = out
         return out
 
+    # 武器对象 +0x88 = Warhead 指针（运行时地址）；存档自足，不依赖本机 rules 名字表。
+    # SAVE697D 实测 208/208 把武器都能解析到唯一的档内弹头对象（含 mod 弹头和全 0 的 DummyWarhead，
+    # 这些会被 warhead_objects() 的 rules 名字过滤与 `sum(v>=0.5)>=6` 启发式滤掉）。
+    WEAPON_WARHEAD_PTR_OFF = 0x88
+
+    def warhead_map_by_ptr(self):
+        """一趟算出 `{武器名: {'name','off','verses','ptr'}}` —— 按档内武器对象的 +0x88 指针定位弹头。
+
+        只缓存「运行时地址 → (对象偏移, 名字)」索引；`verses` 每次从 plain 实读，
+        所以改完克制系数后立刻调用就能拿到新值。
+        → 同名武器只留第一条（与 weapon_objects 一一对应，SAVE697D 208/208 唯一）。
+        """
+        pl = self.plain
+        memo = getattr(self, '_typeaddr_off_memo', None)
+        if memo is None:
+            memo = {}
+            for toff, tnm in self._type_objects():
+                try:
+                    a = struct.unpack_from('<I', pl, toff + self.TYPE_SELF_ADDR_OFF)[0]
+                except Exception:
+                    continue
+                memo.setdefault(a, []).append((toff, tnm))
+            self._typeaddr_off_memo = memo
+        out = {}
+        for w in self.weapon_objects():
+            wn = w['name']
+            if wn in out:
+                continue
+            try:
+                ptr = struct.unpack_from('<I', pl, w['off'] + self.WEAPON_WARHEAD_PTR_OFF)[0]
+            except Exception:
+                continue
+            cands = memo.get(ptr) or []
+            if len(cands) != 1:
+                continue
+            toff, tnm = cands[0]
+            try:
+                vs = struct.unpack_from('<%dd' % self.VERSES_COUNT, pl, toff + self.WARHEAD_VERSES_OFF)
+            except Exception:
+                continue
+            if not all(-0.01 <= v <= 20.0 for v in vs):
+                continue
+            out[wn] = {'name': tnm, 'off': toff, 'verses': list(vs), 'ptr': ptr}
+        return out
+
+    def warhead_of_weapon(self, name):
+        """按档内指针查一把武器的弹头对象 → `{'name','off','verses','ptr'}` 或 None。"""
+        return self.warhead_map_by_ptr().get(str(name).strip())
+
     # ------------------------------------------------------------------ #
     # 写：改武器 / 弹头数值（★2026-10-28）
     #
@@ -19989,21 +20041,33 @@ class SaveDoc(object):
         return {'name': w['name'], 'field': f, 'old': old, 'new': raw,
                 'off': off, 'changed': True, 'warn': warn}
 
-    def set_warhead_verse(self, name, armor, percent):
+    def set_warhead_verse(self, name, armor, percent, wh_off=None):
         """改某个弹头对某类装甲的伤害系数。**定长写（double），明文长度不变。**
 
         `armor` 传 1..11 的序号，或 `ARMOR_ORDER` 里的名字（none/flak/…/special2）。
         `percent` 传百分比（100 = 100%，可以是 200、0、12.5…）。
+        `wh_off` 可选：直接指定档内弹头对象偏移（配合 `warhead_of_weapon()`，用于 mod 弹头
+        或同名多对象精确定位；会做对象偏移合法性校验）。不传时走原逻辑，行为完全不变。
         → `{'name','armor','index','old','new','off'}`。
         """
         n = str(name).strip()
-        hit = [x for x in self.warhead_objects() if x['name'] == n]
-        if not hit:
-            cands = [x['name'] for x in self.warhead_objects()
-                     if n.lower() in x['name'].lower()][:8]
-            raise KeyError('存档里没有弹头「%s」%s'
-                           % (n, ('；相近的有：' + '、'.join(cands)) if cands else ''))
-        wh = hit[0]
+        if wh_off is not None:
+            wh_off = int(wh_off)
+            valid = {toff: tnm for toff, tnm in self._type_objects() if toff == wh_off}
+            if not valid:
+                raise ValueError('wh_off=%d 不是存档里的类型对象偏移' % wh_off)
+            real_nm = valid[wh_off]
+            vs = struct.unpack_from('<%dd' % self.VERSES_COUNT, self.plain,
+                                    wh_off + self.WARHEAD_VERSES_OFF)
+            wh = {'name': real_nm, 'off': wh_off, 'verses': list(vs)}
+        else:
+            hit = [x for x in self.warhead_objects() if x['name'] == n]
+            if not hit:
+                cands = [x['name'] for x in self.warhead_objects()
+                         if n.lower() in x['name'].lower()][:8]
+                raise KeyError('存档里没有弹头「%s」%s'
+                               % (n, ('；相近的有：' + '、'.join(cands)) if cands else ''))
+            wh = hit[0]
         # 装甲：序号（1 基）或名字
         idx = None
         s = str(armor).strip()

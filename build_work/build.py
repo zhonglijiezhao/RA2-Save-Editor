@@ -242,6 +242,9 @@ def check(dist_inner=DIST_INNER):
 
 def main():
     args = sys.argv[1:]
+    qt_mode = '--qt' in args            # ★2027-01-02：--qt 打 qt_ui_preview.py，独立输出不覆盖 tkinter 的 build_dist
+    spec_path = os.path.join(HERE, 'RA2存档编辑器-Qt.spec') if qt_mode else SPEC
+    dist_inner_target = (os.path.join(ROOT, 'build_dist_qt', 'RA2存档编辑器') if qt_mode else DIST_INNER)
     semver = _current_semver()          # ★缺省沿用当前版本号，只前进构建号（见 _current_semver）
     if '--ver' in args:
         try:
@@ -263,9 +266,9 @@ def main():
             print('--p 后面要跟数字'); return 2
     if ver is None:
         ver = _last_version() + 1
-    dist = os.path.join(ROOT, 'build_dist_p%d' % ver)
-    print('=== 打包 p%d ===' % ver)
-    print('  spec   : %s' % SPEC)
+    dist = os.path.join(ROOT, ('build_dist_qt_p%d' if qt_mode else 'build_dist_p%d') % ver)
+    print('=== 打包 p%d%s ===' % (ver, '（Qt 版）' if qt_mode else ''))
+    print('  spec   : %s' % spec_path)
     print('  workpath: %s' % WORK)
     print('  distpath: %s' % dist)
     if os.path.isdir(dist):
@@ -277,39 +280,77 @@ def main():
         write_app_version(ver, semver)      # → 界面头部显示的版本号
     except Exception as e:
         print('  ⚠ 版本资源生成失败（不影响打包）：%s' % e)
-    cmd = [PY, '-m', 'PyInstaller', SPEC, '--noconfirm',
+    cmd = [PY, '-m', 'PyInstaller', spec_path, '--noconfirm',
            '--workpath', WORK, '--distpath', dist]
     log = os.path.join(ROOT, '_build_p%d.log' % ver)
+    env = dict(os.environ)
+    if qt_mode:
+        # ★2027-01-02 Qt 瘦身：PyInstaller 的 bindepend 会顺着 PATH 找 DLL 依赖。
+        #   本机 PATH 里混着 PortableGit 的 mingw64\bin 和 JDK bin，曾导致：
+        #     · libcrypto-3-x64.dll / libssl-3-x64.dll 从 PortableGit 目录被抓进包（6.5 MB 冗余）；
+        #     · ucrtbase.dll / api-ms-win-*.dll 从 JDK 目录解析。
+        #   Qt 打包时把这些非系统开发目录从 PATH 剔除（不影响 shell 本身调用 git/python）。
+        clean_path = []
+        removed_path = []
+        for p in env.get('PATH', '').split(os.pathsep):
+            if not p:
+                continue
+            pl = p.lower()
+            if ('portablegit' in pl) or ('\\jdk\\' in pl) or ('/jdk/' in pl):
+                removed_path.append(p)
+                continue
+            clean_path.append(p)
+        env['PATH'] = os.pathsep.join(clean_path)
+        # 清掉 Qt 分析的 work 缓存目录，确保 spec 改动（excludes/白名单）完全生效
+        qt_work = os.path.join(WORK, 'RA2存档编辑器-Qt')
+        if os.path.isdir(qt_work):
+            shutil.rmtree(qt_work, ignore_errors=True)
+        print('  [Qt瘦身] 已从打包 PATH 移除 %d 个 Git/JDK 目录，避免误抓外部 OpenSSL' % len(removed_path))
+        for rp in removed_path:
+            print('    - %s' % rp)
     with open(log, 'wb') as f:
-        rc = subprocess.call(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
+        rc = subprocess.call(cmd, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT)
     if rc != 0:
         print('  ✗ PyInstaller 失败（rc=%d），看日志：%s' % (rc, log))
         return rc
     src = os.path.join(dist, 'RA2存档编辑器')
     ok, msg = check(src)
-    print(('  [OK]   ' if ok else '  [FAIL] ') + msg)
+    print(('  [OK]   ' if ok else 'FAIL') + msg)
     if not ok:
         return 4
-    if not os.path.isdir(DIST_INNER):
-        print('  ✗ 找不到 build_dist/RA2存档编辑器（部署目录）'); return 5
+    if not os.path.isdir(dist_inner_target):
+        if qt_mode:
+            os.makedirs(dist_inner_target, exist_ok=True)
+        else:
+            print('  ✗ 找不到 build_dist/RA2存档编辑器（部署目录）'); return 5
     try:
-        shutil.copytree(src, DIST_INNER, dirs_exist_ok=True)
+        if qt_mode and os.path.isdir(os.path.join(dist_inner_target, '_internal')):
+            # ★2027-01-02：copytree(dirs_exist_ok=True) 只增不删。Qt 瘦身或 Qt 版本升级后，
+            #   旧部署目录 _internal 里淘汰掉的 DLL 会残留，导致"打包小了、部署目录还是 124MB"。
+            #   先整体删掉旧 _internal 再拷入；玩家数据在根目录（unit_signatures.json 等）不受影响。
+            print('  清理部署目录旧 _internal（防止已淘汰 DLL 残留）...')
+            shutil.rmtree(os.path.join(dist_inner_target, '_internal'))
+        shutil.copytree(src, dist_inner_target, dirs_exist_ok=True)
     except Exception as e:
-        print('  ✗ 拷贝到 build_dist 失败：%s' % str(e)[:120])
+        print('  ✗ 拷贝到部署目录失败：%s' % str(e)[:120])
         print('    ★最常见原因：**编辑器正开着**（exe/dll 被占用）⇒ 关掉窗口再重跑。')
         print('    产物在：%s（完整，可直接双击）' % src)
         _save_version(ver)
         return 7
-    ok2, msg2 = check(DIST_INNER)
-    print(('  [OK]   已部署到 build_dist：' if ok2 else '  [FAIL] 部署后校验失败：') + msg2)
-    # 预置型号签名主库同步到部署目录（直接跑 build_dist 里的 exe 也有模板库）
+    ok2, msg2 = check(dist_inner_target)
+    print(('  [OK]   已部署到 %s：' % dist_inner_target if ok2 else '  [FAIL] 部署后校验失败：') + msg2)
+    # 预置型号签名主库同步到部署目录（直接跑部署目录里的 exe 也有模板库）
     _sig_main = os.path.join(ROOT, 'unit_signatures.json')
     if os.path.isfile(_sig_main):
         try:
-            shutil.copy2(_sig_main, os.path.join(DIST_INNER, 'unit_signatures.json'))
+            shutil.copy2(_sig_main, os.path.join(dist_inner_target, 'unit_signatures.json'))
         except Exception as e:
             print('  ⚠ 同步 unit_signatures.json 失败：%s' % str(e)[:100])
     _save_version(ver)
+    if qt_mode:
+        _sz = sum(os.path.getsize(os.path.join(dp, fn))
+                  for dp, _dn, fs in os.walk(dist_inner_target) for fn in fs)
+        print('  [Qt瘦身] 部署目录总大小：%.1f MB（%s）' % (_sz / 1048576.0, dist_inner_target))
     print('=== 完成 p%d ===' % ver)
     prune_dists()          # ★P4-17：只留最近 3 个，别让磁盘长到几个 GB
     return 0 if ok2 else 6

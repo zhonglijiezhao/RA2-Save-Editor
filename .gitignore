@@ -9,6 +9,7 @@ build_work/*
 # 打包脚本要跟着仓库走（spec 里用 SPECPATH 算绝对路径，放哪都能跑）
 # ★只放行 spec 一个文件：写成 !build_work/ 会把整个目录（1.1GB 中间产物）都放进来
 !build_work/RA2存档编辑器.spec
+!build_work/RA2存档编辑器-Qt.spec
 # ★2026-10-28：build.py 是**唯一的打包入口**（文档里也是这么写的），
 #   以前被 build_work/* 一起忽略了 ⇒ 从 GitHub clone 下来没法打包、CI 也没法用。
 !build_work/build.py
