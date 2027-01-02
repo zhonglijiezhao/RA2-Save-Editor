@@ -269,8 +269,8 @@ def clean(doc):
     doc.plain = newpl
     try:
         doc._invalidate_if_shifted()
-    except Exception:
-        pass
+    except Exception as e:
+        warnings.append('缓存失效通知未执行（不影响清理结果）：%s' % e)
     try:
         doc.records = doc._scan_records()
     except Exception as e:
