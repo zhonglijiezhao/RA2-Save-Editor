@@ -1667,17 +1667,24 @@ def collect_entity_items(vfs, tdef, mp, units=None, buildings=None, pal_unit=Non
         if k in plan_cache:
             return plan_cache[k]
         tl = str(tname or '').strip().lower()
-        asec = art_e.get(tl) or {}
         rsec = rules_e.get(tl) or {}
-        img = (asec.get('image') or rsec.get('image') or str(tname or '')).strip()
+        # ★★2027-01-03（玩家「276,119 附近三个要塞模型识别错误」定案）：
+        #   `Image=` 是 **rules 侧**键（决定用哪个 art 段与模型文件，缺省 = 类型 ID）；
+        #   **art 段内的 `Image=` 是常见复制残留，游戏引擎不读**（知识库 c06 §常见误放清单定案）。
+        #   实例：`[BFRT]` 的 art 段残留 `Image=SREF`，旧逻辑优先读它 ⇒ BFRT 被画成光棱坦克
+        #   `sref.vxl`，而游戏内真实外观是 `bfrt.vxl`；同理 `CAML`（残留 JOSH）与
+        #   `CLNT`（残留 ARND，其 rules `Image=CIVC` 才是正解）。rules 侧 Image 仍正常支持
+        #   ATESLA→GAPRIS、TESLA→NATSLA、APOC→MTNK 等合法复用。
+        img = (rsec.get('image') or str(tname or '')).strip()
+        asec = art_e.get(img.lower()) or art_e.get(tl) or {}
         res = None
         if img:
-            # ★art 配置一律取**图像名对应段**（`art_e[img]`）：类型名≠Image 的
+            # ★art 配置一律取**图像名对应段**（`art_e[img]`）：类型名≠rules.Image 的
             #   建筑（ATESLA→GAPRIS、TESLA→NATSLA）的 ActiveAnim / TurretAnim /
             #   BibShape / NewTheater 都写在 image 段（`[GAPRIS]`）—— 只看类型名段
             #   会全丢（光棱塔「无头」＝ ActiveAnim GAPRIS_B 没加载）。
             #   载具 `Voxel=yes` 同理（APOC→MTNK）。
-            isec = art_e.get(img.lower()) or asec
+            isec = asec
             if cls == 'vehicle' and (_yn(asec.get('voxel')) or _yn(isec.get('voxel'))):
                 off = _turret_offset_of(rsec, asec, isec)
                 res = (None, 'vxl', {'img': img, 'turret': _yn(rsec.get('turret')),
